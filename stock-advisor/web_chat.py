@@ -135,6 +135,47 @@ def save_message(deps, sid: str, role: str, text: str,
     conn.commit()
 
 
+def generate_reply(deps, conf: dict, sid: str, agent_text: str) -> None:
+    """后台生成线程的主体：agent（带工具，可能 4~9 分钟）→ 单轮 LLM 回退 → 落 assistant 行。
+
+    2026-11-21 交互改造：chat_send 只负责立刻落 user 行并返回 mode=async，本函数
+    在后台线程跑完再落 assistant 行，前端轮询 /api/chat/history 直到看见 assistant
+    行——修复「同步等待 + 刷新/切走后回复永远不上屏」（回复本来就一直落库，缺的
+    只是前端不再傻等那一条请求）。
+    **总失败也必须落一行（src="error"）**：轮询的终止条件是「最后一行是 assistant」，
+    没有这行前端会转圈到超时。
+    """
+    import wx_chat  # 延迟导入：wx_chat 不依赖本模块，只防初始化顺序问题
+    reply, src = None, "agent"
+    try:
+        reply = wx_chat.agent_chat(agent_text, sid)
+    except Exception as exc:
+        print(f"[web-chat] agent 调用异常: {type(exc).__name__}: {exc}", flush=True)
+        reply = None
+    if not reply:
+        src = "llm"
+        try:
+            import llm_advisor as _la
+            llm_conf = _la.load_llm_conf()
+            if not (llm_conf.get("enabled") and llm_conf.get("api_key")):
+                reply = ("（LLM 没配好，所以我暂时没法说话。请在「AI 配置」里填 llm.api_key。）")
+            else:
+                reply = _la.ask(wx_chat.SYSTEM, agent_text, conf=llm_conf)
+        except Exception as exc:
+            print(f"[web-chat] 单轮回退失败: {type(exc).__name__}: {exc}", flush=True)
+            reply = None
+    if not reply:
+        src = "error"
+        reply = ("（agent 与单轮 LLM 都没能生成回复，多半是上游网关过载。"
+                 "稍后可从会话列表重看，或重新发送一次。）")
+    try:
+        _c = int(conf.get("max_reply_chars") or 8000)
+        save_message(deps, sid, "assistant", str(reply)[:_c], "", src)
+    except Exception as exc:
+        # 落库失败：轮询侧超时后提示「从会话列表重看」，这里只留日志，线程绝不抛
+        print(f"[web-chat] 对话落库失败: {type(exc).__name__}: {exc}", flush=True)
+
+
 def list_sessions(deps, limit: int = 50) -> list[dict]:
     """会话列表：每组一条（最后一条消息 + 消息数），按最近活动排序。"""
     with deps["get_conn"]() as conn, conn.cursor() as cur:

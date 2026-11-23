@@ -1,4 +1,4 @@
-﻿"""Stock Advisor - 本地股票跟踪分析服务
+"""Stock Advisor - 本地股票跟踪分析服务
 
 零成本方案：
 - 行情：腾讯公开行情接口（免费，无需 key）
@@ -20,7 +20,7 @@ import tempfile
 import shutil
 import time
 import traceback          # 守护线程/后台线程的 except 里要打栈（2026-09-25 顺手补：原来漏 import）
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import datetime as _dt_mod
 
 # 需要序列化成 ISO 字符串的数据库类型（别在函数签名里用 date 当参数名，
@@ -85,6 +85,13 @@ import broker_cash
 import holding_metrics
 import account_anchors
 import advice_followup
+import daily_assets
+import daily_pnl
+import pnl_attribution
+import liquidation_sim
+import watch_fluct
+import watch_anchor
+import kline_candle
 import wechat_mp
 import web_chat
 import wx_chat
@@ -746,6 +753,26 @@ def init_db():
         ddl += web_chat.DDL
     except Exception as exc:
         print(f"[init_db] 网页对话 DDL 跳过: {exc}", flush=True)
+    # 盈亏日历（2026-11-22 用户裁决「落库 + 调整交易记录触发重算」）：
+    # sa_daily_pnl（日行）+ sa_daily_pnl_month（月 meta），
+    # daily_pnl.py 自带 DDL（幂等）；交易/流水/锚点 9 个写入端点挂 invalidate。
+    try:
+        ddl += daily_pnl.DDL
+    except Exception as exc:
+        print(f"[init_db] 盈亏日历 DDL 跳过: {exc}", flush=True)
+    # 分钟级蜡烛K线（2026-11-23 用户裁决「必须经 101 取数、获取过的落库」）：
+    # sa_kline_minute，kline_candle.py 自带 DDL（幂等）；新浪源经 101，
+    # 历史日期库命中即回、当天重拉覆盖。
+    try:
+        ddl += kline_candle.DDL
+    except Exception as exc:
+        print(f"[init_db] 分钟K线 DDL 跳过: {exc}", flush=True)
+    # 实盘快照落库（2026-11-23 用户裁决「所有快照都落库」）：sa_trade_snapshots，
+    # 一基准日一行 + payload JSONB；trade_snapshot.py 自带 DDL（幂等）。
+    try:
+        ddl += trade_snapshot.DDL
+    except Exception as exc:
+        print(f"[init_db] 快照落库 DDL 跳过: {exc}", flush=True)
     last_exc: Exception | None = None
     _conn_fail = 0  # 连接级失败计数（跨语句累计；连接级熔断判定见下方循环）
     # 旧版 sa_strategies 是「按股票建行」的，列结构与现在完全不同，
@@ -1497,6 +1524,126 @@ def remove_watchlist(code: str):
     return {"ok": True, "removed": code}
 
 
+# ---------------- 自选股「锚定对标」（🧭，2026-11-23） ----------------
+# 每股自选可绑定一个锚定目标（如 Anthropic），对比 ARR/盈利/P/ARR/P/E，
+# 算「以目标估值为标准应涨/跌多少」。数据在手侧车 data/watch_anchor.json，
+# 与模拟盘「🎯 锚定」（paper_anchor）完全无关。计算逻辑全在 watch_anchor.py。
+
+class WatchTargetIn(BaseModel):
+    id: str = Field(default="", max_length=32, description="空=自动生成")
+    name: str = Field(max_length=40)
+    ticker: str = Field(default="", max_length=8, description="美股代码，空=纯手填估值")
+    currency: str = Field(default="USD", max_length=4, description="手填市值币种")
+    mcap_manual: float | None = Field(default=None, ge=0, description="亿原币；空=有 ticker 时自动拉")
+    arr: float | None = Field(default=None, ge=0, description="亿")
+    arr_ccy: str = Field(default="USD", max_length=4)
+    arr_latest: float | None = Field(default=None, ge=0, description="最新/前瞻 ARR 亿，空=用 arr")
+    arr_latest_ccy: str = Field(default="USD", max_length=4)
+    arr_latest_asof: str = Field(default="", max_length=30)
+    net_cash: float | None = Field(default=None, description="净现金 亿原币，负=净债务")
+    net_cash_ccy: str = Field(default="USD", max_length=4)
+    growth: float | None = Field(default=None, description="ARR 增速 %，可为负，需>-100")
+    profit: float | None = Field(default=None, description="亿，可为负（亏损）")
+    profit_ccy: str = Field(default="USD", max_length=4)
+    gm_gaap: float | None = Field(default=None, ge=0, le=100, description="毛利率·GAAP 百分数")
+    gm_channel: float | None = Field(default=None, ge=0, le=100, description="毛利率·含渠道 百分数")
+    gm_all: float | None = Field(default=None, ge=0, le=100, description="毛利率·全算力 百分数")
+    as_of: str = Field(default="", max_length=30)
+    note: str = Field(default="", max_length=200)
+
+
+class WatchBindingIn(BaseModel):
+    code: str = Field(max_length=8)
+    target_id: str = Field(max_length=32)
+    arr: float | None = Field(default=None, ge=0, description="亿")
+    arr_ccy: str = Field(default="CNY", max_length=4)
+    arr_latest: float | None = Field(default=None, ge=0, description="最新/前瞻 ARR 亿，空=用 arr")
+    arr_latest_ccy: str = Field(default="USD", max_length=4)
+    arr_latest_asof: str = Field(default="", max_length=30)
+    net_cash: float | None = Field(default=None, description="净现金 亿原币，负=净债务")
+    net_cash_ccy: str = Field(default="USD", max_length=4)
+    growth: float | None = Field(default=None, description="ARR 增速 %，可为负，需>-100")
+    profit: float | None = Field(default=None, description="亿，可为负")
+    profit_ccy: str = Field(default="CNY", max_length=4)
+    gm: float | None = Field(default=None, ge=0, le=100, description="本票毛利率百分数")
+    primary: str = Field(default="p_arr", max_length=12, description="p_arr / p_pe / p_arr_gadj(增速调整)")
+    as_of: str = Field(default="", max_length=30)
+    note: str = Field(default="", max_length=200)
+    # 多组 ARR 情景：省略/None = 保留原情景；空串/空列表 = 清空。
+    # 接受「名称|ARR亿|币种|备注[|毛利率%]」多行文本，或 [{name,arr,arr_ccy,note,gm}]。
+    scenarios: str | list[dict] | None = Field(default=None)
+
+
+def _anchor_deps() -> dict:
+    return {"quotes": fetch_quotes, "us_quote": _us_quote,
+            "fx": {"HKD": _hkd_cny_rate(), "USD": _usd_cny_rate()}}
+
+
+@app.get("/api/watch-anchor")
+def watch_anchor_view():
+    """锚定对标全量视图：目标 + 绑定 + 每票计算结果 + 本次使用的汇率。"""
+    watch_anchor.ensure_defaults()          # 首次使用写预填种子（幂等）
+    store = watch_anchor.load_store()
+    deps = _anchor_deps()
+    computed = watch_anchor.build_comparison(deps, store)
+    return {"ok": not store.get("error"), "error": store.get("error"),
+            "targets": store["targets"], "bindings": store["bindings"],
+            "computed": computed, "fx": deps["fx"],
+            "updated_at": store.get("updated_at")}
+
+
+@app.post("/api/watch-anchor/target")
+def watch_anchor_target_put(body: WatchTargetIn):
+    try:
+        item = watch_anchor.save_target(
+            tid=body.id, name=body.name, ticker=body.ticker,
+            currency=body.currency, mcap_manual=body.mcap_manual,
+            arr=body.arr, arr_ccy=body.arr_ccy, profit=body.profit,
+            profit_ccy=body.profit_ccy,
+            gm_gaap=body.gm_gaap, gm_channel=body.gm_channel, gm_all=body.gm_all,
+            arr_latest=body.arr_latest, arr_latest_ccy=body.arr_latest_ccy,
+            arr_latest_asof=body.arr_latest_asof, net_cash=body.net_cash,
+            net_cash_ccy=body.net_cash_ccy, growth=body.growth,
+            as_of=body.as_of, note=body.note)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "target": item}
+
+
+@app.delete("/api/watch-anchor/target/{tid}")
+def watch_anchor_target_del(tid: str):
+    try:
+        res = watch_anchor.delete_target(tid)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    return res
+
+
+@app.post("/api/watch-anchor/binding")
+def watch_anchor_binding_put(body: WatchBindingIn):
+    try:
+        item = watch_anchor.save_binding(
+            body.code, body.target_id, arr=body.arr, arr_ccy=body.arr_ccy,
+            profit=body.profit, profit_ccy=body.profit_ccy, gm=body.gm,
+            primary=body.primary, as_of=body.as_of, note=body.note,
+            scenarios=body.scenarios,
+            arr_latest=body.arr_latest, arr_latest_ccy=body.arr_latest_ccy,
+            arr_latest_asof=body.arr_latest_asof, net_cash=body.net_cash,
+            net_cash_ccy=body.net_cash_ccy, growth=body.growth)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "binding": item}
+
+
+@app.delete("/api/watch-anchor/binding/{code}")
+def watch_anchor_binding_del(code: str):
+    try:
+        res = watch_anchor.delete_binding(code)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    return res
+
+
 # ---------------- 持仓流水账（每笔交易一条，持仓由流水推导） ----------------
 
 class TradeIn(BaseModel):
@@ -1721,6 +1868,28 @@ def _hkd_cny_rate() -> float | None:
     return _FX_CACHE["rate"]  # 失败给旧缓存值（可能 None）
 
 
+_USD_FX_CACHE: dict = {"rate": None, "ts": 0.0}
+
+
+def _usd_cny_rate() -> float | None:
+    """美元->人民币（锚定对标折算用）。与 _hkd_cny_rate 同款：腾讯 whUSDCNY 经
+    101 `/quote`，10 分钟缓存，失败给旧缓存值（从未成功过则 None 不折算）。"""
+    import time as _time
+    now = _time.time()
+    if _USD_FX_CACHE["rate"] and now - _USD_FX_CACHE["ts"] < 600:
+        return _USD_FX_CACHE["rate"]
+    try:
+        payload = _svc_get("/quote", {"symbols": "whUSDCNY"}, timeout=15)
+        q = (payload.get("quotes") or {}).get("whUSDCNY") or {}
+        rate = _to_float(q.get("price"))
+        if rate and 6.0 < rate < 8.5:  # 合理性护栏，脏数据宁可不折
+            _USD_FX_CACHE["rate"], _USD_FX_CACHE["ts"] = rate, now
+            return rate
+    except Exception:
+        pass
+    return _USD_FX_CACHE["rate"]
+
+
 def _holdings_with_pnl(positions: list[dict]) -> list[dict]:
     """给持仓汇总挂实时行情，算浮动盈亏与累计总盈亏（浮动 + 已实现）。
 
@@ -1735,7 +1904,10 @@ def _holdings_with_pnl(positions: list[dict]) -> list[dict]:
         q = quotes.get(p["code"], {}) if p["net_shares"] > 0 else {}
         p["quote"] = q
         price = q.get("price")
-        is_hk = q.get("market") == "hk" and rate
+        # 币种按代码判，不能依赖行情是否存在：已清仓港股没有 quote，
+        # 旧写法 is_hk=False 会把它的已实现盈亏按 1.0 混进人民币合计
+        #（09896 清仓后 realized 252 HKD 被当成 252 CNY，系统累计少折 ¥37.88）。
+        is_hk = _market_of(p["code"]) == "hk" and rate
         p["fx_rate"] = rate if is_hk else None
         if p["net_shares"] > 0 and isinstance(price, (int, float)) and price > 0:
             p["price"] = price
@@ -1967,8 +2139,386 @@ def account_anchors_put(body: AccountAnchorIn):
                                      body.note, asof, sysp)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（锚点现金是整条曲线的基准）
     v = _account_view()
     return {"ok": True, "anchors": saved, "computed": v["computed"]}
+
+
+# ---- 每日账户真实总资产曲线（2026-11-20）----
+# 在线日K按代码缓存：一次取 250 根覆盖期初（2026-01-09，约 215 个交易日）以来的
+# 全历史 —— 2026-11-22 盈亏日历要回补 1~4 月，160 根只回溯到 ~2026-04 会缺价。
+# 本地 sa_market_kline 停在 2026-09-30（11 月无数据），A 股价格只能走 101 /kline；
+# 统一两市都走在线，口径一致（前复权收盘价）。
+_DA_KLINE_CACHE: dict = {}
+_DA_KLINE_LOCK = threading.Lock()
+_DA_KLINE_TTL = 1800.0
+
+
+def _da_kline(code: str) -> list[str]:
+    now = time.time()
+    with _DA_KLINE_LOCK:
+        hit = _DA_KLINE_CACHE.get(code)
+        if hit and now - hit[0] < _DA_KLINE_TTL:
+            return hit[1]
+    lines = _em_kline_fields(_tx_symbol(code), 250, "f51,f53")
+    with _DA_KLINE_LOCK:
+        _DA_KLINE_CACHE[code] = (now, lines)
+    return lines
+
+
+@app.get("/api/daily-assets")
+def daily_assets_get(month: str = "", check: int = 1):
+    """当月每日账户真实总资产（折人民币）+ 峰值。month=YYYY-MM，空=当月。
+
+    严格走账户锚点口径：真实总资产 = 当日持仓市值 + 当日真实现金；
+    真实现金从锚点现金按已录入流水/出入金逐日回溯或前推，不拿系统推算值冒充。
+    """
+    fx, fx_source = _ts_fx()
+    today = datetime.now().strftime("%Y-%m-%d")
+    # 账户锚点视图只拉一次：既给今日实时市值做精度覆盖，也给终点做对齐校验。
+    try:
+        computed = (_account_view().get("computed") or {})
+    except Exception:
+        computed = {}
+    deps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "load_anchors": account_anchors.load_store,
+        "query_trades": lambda end: _query_trades(end=end),
+        "list_flows": broker_cash.list_flows,
+        "kline": _da_kline,
+        "today_mv_cny": lambda: computed.get("holdings_mv_cny"),
+    }
+    out = daily_assets.build_series(deps, month=month.strip() or None, today=today)
+    out["fx_source"] = fx_source
+    out["pnl_gap_cny"] = computed.get("pnl_gap_cny")
+    if check and out.get("ready") and out.get("rows"):
+        # 当前月的末行 = 账户最新状态，应贴近 /api/account-anchors 的 real_assets_cny
+        # （实时市值覆盖后逐分一致）。历史月的末行不是当前状态，不做这种对齐比较。
+        if (month.strip() or today[:7]) != today[:7]:
+            out["anchor_check"] = {"skipped": "历史月份不与当前账户卡片对齐"}
+        else:
+            try:
+                ref = computed.get("real_assets_cny")
+                last = out["rows"][-1]
+                out["anchor_check"] = {
+                    "date": last["date"],
+                    "series_total_cny": last["total_cny"],
+                    "account_real_assets_cny": ref,
+                    "diff_cny": None if ref is None else round(last["total_cny"] - float(ref), 2),
+                }
+            except Exception as exc:
+                out["anchor_check"] = {"error": str(exc)}
+    return {"ok": True, **out}
+
+
+# ---- 盈亏日历（2026-11-22）：每日/每月投资盈亏，落库 + 写入触发重算 ----
+# 口径（用户裁决）：day_pnl = 总资产日变动 − 区间净出入金（入金不算盈利）。
+# 历史月走落库 fast path；当前月实时算、闭盘行落库；交易/流水/锚点的 9 个
+# 写入端点成功后调 daily_pnl.invalidate 全量清，下次访问按月懒重算并向后回补。
+
+def _daily_pnl_deps(today: str, need_account: bool = True):
+    """与 /api/daily-assets 同一条 deps 线（锚点口径 + 在线日K + 实时市值覆盖）。
+
+    need_account=False 供历史月归因用：只读落库/回补，不需要 /api/account-anchors
+    的实时市值（_account_view 会拉行情，历史月纯属浪费）。
+    """
+    fx, fx_source = _ts_fx()
+    computed = {}
+    if need_account:
+        try:
+            computed = (_account_view().get("computed") or {})
+        except Exception:
+            computed = {}
+    deps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "load_anchors": account_anchors.load_store,
+        "query_trades": lambda end: _query_trades(end=end),
+        "list_flows": broker_cash.list_flows,
+        "kline": _da_kline,
+        "today_mv_cny": lambda: computed.get("holdings_mv_cny"),
+    }
+    return deps, fx_source
+
+
+@app.get("/api/daily-pnl")
+def daily_pnl_get(month: str = ""):
+    """盈亏日历：某月每日投资盈亏（历史月落库直读，未落库则计算+回补+落库）。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    deps, fx_source = _daily_pnl_deps(today)
+    conn = get_conn()
+    try:
+        out = daily_pnl.build_month(deps, conn, month.strip() or None, today=today)
+        conn.commit()
+    finally:
+        conn.close()
+    out["fx_source"] = fx_source
+    return out
+
+
+@app.get("/api/daily-pnl/months")
+def daily_pnl_months():
+    """已落库月份的月度盈亏聚合（年览条）。只读落库表，不触发计算。"""
+    conn = get_conn()
+    try:
+        rows = daily_pnl.load_all_rows(conn)
+    finally:
+        conn.close()
+    return {"ok": True, "months": daily_pnl.monthly_aggregates(rows)}
+
+
+@app.post("/api/daily-pnl/recompute")
+def daily_pnl_recompute(month: str = ""):
+    """强制重算某月（fx 漂移 / 手工刷新用）。month=YYYY-MM，空=当月。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    m = month.strip() or today[:7]
+    deps, fx_source = _daily_pnl_deps(today)
+    conn = get_conn()
+    try:
+        daily_pnl.delete_month(conn, m)
+        conn.commit()
+        out = daily_pnl.build_month(deps, conn, m, today=today)
+        conn.commit()
+    finally:
+        conn.close()
+    out["fx_source"] = fx_source
+    out["recomputed"] = m
+    return out
+
+
+# ---- 月度逐股盈亏归因（2026-11-24）：为什么这个月亏/赚，哪几只票造成的 ----
+# 口径（用户裁决）：个股本月盈亏 = 期末市值 − 期初市值 + 期间净卖出（卖出为正）；
+# 所有票加总 = /api/daily-pnl 的当月合计。历史月用落库时冻结的 fx，不拿今天汇率重算。
+@app.get("/api/pnl-attribution")
+def pnl_attribution_get(month: str = ""):
+    """月度逐股盈亏归因，与盈亏日历的月度合计逐分对账。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    m = (month.strip() or today[:7])
+    if (len(m) != 7 or m[4] != "-" or not m[:4].isdigit() or not m[5:].isdigit()
+            or not 1 <= int(m[5:]) <= 12):
+        raise HTTPException(400, "month 格式应为 YYYY-MM")
+    # 先拿盈亏日历的月度合计（历史月落库 fast path）；归因必须能对上这个数。
+    deps, fx_source = _daily_pnl_deps(today, need_account=(m == today[:7]))
+    conn = get_conn()
+    try:
+        cal = daily_pnl.build_month(deps, conn, m, today=today)
+        conn.commit()
+    finally:
+        conn.close()
+    if not cal.get("ok"):
+        return {"ok": False, "month": m, "rows": [], "summary": None,
+                "error": cal.get("error") or "该月没有可归因的数据",
+                "notes": list(cal.get("meta", {}).get("notes") or [])}
+
+    fx = cal.get("fx") or deps["fx"]()
+    adeps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "query_trades": lambda end: _query_trades(end=end),
+        "kline": _da_kline,
+        "names": _stock_names,
+    }
+    ref = (cal.get("summary") or {}).get("pnl_cny")
+    out = pnl_attribution.build(adeps, m, today=today, reference_total=ref)
+    out["fx_source"] = fx_source
+    out["partial"] = (m == today[:7])     # 当月未收官：期末价是今天的盘中价
+    out["daily_pnl"] = {
+        "pnl_cny": ref,
+        "persisted": cal.get("persisted"),
+        "trading_days": (cal.get("summary") or {}).get("days"),
+    }
+    return out
+
+
+# ---- 清仓模拟（2026-11-24）：某日收盘清仓 vs 现在，累计总盈亏 ----
+# 口径 = 持仓页「累计总盈亏(系统)」：已实现 + 浮动，逐笔可复算；未计费用/汇兑。
+# 清仓假设：按所选日收盘价一次性卖光，之后空仓不动。差额拆「纯行情 / 后续交易」。
+@app.get("/api/liquidation-sim")
+def liquidation_sim_get(date: str = ""):
+    """某日收盘清仓的累计盈亏，以及比现在少亏/少赚多少。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    d = (date.strip() or today)
+    if (len(d) != 10 or d[4] != "-" or d[7] != "-" or not d[:4].isdigit()
+            or not d[5:7].isdigit() or not d[8:].isdigit()):
+        raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+    try:
+        datetime.strptime(d, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, "date 不是有效日期")
+    if d > today:
+        raise HTTPException(400, "未来日期还没有行情，无法模拟")
+    fx, fx_source = _ts_fx()
+    deps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "query_trades": lambda end: _query_trades(end=end),
+        "kline": _da_kline,
+        "quotes": _ts_now_prices,
+        "names": _stock_names,
+    }
+    out = liquidation_sim.build(deps, d, today=today)
+    out["fx_source"] = fx_source
+    return out
+
+
+# ---- 自选股区间波动对比（2026-11-23）：指定日期→现在的涨跌幅，多选 ----
+# 基准价 = 日期收盘（trade_snapshot.parse_close_on，≤date 回看周末/节假日）；
+# 现价 = 实时 quote（失败兜底 K 线末根）；K 线复用 _da_kline（250 根、双市场、30 分钟缓存）。
+
+@app.get("/api/watchlist-fluctuation")
+def watchlist_fluctuation(date: str = "", codes: str = ""):
+    """区间波动对比：date=YYYY-MM-DD 基准日；codes 逗号分隔，空=全部自选。"""
+    d = _parse_trade_date(date, "基准日期")
+    if not d:
+        raise HTTPException(400, "基准日期必填（YYYY-MM-DD）")
+    today = datetime.now().strftime("%Y-%m-%d")
+    if d > today:
+        raise HTTPException(400, "基准日期不能晚于今天")
+    if codes.strip():
+        code_list = codes
+    else:
+        conn = get_conn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT code FROM sa_watchlist")
+                code_list = [r[0] for r in cur.fetchall()]
+        finally:
+            conn.close()
+    deps = {
+        "klines": _da_kline,
+        "quotes": fetch_quotes,
+        "names": _stock_names,
+    }
+    return watch_fluct.build_comparison(deps, d, code_list, today=today)
+
+
+# ---- 自选股常用均线（2026-11-23）：MA5/10/20/30/60，前复权收盘 ----
+# 复用 _da_kline（250 根、进程缓存 30 分钟）+ watch_fluct.fetch_klines 并发；
+# 前端在自选表渲染后异步回填（同量能列模式），不拖慢主表首屏。
+
+@app.get("/api/watchlist-ma")
+def watchlist_ma():
+    """自选全部代码的常用均线（ma5/ma10/ma20/ma30/ma60，不足 N 根为 null）。"""
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code FROM sa_watchlist")
+            codes = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    kmap = watch_fluct.fetch_klines(_da_kline, codes)
+    ma_out = {}
+    for c in codes:
+        closes = [p for _, p in watch_fluct.parse_series(kmap.get(c))]
+        ma_out[c] = {f"ma{n}": watch_fluct.ma_last(closes, n)
+                     for n in (5, 10, 20, 30, 60)}
+    return {"ok": True, "ma": ma_out}
+
+
+# ---- 分钟级蜡烛K线（2026-11-23）：具体股票 × 具体日期，落库 ----
+# 数据链二选一（用户裁决「加开关：本地请求还是远程获取，默认远程」）：
+#   src=remote（默认）：本机 → 101 /kline（source=sina 新浪 A 股分钟）→ 港股/1分钟无源报错；
+#   src=local：本机直连东财 push2his（101 出口东财被封锁、本机实测可用）——
+#              A+港均支持、任意历史日期（klt=1 仍仅最近交易日）。
+# 两种模式落同一张 sa_kline_minute（source=sina/em），历史日期库命中即回。
+
+_EM_PUSH_HOSTS = (
+    "push2his.eastmoney.com", "63.push2his.eastmoney.com",
+    "91.push2his.eastmoney.com", "48.push2his.eastmoney.com",
+    "34.push2his.eastmoney.com", "7.push2his.eastmoney.com",
+)
+_EM_HOST_LOCK = threading.Lock()
+_EM_HOST_OK: str | None = None   # 最近一次成功的镜像（放队首先试，CDN 封锁随机且会漂移）
+
+
+def _fetch_minute_kline(code: str, klt: int, date: str, src: str = "remote"):
+    """分钟K原始行。返回 {"lines": [...], "source": "sina"|"em"}。
+
+    remote 走 101 data_service（服务端已按 beg/end 过滤到该日）。
+    local 直连东财 push2his——**多镜像轮换**：东财反爬按 (镜像×市场×时间) 间歇性
+    RST（2026-11-23 实测：主域上午通下午断、63 号镜像港股 5/5 稳定而 A 股不通），
+    逐镜像试 + 成功宿主记忆 + 两轮退避；全失败提示切回远程。
+    """
+    secid = _em_secid(_tx_symbol(code))
+    if not secid:
+        raise ValueError(f"无法转 secid（code={code}）")
+    if src == "local":
+        import requests as _rq
+        with _EM_HOST_LOCK:
+            first = _EM_HOST_OK
+        hosts = ([first] if first else []) + [h for h in _EM_PUSH_HOSTS if h != first]
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36",
+            "Referer": "https://quote.eastmoney.com/",
+        }
+        last_err: Exception | None = None
+        for round_no in range(2):        # 反爬间歇性：全镜像败一轮后稍候再试一轮
+            for h in hosts:
+                try:
+                    sess = _rq.Session()
+                    sess.trust_env = False
+                    resp = sess.get(f"https://{h}/api/qt/stock/kline/get", params={
+                        "secid": secid, "klt": int(klt), "fqt": 1, "lmt": 400,
+                        "fields1": "f1,f2,f3",
+                        "fields2": "f51,f52,f53,f54,f55,f56,f57",
+                        "beg": date.replace("-", ""), "end": date.replace("-", ""),
+                        "source": "pc",
+                    }, headers=headers, timeout=12)
+                    resp.raise_for_status()
+                    lines = ((resp.json() or {}).get("data") or {}).get("klines") or []
+                    if lines:
+                        with _EM_HOST_LOCK:
+                            globals()["_EM_HOST_OK"] = h
+                        return {"lines": lines, "source": "em"}
+                    last_err = RuntimeError(f"{h} 返回 0 根")
+                except Exception as exc:     # noqa: BLE001  换下一个镜像继续
+                    last_err = exc
+            if round_no == 0:
+                time.sleep(1.5)
+        raise ValueError(f"东财直连全部镜像失败（反爬间歇性 RST，封锁按分钟级漂移："
+                         f"稍后重试本地、或切回「远程」；已落库的日期不受影响）: {last_err}")
+    resp = _svc_get("/kline", {"secid": secid, "days": 1023,
+                               "klt": int(klt), "beg": date, "end": date,
+                               "source": "sina"})
+    return {"lines": resp.get("klines") or [], "source": "sina"}
+
+
+@app.get("/api/kline-candle")
+def kline_candle_get(code: str = "", date: str = "", klt: int = 5,
+                     refresh: int = 0, src: str = "remote"):
+    """分钟K线蜡烛图数据。code=A股(6位)/港股(5位)；date=YYYY-MM-DD；klt=5/15/30/60；
+    src=remote（默认，经101新浪，仅A股）| local（直连东财，A+港、任意历史日期）。"""
+    c = _normalize_code(code)
+    if not c:
+        raise HTTPException(400, "code 必填（A股 6 位 / 港股 5 位）")
+    src = (src or "remote").strip().lower()
+    if src not in ("remote", "local"):
+        raise HTTPException(400, "src 只能是 remote（默认，经101）或 local（直连东财）")
+    if _market_of(c) == "hk" and src != "local":
+        raise HTTPException(400, "港股分钟K需 src=local（直连东财）：101 出口东财被封锁、"
+                                 "新浪港股分钟接口不可用，101 侧无港股分钟源")
+    d = _parse_trade_date(date, "日期")
+    if not d:
+        raise HTTPException(400, "date 必填（YYYY-MM-DD）")
+    today = datetime.now().strftime("%Y-%m-%d")
+    if d > today:
+        raise HTTPException(400, "date 不能晚于今天")
+    deps = {
+        "fetch": _fetch_minute_kline,
+        "names": _stock_names,
+    }
+    conn = get_conn()
+    try:
+        out = kline_candle.build_candle(deps, c, klt, d, today=today,
+                                        refresh=bool(refresh), conn=conn, src=src)
+        conn.commit()
+    finally:
+        conn.close()
+    if not out.get("ok"):
+        raise HTTPException(400, out.get("error") or "分钟K获取失败")
+    return out
 
 
 def _parse_trade_date(value: str, field: str = "日期") -> str | None:
@@ -2062,6 +2612,7 @@ def add_trade(trade: TradeIn):
                 (code, trade_date, side, trade.shares, trade.price, trade.note.strip(),
                  trade.strategy_id))
             trade_id = cur.fetchone()[0]
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "id": trade_id, "code": code, "side": side,
             "shares": trade.shares, "price": trade.price, "trade_date": trade_date}
 
@@ -2072,6 +2623,7 @@ def remove_trade(trade_id: int):
         cur.execute("DELETE FROM sa_trades WHERE id = %s", (trade_id,))
         if cur.rowcount == 0:
             raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": trade_id}
 
 
@@ -2083,6 +2635,7 @@ def remove_holding(code: str):
         cur.execute("DELETE FROM sa_trades WHERE code = %s", (normalized,))
         if cur.rowcount == 0:
             raise HTTPException(404, f"{normalized} 无交易流水")
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": normalized, "trades_deleted": cur.rowcount}
 
 
@@ -2245,9 +2798,36 @@ def trade_snapshots_report(date: str = ""):
     flows = broker_cash.load_store().get("flows", [])
     rep = trade_snapshot.build_report(snap, trades, prices, fx,
                                       _stock_names(sorted(codes)), cash_flows=flows)
+    # 今年累计盈亏（2026-11-23 用户指正「实际亏损 −66.07万对不上」后改主口径）：
+    #   主口径 = **系统口径**（Σ total_pnl_cny：浮动+已实现，1-9 起全流水，
+    #   未计费用/汇兑）——与报告里的躺平段、操作差额同一套推演口径，分解才自洽。
+    #   用户实测券商 −66.07万 vs 系统 −65.51万，差 ≈5.6k ≈ 费用+汇兑折算（已知边界）。
+    #   锚点口径（real_pnl_now_cny，手填基准联动）降级为参考行——它与系统口径差
+    #   ≈8万 = 未覆盖缺口（手填基准 vs 系统推演，含 9-9 前盈亏/费用/手填误差）。
+    #   若快照后不操作 = 快照前盈亏(= 系统累计 − 该快照操作差额) ＋ 躺平段盈亏
+    #   （「保持这个快照持仓不动，今年应该亏多少」——用户公式）。
+    #   差额 = 实际 − 不动 = 快照后操作比躺平多亏/少赚。
+    view = _account_view()
+    computed = view.get("computed") or {}
+    delta_cny = rep["totals"]["delta_cny"]
+    flat_gain = rep["totals"].get("flat_gain_cny")
+    ytd_total = round(float(computed.get("system_total_pnl_cny") or 0.0), 2)
+    anchor_real = computed.get("real_pnl_now_cny")
+    before = round(ytd_total - delta_cny, 2)
+    flat_total = (round(before + float(flat_gain), 2)
+                  if flat_gain is not None else None)
+    ytd = {"total": ytd_total, "delta": delta_cny, "before": before,
+           "flat_gain": flat_gain, "flat_total": flat_total,
+           "gap_vs_flat": (round(ytd_total - flat_total, 2)
+                           if flat_total is not None else None),
+           "anchor_real_pnl": anchor_real,
+           "anchor_gap": (round(float(anchor_real) - ytd_total, 2)
+                          if anchor_real is not None else None),
+           "source": "system", "snap_date": snap["date"]}
     return {"ok": True, "report": rep, "fx_source": fx_source,
             "external_flow_count": rep["totals"]["external_flow_count"],
-            "account": _account_view(),       # 真实现金/总参考收益锚点，供对账行使用
+            "account": view,                  # 真实现金/总参考收益锚点，供对账行使用
+            "ytd": ytd,
             "asof": datetime.now().isoformat(timespec="seconds")}
 
 
@@ -2294,6 +2874,7 @@ def cash_flows_add(body: CashFlowIn):
             body.side, body.amount, body.currency, body.note, body.account)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（出入金不算盈亏但要平移现金）
     return {"ok": True, "flow": flow}
 
 
@@ -2316,6 +2897,7 @@ def cash_flows_update(body: CashFlowUpdate):
         raise HTTPException(400, str(exc))
     if flow is None:
         raise HTTPException(404, f"没有这笔转账 #{fid}")
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "flow": flow}
 
 
@@ -2325,6 +2907,7 @@ def cash_flows_delete(id: str = ""):
         raise HTTPException(400, "id 不能为空")
     if not broker_cash.delete_flow(id.strip()):
         raise HTTPException(404, f"没有这笔转账 #{id.strip()}")
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": id.strip()}
 
 
@@ -4958,14 +5541,25 @@ def alerts_upcoming(days: int = 0):
         reduce_lookback_days=int(conf.get("reduce_lookback_days",
                                           alerts_mod.DEFAULT_REDUCE_LOOKBACK)),
         include_reduce=bool(conf.get("reduce_enabled", True)))
+    # 港股解禁并入同一块（2026-11-24 用户要求「告警下面 A 股港股都包含」）。
+    # 自动合并为主：镜像陈旧才拉一次 101（3 秒超时）；人工补录只兜底扫描漏掉的。
+    hk_ok, hk_sync_err = _sync_hk_alert_mirror()
+    hk_events, hk_read_err = _load_hk_alert_events(days)
+    events += hk_events
     # 带上图标/中文标签，页面直接渲染，别让前端再写一份 type->文案的映射
     for e in events:
         icon, label = alerts_mod.KIND_META.get(e["type"], ("•", e["type"]))
         e["icon"], e["label"] = icon, label
+    # 两类事件合并后重新按日期倒序（减持在过去 vs 解禁在未来，混排才有「最新的先看」语义）
+    events.sort(key=lambda e: (e.get("event_date") or "", -(e.get("cap_yi") or 0)),
+                reverse=True)
     return {"days": days,
             "reduce_lookback_days": int(conf.get("reduce_lookback_days",
                                                   alerts_mod.DEFAULT_REDUCE_LOOKBACK)),
-            "events": events}
+            "events": events,
+            "hk_count": len(hk_events),
+            "hk_source": ("auto" if hk_ok else "stale"),
+            "hk_error": hk_sync_err or hk_read_err}
 
 
 # ---------------- 港股供给冲击（IPO 锁定期 / 融资禁售承诺）----------------
@@ -4989,6 +5583,157 @@ def alerts_upcoming(days: int = 0):
 # 服务支持哪些股票。
 
 HK_SUPPLY_URL = os.environ.get("HK_SUPPLY_URL", "http://101.43.25.101:8090")
+
+# ---------------- 港股解禁并入首页告警（2026-11-24 用户要求）----------------
+# 首页「解禁/增发/减持告警」原来只有 A 股（东财报表），港股那条线扫到了
+# ipo_lockup 条款却只在下方「港股解禁期」区块显示 —— 用户明确要求「港股扫到了
+# 也要录入，告警下面 A 股港股都包含」。
+#
+# ⚠️ 为什么用本地镜像而不是在告警里直接请求 101：hk_supply_last() 的超时是
+#    30 秒，塞进首页会让「加载告警」被网络拖住（101 不通时尤其明显）。
+#    镜像由 /api/hk-supply/last 成功返回时顺手刷新，告警只读本地文件，零网络。
+HK_ALERT_MIRROR = DATA_DIR / "hk_supply_alert_mirror.json"
+HK_MANUAL_EVENTS = DATA_DIR / "hk_supply_manual_events.json"
+
+
+def _hk_trim_num(n: float, digits: int = 2) -> str:
+    """去掉无意义的小数尾零（不用 alerts._trim，那是私有实现）。"""
+    s = f"{n:.{digits}f}".rstrip("0").rstrip(".")
+    return s or "0"
+
+
+def hk_lockup_to_events(items: list, days: int = 183) -> list[dict]:
+    """把港股扫描出的 ipo_lockup 条款转成首页告警事件格式。
+
+    ⚠️ 只取 ipo_lockup（股东锁定期满 = 这批股票真的可以卖了）；
+       issuer_pledge（发行人承诺不发新股）**不是股份解禁**，用户 2026-10-12
+       明确要求两条线绝不能混。所以这里刻意忽略 issuer_pledge。
+    ⚠️ 金额是「按现价估算」的港币，直接写进 cap_txt 并标币种；
+       不塞进 cap_yi —— 那是 A 股人民币口径，混进去前端会显示「亿元」误导。
+    ⚠️ 只收窗口内**未来**事件；缺 unlock_date 的一律跳过（不编日期）。
+    """
+    today = date.today()
+    try:
+        end = today + timedelta(days=max(1, min(int(days or 183), 366)))
+    except (TypeError, ValueError):
+        end = today + timedelta(days=183)
+    out = []
+    for it in items or []:
+        code = str(it.get("code") or "").strip()
+        if not code:
+            continue
+        name = it.get("name") or code
+        for cl in it.get("ipo_lockup") or []:
+            raw_date = str(cl.get("unlock_date") or "")[:10]
+            try:
+                dt = date.fromisoformat(raw_date)
+            except ValueError:
+                continue
+            if not (today <= dt <= end):
+                continue
+            shares = cl.get("amount_shares") or cl.get("shares")
+            pct = cl.get("amount_pct") or cl.get("pct")
+            amt = cl.get("amount")               # 港币元，按现价估算
+            bits = []
+            if shares and isinstance(shares, (int, float)) and shares > 0:
+                bits.append(alerts_mod.fmt_shares(shares))
+            if pct and isinstance(pct, (int, float)) and pct > 0:
+                bits.append(f"{_hk_trim_num(float(pct))}%")
+            cap_txt = ""
+            if amt and isinstance(amt, (int, float)) and amt > 0:
+                cap_txt = f"约{_hk_trim_num(amt / 1e8)}亿港元（按现价估算）"
+            party = str(cl.get("party") or "").strip()
+            detail = "港股股东锁定期届满"
+            if party:
+                detail += f"·{party}"
+            detail += "·来源：港交所公告解析"
+            out.append({
+                "event_date": raw_date, "code": code, "name": name,
+                "type": "lift", "market": "hk", "source": "hk_scan",
+                "shares_txt": " / ".join(bits), "cap_txt": cap_txt,
+                "detail": detail,
+                "quote": str(cl.get("quote") or "")[:300],
+                "announcement": str(cl.get("_title") or "")[:200],
+            })
+    out.sort(key=lambda e: (e["event_date"], e["code"]))
+    return out
+
+
+def _load_hk_alert_events(days: int = 183) -> tuple[list[dict], str | None]:
+    """读本地镜像 + 人工核实补录的事件（都不发网络请求）。
+
+    返回 (events, error)。错误只在**两个文件都读不到**时给出；单个文件坏
+    不影响另一边，避免一条脏数据让整块告警消失。
+    """
+    events, errors = [], []
+    for path, tag in ((HK_MANUAL_EVENTS, "manual"), (HK_ALERT_MIRROR, "mirror")):
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            raw = d.get("events", []) if tag == "manual" else d.get("items", [])
+            events += (hk_lockup_to_events(raw, days) if tag == "mirror"
+                       else [e for e in raw if isinstance(e, dict)])
+        except FileNotFoundError:
+            pass
+        except Exception as exc:                      # noqa: BLE001
+            errors.append(f"{path.name}:{str(exc)[:60]}")
+    # 人工事件也遵守 days 窗口（解禁日过了就不再占首页位置）
+    today_iso = date.today().isoformat()
+    end_iso = (date.today() + timedelta(days=max(1, min(int(days or 183), 366)))).isoformat()
+    events = [e for e in events
+              if e.get("market") == "hk" and e.get("event_date", "")[:10] >= today_iso
+              and e.get("event_date", "")[:10] <= end_iso]
+    # 同一票同一天同类型去重：人工补录优先（它通常是扫描漏掉、人工核实的）
+    seen, dedup = set(), []
+    for e in sorted(events, key=lambda x: (x.get("source") != "manual",
+                                           x.get("event_date", ""), x.get("code", ""))):
+        k = (e.get("type"), e.get("code"), e.get("event_date"))
+        if k in seen:
+            continue
+        seen.add(k)
+        dedup.append(e)
+    dedup.sort(key=lambda e: (e.get("event_date", ""), e.get("code", "")), reverse=True)
+    return dedup, ("；".join(errors) or None)
+
+
+def _refresh_hk_alert_mirror(items: list) -> None:
+    """/api/hk-supply/last 拿到新结果时刷新镜像（失败不影响主流程）。"""
+    try:
+        HK_ALERT_MIRROR.write_text(
+            json.dumps({"saved_at": datetime.now().isoformat(timespec="seconds"),
+                        "items": items or []}, ensure_ascii=False, indent=1),
+            encoding="utf-8")
+    except Exception as exc:                          # noqa: BLE001
+        print(f"[hk-alert] mirror write failed: {exc}", flush=True)
+
+
+HK_ALERT_MIRROR_TTL = 6 * 3600                      # 镜像 6 小时内算新鲜
+
+
+def _sync_hk_alert_mirror(force: bool = False) -> tuple[bool, str | None]:
+    """镜像缺失/陈旧时主动拉一次 101，让「自动合并」成为主路径。
+
+    用户 2026-11-24 要求「优先自动合并」——不能等用户点开港股区块才刷新。
+    但首页告警也不能被 101 的网络问题拖死：3 秒超时，失败就沿用旧镜像，
+    并把原因透出到 API 响应，前端可显式提示「港股数据未更新」。
+    """
+    if not force:
+        try:
+            if time.time() - HK_ALERT_MIRROR.stat().st_mtime < HK_ALERT_MIRROR_TTL:
+                return True, None
+        except OSError:
+            pass
+    try:
+        r = requests.get(HK_SUPPLY_URL + "/last", timeout=3)
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        d = r.json()
+        items = d.get("items") or []
+        # found=False / 空结果**不覆盖**旧镜像：解析服务暂时没结果 != 没有解禁
+        if d.get("found") and items:
+            _refresh_hk_alert_mirror(items)
+        return True, None
+    except Exception as exc:                          # noqa: BLE001
+        return False, str(exc)[:100]
 
 
 def _hk_watchlist_codes() -> list[str]:
@@ -5086,6 +5831,9 @@ def hk_supply_last():
                 "error": "读上次结果失败：%s" % str(exc)[:160]}
     d["items"] = _hk_attach_market(d.get("items") or [])
     d["service_url"] = HK_SUPPLY_URL
+    # 顺手刷新首页告警的本地镜像（带现价/金额的 items），这样告警不用再走网络
+    if d.get("found") and d["items"]:
+        _refresh_hk_alert_mirror(d["items"])
     return d
 
 
@@ -5775,9 +6523,10 @@ def supply_events_calendar(days: int = 30):
 def global_markets_snapshot(days: int = 30):
     """美日韩 + 港股 + A股 相对强弱，含「港资抽离」信号。
 
-    KOSPI **取不到**（push2 被封 / 新浪 int_* 全空 / akshare 历史 KeyError，
-    2026-10-06 三条路径实测），返回体里如实标注，不用其它指标冒充。
-    美股/日经只有**当日**涨跌（无历史源），A股/港股有 5 日/20 日。
+    日经/KOSPI 走 101 `/global-index`（东财 100.N225 / 100.KS11，带 f124
+    报价时间），101 失败才降级本机；新浪 int_nikkei 已失真约 25%，停用。
+    两地休市不同步时不做跨市场信号；日韩无历史日K，只算当日涨跌。
+    A股/港股有 5 日/20 日。
     """
     try:
         r = global_markets.check_once(days=max(5, min(days, 60)))
@@ -5787,6 +6536,23 @@ def global_markets_snapshot(days: int = 30):
     except Exception as exc:
         traceback.print_exc()
         return {"ok": False, "error": str(exc)}
+
+
+def _global_early_brief() -> list[str]:
+    """盘前 8:00–9:30 的日韩领先参考；窗口外返回空（不污染盘后/手动简报）。
+
+    日韩 9:00 当地 = 北京 8:00，A 股 9:30 开盘时已连续交易 1.5 小时。
+    取数失败只写一行说明，不编造点位；休市/非当日会在文本里标出。
+    """
+    now = datetime.now()
+    if not (8 <= now.hour < 9 or (now.hour == 9 and now.minute <= 30)):
+        return []
+    try:
+        r = global_markets.check_once(days=30)
+        global_markets.append_snapshot(r)
+        return global_markets.render_early_session(r["spot"])
+    except Exception as exc:
+        return [f"【日韩早盘领先参考】取数失败：{str(exc)[:120]}"]
 
 
 def _t_advisory_loop():
@@ -6743,6 +7509,7 @@ def t_record(rec: TRecordIn):
                     (rec.code, d, rec.side, int(rec.shares), float(rec.price), note))
         tid = cur.fetchone()[0]
         conn.commit()
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "id": tid, "code": rec.code, "name": name,
             "side": rec.side, "shares": rec.shares, "price": rec.price,
             "trade_date": d, "note": note,
@@ -10390,13 +11157,28 @@ def _chat_transfer_prepare(body: "ChatSendIn", text: str,
                                   "src": "agent", "created_at": None}}
 
 
+# 后台生成守卫：同一会话同时只跑一个生成线程（nanobot 的 session 历史是它自己的
+# 存储，两条并发会把上下文顺序写乱；见 chat_send 内注释）。
+_chat_gen_lock = threading.Lock()
+_chat_gen_pending: set[str] = set()
+
+
+def _chat_gen_worker(sid: str, deps: dict, conf: dict, agent_text: str) -> None:
+    try:
+        web_chat.generate_reply(deps, conf, sid, agent_text)
+    finally:
+        with _chat_gen_lock:
+            _chat_gen_pending.discard(sid)
+
+
 @app.post("/api/chat/send")
 def chat_send(body: ChatSendIn):
-    """网页对话主链路（同步返回，前端在等待时显示 typing）：
+    """网页对话主链路（2026-11-21 起异步返回；前端轮询 history 直到回复落库）：
 
-    存 user 行 → 有图先让视觉模型看图（尽力看，失败如实说）→
-    拼进文本交给 nanobot agent（session 隔离 `web:<sid>`，同 agent 同工具）→
-    失败回退单轮 LLM → 存 assistant 行 → **双行返回**（前端不用再拉 history）。
+    存 user 行（立刻）→ 有图先让视觉模型看图（尽力看，失败如实说）→
+    后台线程把文本交给 nanobot agent（session 隔离 `web:<sid>`，同 agent 同工具）→
+    失败回退单轮 LLM → 总失败也落一行（src=error）→ 前端轮询看到 assistant 行即渲染。
+    agent 一轮可能 4~9 分钟（工具循环 × 网关延迟），同步返回会让「刷新/切走」丢回复。
     """
     import base64 as _b64mod
     conf = _chat_conf()
@@ -10440,50 +11222,30 @@ def chat_send(body: ChatSendIn):
                           "可请他用文字描述，或稍后再发一次。")
             user_text = f"[图片：{body.img_name}]"
 
-    # 1) agent（本机 nanobot，工具有罩子，session 与微信隔离）。
-    #    ⚠️ 不传 conf：agent 的 agent_url/timeout/model 在 wx_chat 段（或其默认值），
-    #    传 web_chat 的 conf 会拿不到 agent_url → 连试都不试就回退 LLM（2026-11-09 修）。
-    reply, src = None, "agent"
-    try:
-        reply = wx_chat.agent_chat(agent_text, body.sid)
-    except Exception as exc:
-        print(f"[web-chat] agent 调用异常: {type(exc).__name__}: {exc}", flush=True)
-        reply = None
-    # 2) 回退：单轮 LLM（无工具；同 wx_chat.build_reply 的回退层级）
-    if not reply:
-        src = "llm"
-        try:
-            import llm_advisor as _la
-            llm_conf = _la.load_llm_conf()
-            if not (llm_conf.get("enabled") and llm_conf.get("api_key")):
-                reply = ("（LLM 没配好，所以我暂时没法说话。请在「AI 配置」里填 llm.api_key。）")
-            else:
-                reply = _la.ask(wx_chat.SYSTEM, agent_text, conf=llm_conf)
-        except Exception as exc:
-            print(f"[web-chat] 单轮回退失败: {type(exc).__name__}: {exc}", flush=True)
-            reply = None
-    if not reply:
-        raise HTTPException(502, "agent 与单轮 LLM 都没能生成回复（多半是上游网关过载，稍后重试）")
-
-    # 3) 落库：先 user 行（含正文若有），再 assistant 行。崩在 agent 后不能丢 user 行
-    #    —— agent 已经看到这条消息了。
+    # 1) 异步生成（2026-11-21 交互改造）：user 行立刻落库 → 后台线程跑
+    #    agent → 单轮回退 → 落 assistant 行（web_chat.generate_reply），本请求马上
+    #    返回 mode=async；前端轮询 /api/chat/history 直到最后一行是 assistant。
+    #    修「同步等待 4~9 分钟 + typing 无限转 + 刷新/切走后回复永远不上屏」：
+    #    回复本来就落库，缺的只是前端不再傻等一条请求。user 行现在提前落，就算
+    #    进程中途死掉消息也不丢（旧行为是 agent+LLM 全失败时 502、消息不留痕）。
+    #    同会话同时只允许一个生成：nanobot 的 session 历史是它自己的存储，
+    #    两条并发会把上下文顺序写乱。
+    with _chat_gen_lock:
+        if body.sid in _chat_gen_pending:
+            raise HTTPException(409, "上一条回复还在生成中，等它落库（会话列表可查看），别连发")
+        _chat_gen_pending.add(body.sid)
     try:
         web_chat.save_message(deps, body.sid, "user", user_text, body.img_name)
-        _c = int(conf.get("max_reply_chars") or 8000)
-        web_chat.save_message(deps, body.sid, "assistant", str(reply)[:_c], "", src)
     except Exception as exc:
-        # 存库失败不吞字：仍然把回复给到前端（agent 侧 nanobot sessions 有它自己的历史）
-        print(f"[web-chat] 对话落库失败: {type(exc).__name__}: {exc}", flush=True)
-        return {"user_message": {"role": "user", "text": user_text,
-                                 "img_name": body.img_name, "created_at": None},
-                "assistant_message": {"role": "assistant", "text": str(reply)
-                                      [:int(conf.get("max_reply_chars") or 8000)],
-                                      "src": src, "created_at": None}}
-    hist = web_chat.history(deps, body.sid, limit=2)
-    ums = [m for m in hist if m.get("role") == "user"][-1:]
-    asst = [m for m in hist if m.get("role") == "assistant"][-1:]
-    return {"user_message": ums[0] if ums else None,
-            "assistant_message": asst[0] if asst else None}
+        with _chat_gen_lock:
+            _chat_gen_pending.discard(body.sid)
+        raise HTTPException(502, f"对话落库失败：{exc}")
+    threading.Thread(target=_chat_gen_worker, args=(body.sid, deps, conf, agent_text),
+                     daemon=True, name="web-chat-gen").start()
+    hist = web_chat.history(deps, body.sid, limit=1)
+    return {"mode": "async", "pending": True,
+            "user_message": hist[-1] if hist else None,
+            "assistant_message": None}
 
 
 class TransferCommitIn(BaseModel):
@@ -10521,6 +11283,8 @@ def chat_transfer_commit(body: TransferCommitIn):
         except (ValueError, OSError) as exc:
             failed.append({"row": r, "why": str(exc)})
     skipped = len(rejected) + len(failed)
+    if added:
+        daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（截图导入也是出入金写入）
     msg = f"已录入 {len(added)} 笔银证转账" + (f"，{skipped} 笔跳过" if skipped else "")
     if web_chat.check_sid(body.sid):
         try:
@@ -11245,6 +12009,8 @@ def _report_deps() -> dict:
         "calendar_fn": _report_calendar_lines,
         "news_fn": _curated_news_fn,  # 与实盘评审同一份消息面大脑（news_context）
         "market_note_fn": _plan_market_note,
+        # 盘前 8:00–9:30 注入日韩早盘领先参考（带报价时间/休市标记）
+        "global_early_fn": _global_early_brief,
         "paper_fn": lambda: paper_trading.account_overview(_paper_deps()),
         "paper_decisions_fn": _report_paper_decisions,
         "crypto_fn": lambda: crypto_watch.crypto_lines(_crypto_deps()),
@@ -11634,9 +12400,12 @@ def _us_quote(ticker: str) -> dict:
     price = _to_float(q.get("price"))
     if q.get("error") or price is None:
         return {}
+    # market_cap（腾讯 f45）：A股/港股实测为「亿」原币；美股 2026-11-23 真机核对
+    # usANT 与报道市值同量级（万亿 USD 级 → 亿 USD 口径），watch_anchor 按亿 USD 折算。
     return {"code": t, "name": q.get("name") or t, "market": "us",
             "currency": "USD", "price": price,
-            "change_pct": _to_float(q.get("change_pct"))}
+            "change_pct": _to_float(q.get("change_pct")),
+            "market_cap": _to_float(q.get("market_cap"))}
 
 
 def _linked_stock_quote(code: str) -> dict:
@@ -12452,6 +13221,20 @@ def _start_daemon(target, name: str, args=()) -> bool:
 _BOOTSTRAP = _bootstrap_once()
 if _BOOTSTRAP:
     init_db()
+
+# 快照落库（2026-11-23 用户裁决「所有快照都落库」）：DDL 建好后注入 DB 工厂，
+# 之后 list/create/delete/report 全部读写 sa_trade_snapshots；侧车历史快照首次
+# 「只插不覆盖」补进库（DB 为准，避免启动把库里的新快照回退成旧文件）。
+# DB 不可用时退回文件后端，不阻断启动。
+if _BOOTSTRAP:
+    try:
+        trade_snapshot.configure_db(get_conn)
+        _sn_added, _sn_skipped = trade_snapshot.migrate_file_to_db()
+        print(f"[snapshot] 存储=postgres/sa_trade_snapshots 迁移新增 {_sn_added} 跳过 {_sn_skipped}",
+              flush=True)
+    except Exception as exc:
+        trade_snapshot.configure_db(None)
+        print(f"[snapshot] 落库初始化失败，保持文件后端: {exc}", flush=True)
 
 # 币圈白名单/行情表（幂等 DDL + 8 只种子合约，ON CONFLICT DO NOTHING）
 if _BOOTSTRAP:

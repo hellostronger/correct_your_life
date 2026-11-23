@@ -1,6 +1,7 @@
-"""trading MCP server（stdio）—— nanobot 对话 agent 的只读交易工具。
+"""trading MCP server（stdio）—— nanobot 对话 agent 的交易查询工具。
 
-红线：只读。不下单、不写任何库、不改配置、不 import app。
+红线（2026-11-21 用户裁决放开一处）：只读为主，**唯一写操作 = watchlist_add**
+  （写 sa_watchlist 自选表）。不下单、不改配置、不 import app，其余工具仍全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
                     纯计算，不联网。**输出是参考不是指令**。
@@ -33,6 +34,13 @@ mcp = FastMCP("trading")
 def _get(path: str) -> dict | list:
     r = requests.get(SA_BASE + path, timeout=_TIMEOUT,
                      proxies={"http": None, "https": None})
+    r.raise_for_status()
+    return r.json()
+
+
+def _post(path: str, payload: dict) -> dict | list:
+    r = requests.post(SA_BASE + path, json=payload, timeout=_TIMEOUT,
+                      proxies={"http": None, "https": None})
     r.raise_for_status()
     return r.json()
 
@@ -99,6 +107,40 @@ def stock_watchlist() -> str:
     """查询自选股列表与实时行情（只读），含现价/涨跌幅。用于取现价给 position_size。"""
     try:
         data = _get("/api/watchlist?with_quotes=1")
+    except Exception as exc:
+        return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
+                          ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def watchlist_add(code: str, note: str = "", keywords: str = "",
+                  keywords_pos: str = "", keywords_neg: str = "") -> str:
+    """把股票加入自选（本工具集唯一的写操作，只写 sa_watchlist 自选表）。
+    代码格式：A股 6 位数字（300676）；港股 4-5 位数字（00700 或 700，自动补齐）。
+    代码无效会返回 404 错误，把原文转告用户，不要编造股票名。
+    注意：同代码已存在时不会建重复行，但**会用本次传入的备注/关键词覆盖旧值
+    （传空字符串 = 清空）**——覆盖已有内容前先跟用户确认。
+    keywords 是中性新闻搜索词、keywords_pos/keywords_neg 是利好/利空词
+    （逗号分隔），会真实影响新闻监控抓取；用户没明说就全部留空。
+    返回加入后的自选项（带实时行情），向用户复述代码+名称+现价即完成确认。"""
+    payload = {"code": (code or "").strip(), "note": (note or "").strip(),
+               "keywords": (keywords or "").strip(),
+               "keywords_pos": (keywords_pos or "").strip(),
+               "keywords_neg": (keywords_neg or "").strip()}
+    if not payload["code"]:
+        return json.dumps({"error": "code 不能为空"}, ensure_ascii=False)
+    try:
+        data = _post("/api/watchlist", payload)
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"error": detail or f"HTTP {getattr(exc.response, 'status_code', '?')}",
+                           "code": payload["code"]}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)

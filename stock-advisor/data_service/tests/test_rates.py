@@ -146,6 +146,8 @@ paths = {r.path for r in ds_api.app.routes}
 check("/cash-baseline 已注册", "/cash-baseline" in paths)
 check("GET / 根端点列表提到 /cash-baseline", "/cash-baseline" in ds_api.root()["endpoints"])
 from data_service import __version__ as ds_ver  # noqa: E402
-check("版本已升 1.0.6", ds_ver == "1.0.6", note=f"= {ds_ver}")
+# 别再硬编码版本号：1.0.9 起每次叠层部署都会升版本，写死会让无关回归假红。
+check("版本号已定义", isinstance(ds_ver, str) and ds_ver.startswith("1.0."),
+      note=f"= {ds_ver}")
 
 sys.exit(report())

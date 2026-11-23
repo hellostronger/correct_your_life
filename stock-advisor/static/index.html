@@ -133,6 +133,21 @@
 
   /* ---------- 表格 ---------- */
   .table-scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+  /* 自选表冻结表头（2026-11-23 用户要求）：全局 th 本就有 sticky top:0，但
+     .table-scroll 的 overflow-x:auto 把自己变成滚动容器，页面竖向滚动时 sticky
+     相对它失效（162-169 行注释记载的代价）。自选表 18 列 × 49 行最长，给它开
+     容器内双轴滚动——th 在容器内吸顶，横向滚动时表头随列走。max-height 用
+     「视口 − 吸顶导航条实际高度」（--watch-max 由 syncWatchMaxH() 在
+     load/resize 时写入）：表格撑满导航条以下的视口时，页面再怎么滚表头
+     都不会被导航条盖住；窗口尺寸变化自适应。 */
+  .watch-scroll { overflow: auto; max-height: var(--watch-max, 62vh); }
+  /* 镜像表头：容器顶边被吸顶导航条盖住时，把表头以 fixed 呈现在导航条正下方
+     （容器内 sticky 的表头此时会被导航条挡住）。列宽/横向位移/全选框全同步。 */
+  #wf-head-mirror { position: fixed; z-index: 39; overflow: hidden;
+                    background: var(--card); border-bottom: 1px solid var(--border);
+                    box-shadow: 0 2px 8px rgba(0,0,0,.18); display: none; }
+  #wf-head-mirror table { margin: 0; }
+  #wf-head-mirror th { position: static; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
            font-size: 13px; white-space: nowrap; }
@@ -415,6 +430,28 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
   .report-item:last-child { border-bottom: none; }
   .back { margin-bottom: 10px; }
   .watch-note { white-space: normal; min-width: 130px; max-width: 250px; line-height: 1.5; }
+  /* 🧭 锚定对标（2026-11-23）：展开子行缩进块 + 绑定徽标 */
+  .anc-detail > td { background: var(--panel-2, #f8f9fb); border-top: 1px dashed var(--line, #e3e6ea); padding: 10px 12px; }
+  .anc-detail .anc-box { margin-left: 36px; padding-left: 12px; border-left: 2px solid var(--line, #d8dce2); font-size: 12.5px; line-height: 1.7; }
+  .anc-btn.on { border-color: var(--up, #d33); color: var(--up, #d33); }
+  .anc-concl { padding: 5px 8px; background: rgba(47, 98, 244, .06); border-radius: 6px; margin: 6px 0; }
+  .anc-line { color: var(--text-2, #555); }
+  .anc-missing { color: #b45309; font-size: 11.5px; margin-top: 4px; }
+  .anc-scen { margin-top: 7px; border-top: 1px dashed var(--line, #e3e6ea); padding-top: 5px; }
+  .anc-scen-hd { font-weight: 600; margin-bottom: 3px; }
+  .anc-scen-row { display: flex; gap: 10px; flex-wrap: wrap; padding: 2px 0; }
+  .anc-scen-row .nm { min-width: 80px; }
+  /* P/GP 毛利率折算（2026-11-24）：单列展示各口径毛利与折算合理价 */
+  .anc-pgp { margin-top: 7px; border-top: 1px dashed var(--line, #e3e6ea); padding-top: 5px; }
+  .anc-pgp-hd { font-weight: 600; margin-bottom: 3px; }
+  .anc-pgp-row { display: flex; gap: 10px; flex-wrap: wrap; padding: 2px 0; }
+  .anc-pgp-row .nm { min-width: 118px; }
+  /* 四修正视角（2026-11-24）：前瞻ARR / EV / 增速 / 口径提示 */
+  .anc-views { margin-top: 7px; border-top: 1px dashed var(--line, #e3e6ea); padding-top: 5px; }
+  .anc-views-hd { font-weight: 600; margin-bottom: 3px; }
+  .anc-views-row { display: flex; gap: 10px; flex-wrap: wrap; padding: 2px 0; }
+  .anc-views-row .nm { min-width: 118px; }
+  .anc-views-cv { color: var(--text-3, #888); font-size: 11px; line-height: 1.5; margin-top: 4px; }
   .kw-line { font-size: 11px; margin-top: 2px; }
   .hold-sort.sm { padding: 4px 10px; font-size: 12px; }
   .hold-sort.on { background: var(--accent); color: #fff; border-color: transparent; }
@@ -563,6 +600,40 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
     .chat-side { flex-basis: 148px; }
     .chat-bubble { max-width: 88%; }
   }
+
+  /* ---- 盈亏日历（2026-11-22）：7 列月网格 + 12 月年览条 ---- */
+  .pnl-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  .pnl-dow { font-size: 11px; color: var(--text-3, #999); text-align: center; padding: 2px 0; }
+  .pnl-cell { min-height: 58px; border: 1px solid var(--border-2, rgba(128,128,128,.2));
+              border-radius: 7px; padding: 4px 6px; font-size: 11px; position: relative; }
+  .pnl-cell.trade { cursor: pointer; }
+  .pnl-cell.trade:hover { border-color: var(--accent); }
+  .pnl-cell.off { opacity: .32; }
+  .pnl-cell.sel { outline: 2px solid var(--accent); }
+  .pnl-cell.up   { background: var(--up-soft); }
+  .pnl-cell.down { background: var(--down-soft); }
+  .pnl-daynum { color: var(--text-3, #999); font-size: 10px; }
+  .pnl-amt { font-weight: 600; margin-top: 3px; white-space: nowrap; }
+  .pnl-live { position: absolute; top: 3px; right: 5px; font-size: 9.5px; color: var(--accent); }
+  .pnl-year-row { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; }
+  .pnl-mon { border: 1px solid var(--border-2, rgba(128,128,128,.2)); border-radius: 7px;
+             padding: 6px 2px; text-align: center; cursor: pointer; font-size: 11px; }
+  .pnl-mon:hover { border-color: var(--accent); }
+  .pnl-mon.cur { outline: 2px solid var(--accent); }
+  .pnl-mon .m { color: var(--text-3, #999); font-size: 10px; }
+  @media (max-width: 720px) {
+    .pnl-year-row { grid-template-columns: repeat(6, 1fr); }
+    .pnl-cell { min-height: 48px; padding: 3px 4px; }
+  }
+
+  /* ---- 月度逐股盈亏归因（2026-11-24）：横向贡献条 + 亏损前三标记 ---- */
+  .attr-bar { height: 3px; border-radius: 2px; background: rgba(128,128,128,.16);
+              margin-top: 3px; overflow: hidden; min-width: 44px; }
+  .attr-bar i { display: block; height: 100%; background: currentColor; opacity: .7; }
+  .attr-hot td:first-child { box-shadow: inset 3px 0 0 var(--down); }
+  .attr-rank { display: inline-block; min-width: 16px; height: 16px; line-height: 16px;
+               border-radius: 50%; background: var(--down-soft); color: var(--down);
+               font-size: 10px; text-align: center; margin-right: 4px; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -579,6 +650,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <button data-tab="sector">🔄 板块轮动</button>
       <button data-tab="holdings">我的持仓</button>
       <button data-tab="snapshot">📸 快照/胜率</button>
+      <button data-tab="pnlcal">🗓 盈亏日历</button>
       <button data-tab="cashflow">💵 银证转账</button>
       <button data-tab="strategies">🎯 止盈策略<span id="strategy-tab-badge" class="tab-badge hide">0</span></button>
       <button data-tab="plans">🏧 提款计划</button>
@@ -744,16 +816,74 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
     </div>
 
     <div class="card">
-      <div class="table-scroll">
+      <div class="row" style="justify-content:flex-end;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
+        <span class="muted" style="font-size:11.5px">🧭 锚定对标：点行内 🧭 展开估值对比（ARR/P-ARR/P-E，以锚定目标为标准算应涨跌）</span>
+        <button class="btn sm" onclick="anchorTargetsDlg()">🧭 锚定目标</button>
+      </div>
+      <div class="table-scroll watch-scroll">
       <table>
         <thead><tr>
+          <th style="width:26px"><input type="checkbox" id="wf-sel-all" onchange="wfToggleAll(this.checked)" title="全选（区间波动对比）"></th>
           <th>代码</th><th>名称</th><th>现价</th><th>涨跌幅</th>
+          <th title="5日均线（前复权收盘）">MA5</th><th title="10日均线">MA10</th>
+          <th title="20日均线">MA20</th><th title="30日均线">MA30</th><th title="60日均线">MA60</th>
           <th>今开</th><th>最高</th><th>最低</th><th>成交额</th><th>总市值</th><th>量能</th><th>行情时间</th><th>备注 / 搜索词</th><th></th>
         </tr></thead>
         <tbody id="watch-body"></tbody>
       </table>
       </div>
       <div id="watch-empty" class="empty hide">还没有自选股，输入代码添加吧</div>
+    </div>
+    <!-- 区间波动对比（2026-11-23）：指定日期→现在的涨跌幅 + 区间最高/最低，多选自选股对比。
+         基准价=日期收盘（≤date 回看），现价=实时quote（失败兜底K线末根）；曲线归一化 基准=100。 -->
+    <div class="card" id="wf-card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">📈 区间波动对比 <span class="muted" style="font-weight:400;font-size:11.5px">（在自选表勾选要对比的票）</span></b>
+        <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
+          <button class="btn sm" onclick="wfQuickRange(30)">近1月</button>
+          <button class="btn sm" onclick="wfQuickRange(90)">近3月</button>
+          <button class="btn sm" onclick="wfQuickRange(0)">今年以来</button>
+          <input id="wf-date" type="date" style="width:140px">
+          <span id="wf-sel-info" class="muted" style="font-size:11.5px">已选 0 只</span>
+          <button class="btn sm" onclick="wfClearSel()">清空</button>
+          <button class="btn sm" onclick="loadFluctuation()">对比</button>
+        </div>
+      </div>
+      <div id="wf-summary" class="muted" style="margin:8px 0 2px">选好日期、勾选股票后点「对比」</div>
+      <canvas id="wf-cv" class="chart" height="260" aria-label="归一化波动对比曲线（基准=100）"></canvas>
+      <div id="wf-legend" class="row" style="gap:10px;flex-wrap:wrap;margin-top:6px;font-size:11.5px"></div>
+      <div class="tbl-scroll" style="max-height:280px;margin-top:8px">
+        <table class="tbl">
+          <thead><tr><th>代码</th><th>名称</th><th>现价</th><th>涨跌幅</th><th>基准价(日)</th>
+            <th>区间最高(日)</th><th>区间最低(日)</th></tr></thead>
+          <tbody id="wf-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <!-- 分钟K线蜡烛图（2026-11-23）：具体股票×具体日期，5/15/30/60 分钟。
+         数据链：本机→101服务（新浪A股东财CSV口径）→落库 sa_kline_minute，
+         历史日期库命中即回、当天/refresh 重拉覆盖。港股/1分钟无数据源，明确报错。 -->
+    <div class="card" id="kc-card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">🕯 分钟K线 <span class="muted" style="font-weight:400;font-size:11.5px">（已落库，重复查看不再请求；秒级分笔无公开通道，最细 5 分钟）</span></b>
+        <div class="row" style="gap:6px;align-items:center;flex-wrap:wrap">
+          <input id="kc-code" list="watchlist-datalist" placeholder="代码如 600519" style="width:130px">
+          <input id="kc-date" type="date" style="width:140px">
+          <select id="kc-klt" style="width:110px">
+            <option value="5">5 分钟</option>
+            <option value="15">15 分钟</option>
+            <option value="30">30 分钟</option>
+            <option value="60">60 分钟</option>
+          </select>
+          <select id="kc-src" onchange="kcSaveSrc()" title="数据源：远程=经101服务（仅A股）；本地=本机直连东财（A+港，任意历史日期）">
+            <option value="remote">远程 · 经101（默认）</option>
+            <option value="local">本地 · 直连东财</option>
+          </select>
+          <button class="btn sm" onclick="loadKlineCandle()">画K线</button>
+        </div>
+      </div>
+      <div id="kc-summary" class="muted" style="margin:8px 0 2px">输入代码和日期后点「画K线」；港股请把数据源切到「本地」</div>
+      <canvas id="kc-cv" class="chart" height="320" aria-label="分钟K蜡烛图"></canvas>
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between">
@@ -1070,6 +1200,28 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
         买入可关联止盈策略（先在「🎯 止盈策略」页创建），触发时微信/邮件通知。
         基准日之后的买卖会自动联动「真实现金 / 总参考收益(实时)」。</div>
     </div>
+    <!-- 每日账户真实总资产曲线（2026-11-20）：口径与「账户真实总资产」卡片同源，
+         后端 /api/daily-assets 按日重放持仓+收盘价，现金从账户锚点回溯/前推。 -->
+    <div class="card" id="daily-assets-card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">每日总资产（折人民币）</b>
+        <div class="row" style="gap:6px;align-items:center">
+          <input id="da-month" type="month" style="width:150px" onchange="loadDailyAssets()">
+          <button class="btn sm" onclick="loadDailyAssets()">刷新</button>
+        </div>
+      </div>
+      <div id="da-summary" class="muted" style="margin:6px 0 2px">加载中…</div>
+      <canvas id="daily-assets-cv" class="chart" height="240"
+              aria-label="每日账户真实总资产折线图"></canvas>
+      <div id="da-notes" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+      <div class="tbl-scroll" style="max-height:240px;margin-top:8px">
+        <table class="hold-table">
+          <thead><tr><th>日期</th><th>持仓市值(¥)</th><th>真实现金(¥)</th>
+            <th>总资产(¥)</th><th>日变化(¥)</th></tr></thead>
+          <tbody id="da-body"></tbody>
+        </table>
+      </div>
+    </div>
     <!-- 建议 vs 实际操作统计（2026-11-15 用户需求）：聚合做T引擎信号，
          与实盘成交匹配采纳情况，算照做/没照做的差额。数据来自 /api/advice-followup -->
     <div class="card" id="advice-followup-card">
@@ -1115,6 +1267,39 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       </table>
       </div>
       <div id="holdings-empty" class="empty hide">还没有交易记录，先「记一笔」买入吧</div>
+    </div>
+    <!-- 清仓模拟（2026-11-24）：某日收盘清仓 vs 现在。
+         累计口径 = 持仓页「累计总盈亏(系统)」：已实现 + 浮动，逐笔可复算。 -->
+    <div class="card" id="liq-card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">🧮 清仓模拟
+          <span class="muted" style="font-weight:400;font-size:11.5px">（某日收盘清仓，累计总盈亏会是多少）</span></b>
+        <div class="row" style="gap:6px;align-items:center">
+          <input id="liq-date" type="date" style="width:150px" onchange="loadLiquidationSim()">
+          <button class="btn sm" onclick="liqSetDate('today')">今天</button>
+          <button class="btn sm" onclick="liqSetDate('prev')">上月末</button>
+          <button class="btn ghost sm" onclick="loadLiquidationSim()">重新模拟</button>
+        </div>
+      </div>
+      <div id="liq-summary" class="muted" style="margin:8px 0 2px">选一个日期，看那天收盘清仓的累计盈亏</div>
+      <div class="tbl-scroll">
+        <table class="hold-table" id="liq-table">
+          <thead><tr>
+            <th>代码</th><th>名称</th>
+            <th class="wrap" title="所选日收盘时的持股（之后卖了也不影响这一列）">清仓日持股</th>
+            <th class="wrap" title="所选日收盘价；非交易日取此前最近一个交易日">清仓价</th>
+            <th class="wrap" title="截至清仓日的已实现盈亏 + 按清仓价计的浮动盈亏">清仓时累计盈亏</th>
+            <th class="wrap" title="现在实际持股（可能已被后来的买卖改变）">现在持股</th>
+            <th class="wrap">现价</th>
+            <th class="wrap" title="已实现 + 按现价计的浮动，与持仓页同口径">现在累计盈亏</th>
+            <th class="wrap" title="清仓时累计 − 现在累计；正数=清仓更好（少亏/多赚），负数=清仓更差">清仓 vs 现在</th>
+            <th class="wrap" title="现价 ÷ 清仓价 − 1；清仓后这只票又涨/跌了多少">清仓后涨跌</th>
+            <th class="wrap" title="所选日之后真实发生的买卖；如果那天清仓，这些交易不会发生">后续交易</th>
+          </tr></thead>
+          <tbody id="liq-body"></tbody>
+        </table>
+      </div>
+      <div id="liq-notes" class="muted" style="font-size:11.5px;margin-top:6px"></div>
     </div>
   </section>
 
@@ -1332,6 +1517,62 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
     <div class="card">
       <b style="font-size:13px">📋 转账流水</b>
       <div id="cf-list" class="muted" style="font-size:12px;margin-top:6px">加载中…</div>
+    </div>
+  </section>
+
+  <!-- 盈亏日历（2026-11-22）：每日投资盈亏 = 总资产日变动 − 区间净出入金（出入金不算盈亏）。
+       数据落库 sa_daily_pnl，交易/流水/锚点写入后自动失效、下次访问懒重算；口径见 daily_pnl.py -->
+  <section id="tab-pnlcal" class="hide">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">🗓 每日盈亏日历 <span class="muted" style="font-weight:400;font-size:11.5px">（投资盈亏：入金/出金不算盈亏）</span></b>
+        <div class="row" style="gap:6px;align-items:center">
+          <button class="btn sm" onclick="pnlShiftMonth(-1)" title="上个月">←</button>
+          <input id="pnl-month" type="month" style="width:150px" onchange="loadPnlCal()">
+          <button class="btn sm" onclick="pnlShiftMonth(1)" title="下个月">→</button>
+          <button class="btn sm" onclick="recomputePnlMonth()">重算本月</button>
+        </div>
+      </div>
+      <div id="pnl-month-summary" class="muted" style="margin:8px 0 2px">加载中…</div>
+      <div id="pnl-grid" class="pnl-grid" style="margin-top:8px"></div>
+      <div id="pnl-day-detail" class="muted" style="font-size:12px;margin-top:8px">点任意交易日看当日明细</div>
+      <div id="pnl-notes" class="muted" style="font-size:11.5px;margin-top:4px"></div>
+    </div>
+    <!-- 月度逐股盈亏归因（2026-11-24）：个股本月盈亏 = 期末市值 − 期初市值 + 期间净卖出，
+         所有票加总 = 上面日历的月度合计。历史月用落库冻结汇率，见 pnl_attribution.py -->
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+        <b style="font-size:13px">🧾 月度盈亏归因（逐股）
+          <span class="muted" style="font-weight:400;font-size:11.5px">（期间盈亏，加总 = 上面月度合计）</span></b>
+        <span class="muted" id="attr-status" style="font-size:11.5px">—</span>
+      </div>
+      <div id="attr-summary" class="muted" style="margin:8px 0 2px">加载中…</div>
+      <div class="tbl-scroll">
+        <table class="hold-table" id="attr-table">
+          <thead><tr>
+            <th>代码</th><th>名称</th><th>期初股数</th><th>期末股数</th>
+            <th class="wrap" title="上月末最后一个交易日收盘（前复权）">期初价</th>
+            <th class="wrap" title="本月末最后一个交易日收盘（前复权）">期末价</th>
+            <th>涨跌%</th>
+            <th class="wrap" title="期初股数 × 期初价（港股折人民币）">期初市值</th>
+            <th class="wrap" title="期末股数 × 期末价（港股折人民币）">期末市值</th>
+            <th class="wrap" title="本月卖出金额 − 买入金额；卖出为正、买入为负">净流入</th>
+            <th class="wrap" title="期末市值 − 期初市值 + 净流入；所有票加总 = 当月投资盈亏">本月盈亏</th>
+            <th class="wrap" title="期初持股 ×（期末价 − 期初价）：上月末就拿着的那部分随行情漂移">价格效应</th>
+            <th class="wrap" title="本月盈亏 − 价格效应：本月买入按期末价计的浮盈、卖出相对期末价的超额">交易效应</th>
+            <th class="wrap" title="该股本月亏损 ÷ 当月净亏损；超过 100% 表示超过整月亏损（被其他盈利抵消）">占月亏损</th>
+          </tr></thead>
+          <tbody id="attr-body"></tbody>
+        </table>
+      </div>
+      <div id="attr-notes" class="muted" style="font-size:11.5px;margin-top:6px"></div>
+    </div>
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b style="font-size:13px">📅 每月盈亏（<span id="pnl-year-label">—</span>）</b>
+        <span class="muted" style="font-size:11.5px">点月份打开当月日历；「·」= 还没算过，点一下就有了</span>
+      </div>
+      <div id="pnl-year" class="muted" style="margin-top:8px">加载中…</div>
     </div>
   </section>
 
@@ -3500,7 +3741,7 @@ function formDlg(title, fields, { okText = '保存', wide = false } = {}) {
           ).join('')}</select>`
         : `<input ${common} value="${esc(f.value || '')}"
              ${f.type ? `type="${f.type}"` : ''}
-             ${f.type === 'number' ? `min="0" step="${f.step || '1'}"` : ''}
+             ${f.type === 'number' ? `${f.allow_negative ? '' : 'min="0"'} step="${f.step || '1'}"` : ''}
              ${f.type === 'time' && f.step ? `step="${f.step}"` : ''}>`;
     return `<div class="field"><label for="${id}">${esc(f.label)}</label>${ctrl}
       ${f.hint ? `<div class="faint" style="margin-top:3px">${esc(f.hint)}</div>` : ''}</div>`;
@@ -6418,9 +6659,16 @@ async function openChatSession(sid, fallbackHdr) {
   $('chat-meta').textContent = '会话 ' + sid + ' · ' + (fallbackHdr || '');
   try {
     const d = await api('/api/chat/history?sid=' + encodeURIComponent(sid));
-    renderChatMessages(d.items || []);
-    if (!(d.items || []).length) {
+    const items = d.items || [];
+    renderChatMessages(items);
+    if (!items.length) {
       stream.innerHTML = '<div class="chat-welcome muted">这个会话还没有消息。</div>';
+    } else {
+      // 刷新/切走后回来：最后一行还是 user = 上次生成没完成 → 自动续上轮询
+      // （只续 12 分钟内的；老会话残留的 user 行尾不该转圈）
+      const last = items[items.length - 1];
+      const fresh = last.created_at && (Date.now() - Date.parse(last.created_at)) < 12 * 60 * 1000;
+      if (last.role === 'user' && fresh) { chatTyping(); chatPollReply(sid); }
     }
     loadChatSessions();
   } catch (e) {
@@ -6446,7 +6694,7 @@ async function jsonDelete_(url) {
   return api(url, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
 }
 
-function chatMsgHTML(m) {
+function chatMsgHTML(m, domId) {
   const user = m.role === 'user';
   let inner = esc(m.text || '') || '<span class="muted">（无文字）</span>';
   if (m.img_name) {
@@ -6455,7 +6703,7 @@ function chatMsgHTML(m) {
   }
   if (!user && m.src === 'llm') inner += '<div class="chat-src">（agent 不可用，单轮 LLM 回答）</div>';
   if (m.created_at) inner += '<div class="chat-src">' + fmtTs(m.created_at) + '</div>';
-  return `<div class="chat-msg ${user ? 'user' : 'ai'}" data-msg="1">
+  return `<div class="chat-msg ${user ? 'user' : 'ai'}"${domId ? ` id="${domId}"` : ''} data-msg="1">
     <div class="chat-bubble">${inner}</div>
   </div>`;
 }
@@ -6510,12 +6758,13 @@ function chatTyping() {
 }
 
 async function chatSend() {
-  if (chatSending) return;
+  if (chatSending) { toastErr('上一条回复还在生成中…'); return; }
   if (chatDemo) { toastErr('对话功能已关闭（web_chat.enabled=false）'); return; }
   const ta = $('chat-text');
   const text = (ta.value || '').trim();
   if (!text && !chatImg) { toast('输入为空——写点什么，或先上传图片', 'err'); return; }
   if (!chatSid) await newChatSession();
+  const reqSid = chatSid;   // 请求发出后用户可能切走：轮询与渲染一律以发出时的会话为准
 
   // 乐观渲染：先显示发送出去的样子，失败也保留 user 行
   const optimistic = { role: 'user', text: text || `[图片：${chatImg}]`,
@@ -6524,7 +6773,7 @@ async function chatSend() {
   const stream = $('chat-stream');
   const welcome = stream.querySelector('.chat-welcome');
   if (welcome) welcome.remove();
-  stream.insertAdjacentHTML('beforeend', chatMsgHTML(optimistic));
+  stream.insertAdjacentHTML('beforeend', chatMsgHTML(optimistic, 'chat-pending-user'));
   stream.querySelectorAll('img.chat-img').forEach(im => {
     im.onclick = () => window.open(im.dataset.img);
   });
@@ -6536,24 +6785,26 @@ async function chatSend() {
   chatClearImg();
   try {
     const r = await jsonPost('/api/chat/send',
-                             { sid: chatSid, text, img_name: sentImg });
-    // 用返回的正式行（含 created_at/src）替换乐观行
-    const parts = [];
-    if (r.user_message) parts.push(chatMsgHTML(r.user_message));
-    if (r.assistant_message) parts.push(chatMsgHTML(r.assistant_message));
-    chatTyping();   // 先清 typing 再替换
-    const typing = $('chat-typing');
-    if (typing) typing.remove();
-    const opt = [...stream.querySelectorAll('.chat-msg')].find(e =>
-      e.classList.contains('user'));
-    if (opt && r.user_message) opt.outerHTML = parts.join('');
-    else stream.insertAdjacentHTML('beforeend', parts.join(''));
-    stream.querySelectorAll('img.chat-img').forEach(im => {
-      im.onclick = () => window.open(im.dataset.img);
-    });
-    if (r.mode === 'transfer_confirm') renderChatTransferConfirm(r);
-    stream.scrollTop = stream.scrollHeight;
-    loadChatSessions();
+                             { sid: reqSid, text, img_name: sentImg });
+    if (r.mode === 'transfer_confirm') {
+      // 银证转账录入：同步返回待确认表，不走轮询
+      const typing = $('chat-typing'); if (typing) typing.remove();
+      renderChatTransferConfirm(r);
+      stream.scrollTop = stream.scrollHeight;
+      loadChatSessions();
+      return;
+    }
+    // 异步生成（mode=async）：user 行已落库，替换乐观行，然后轮询等 assistant 行
+    if (r.user_message && chatSid === reqSid) {
+      const opt = $('chat-pending-user');
+      if (opt) opt.outerHTML = chatMsgHTML(r.user_message);
+      else stream.insertAdjacentHTML('beforeend', chatMsgHTML(r.user_message));
+      stream.querySelectorAll('img.chat-img').forEach(im => {
+        im.onclick = () => window.open(im.dataset.img);
+      });
+      stream.scrollTop = stream.scrollHeight;
+    }
+    await chatPollReply(reqSid);
   } catch (e) {
     toastErr('发送失败：' + e.message + (sentImg ? '（图片已保留，可重发）' : ''));
     if (sentImg) { chatImg = sentImg; chatURL = sentURL; setChatAttach(); }
@@ -6562,6 +6813,42 @@ async function chatSend() {
   } finally {
     chatSending = false;
     $('chat-send-btn').disabled = false;
+  }
+}
+
+// ---- 异步回复轮询（2026-11-21）：send 只落 user 行即返回，assistant 行由后台线程
+// 落库，这里轮询 history 直到最后一行是 assistant。切换会话/新一轮开始时旧轮询
+// 静默退出（回复已在库里不会丢）；超 15 分钟提示去会话列表看。刷新后重开会话由
+// openChatSession 自动续上轮询。
+let _chatPollToken = 0;
+async function chatPollReply(sid) {
+  const token = ++_chatPollToken;
+  const deadline = Date.now() + 15 * 60 * 1000;   // wx agent_timeout 420s + 回退余量
+  while (Date.now() < deadline) {
+    await new Promise(rs => setTimeout(rs, 3000));
+    if (token !== _chatPollToken || sid !== chatSid) return;
+    let items = [];
+    try {
+      const d = await api('/api/chat/history?sid=' + encodeURIComponent(sid) + '&limit=6');
+      items = d.items || [];
+    } catch (e) { continue; }   // 网络抖动：继续等，别把等待中的回复当失败
+    const last = items[items.length - 1];
+    if (last && last.role === 'assistant') {
+      if (token !== _chatPollToken || sid !== chatSid) return;
+      const typing = $('chat-typing'); if (typing) typing.remove();
+      const stream = $('chat-stream');
+      stream.insertAdjacentHTML('beforeend', chatMsgHTML(last));
+      stream.querySelectorAll('img.chat-img').forEach(im => {
+        im.onclick = () => window.open(im.dataset.img);
+      });
+      stream.scrollTop = stream.scrollHeight;
+      loadChatSessions();
+      return;
+    }
+  }
+  if (token === _chatPollToken && sid === chatSid) {
+    const typing = $('chat-typing'); if (typing) typing.remove();
+    toastErr('回复还没算完（超 15 分钟）。它落库后会出现在会话列表里，点开本会话即可查看。');
   }
 }
 
@@ -6798,7 +7085,7 @@ async function loadSnapshotList() {
     const d = await api('/api/trade-snapshots');
     const snaps = d.snapshots || [];
     _SNAP.latest = d.latest || null;
-    $('snap-meta').textContent = `${snaps.length} 份快照 · 侧车 ${d.status && d.status.file ? d.status.file : '—'}`;
+    $('snap-meta').textContent = `${snaps.length} 份快照 · 存储 ${d.status && d.status.backend === 'postgres' ? '数据库 sa_trade_snapshots' : (d.status && d.status.file ? '文件 ' + d.status.file : '—')}`;
     const sel = $('snap-pick');
     if (sel) {
       sel.innerHTML = snaps.map(x => `<option value="${esc(x.date)}">${esc(x.date)} · ${esc(x.label || '手动快照')} · 基准 ${_snMoney(x.baseline_value_cny)}</option>`).join('');
@@ -6807,7 +7094,7 @@ async function loadSnapshotList() {
       if (want) sel.value = want;
     }
     if (d.status && d.status.error) {
-      box.innerHTML = `<span style="color:var(--up)">侧车读取异常：${esc(d.status.error)}</span>`;
+      box.innerHTML = `<span style="color:var(--up)">存储读取异常：${esc(d.status.error)}</span>`;
       return;
     }
     if (!snaps.length) {
@@ -6845,6 +7132,7 @@ async function loadSnapshotReport(date) {
     rep.fx_source = rep.fx_source || d.fx_source;
     if (d.account) { _ACCOUNT = d.account; rep.account = d.account; }
     else if (_ACCOUNT) rep.account = _ACCOUNT;   // 账户真实基准，供对账行联动
+    if (d.ytd) rep.ytd = d.ytd;                  // 今年累计盈亏（= 操作差额 + 快照前盈亏）
     _SNAP.reportDate = date;
     const sel = $('snap-pick');
     if (sel) sel.value = date;                  // 列表里点「查看」也要同步下拉框
@@ -6904,6 +7192,23 @@ function renderSnapshotReport(r) {
         ＝ <b>调整后账户资产 ${_snMoney(adjusted)}</b>
         ${extN ? '' : '<span class="faint">（还没记过出入金，所以等于推演值）</span>'}
       </div>
+      <div style="border-top:1px dashed var(--border);margin-top:6px;padding-top:6px">
+        📅 <b>今年累计盈亏</b>（账户 2026-01-09 开户，累计即今年；系统口径=浮动+已实现，<b>未计费用/汇兑</b>）：
+        实际（现在）<b class="${_snColor(r.ytd ? r.ytd.total : null)}" style="font-size:13.5px">${r.ytd ? _snMoney(r.ytd.total, true) : '—'}</b>
+        ${r.ytd ? `＝ 操作差额（快照日→今天）<span style="color:${_snColor(r.ytd.delta)}">${_snMoney(r.ytd.delta, true)}</span>
+          ＋ 快照前盈亏（含行情漂移）<span style="color:${_snColor(r.ytd.before)}">${_snMoney(r.ytd.before, true)}</span>` : ''}
+        ${r.ytd && r.ytd.flat_total != null ? `
+        <div style="margin-top:3px">若 <b>${esc(sn.date || '')}</b> 后不操作（保持快照持仓不动）：
+          快照前盈亏 <span style="color:${_snColor(r.ytd.before)}">${_snMoney(r.ytd.before, true)}</span>
+          ＋ 这段躺平 <span style="color:${_snColor(r.ytd.flat_gain)}">${_snMoney(r.ytd.flat_gain, true)}</span>
+          ＝ <b class="${_snColor(r.ytd.flat_total)}">${_snMoney(r.ytd.flat_total, true)}</b></div>
+        <div>→ 快照后实际操作比躺平${r.ytd.gap_vs_flat <= 0 ? '多亏' : '少亏'}
+          <b style="color:${_snColor(r.ytd.gap_vs_flat)}">${_snMoney(Math.abs(r.ytd.gap_vs_flat), true)}</b></div>`
+        : ''}
+        ${r.ytd && r.ytd.anchor_real_pnl != null ? `
+        <div class="faint" style="font-size:11px;margin-top:3px">参考：账户锚点口径实时参考收益 ${_snMoney(r.ytd.anchor_real_pnl, true)}
+          （与系统口径差 ${_snMoney(r.ytd.anchor_gap, true)} ＝ 锚点手填基准与系统推演的缺口：费用/汇兑/手填误差等）</div>` : ''}
+      </div>
       <div style="color:var(--warn)">⚠ 推算的现金是「假设卖出所得一直留在账户、A/港股按固定汇率互转」的虚拟值，
         <b>不是券商账户里的真实现金</b>；真实的入金/出金请到「💵 银证转账」tab 补记，补完这里就是
         「当前持仓市值 + 真实资金流」口径。若调整后仍对不上券商 App，差的是基准日现金、
@@ -6921,8 +7226,9 @@ function renderSnapshotReport(r) {
     <td style="color:${_snColor(x.delta_cny)}"><b>${_snMoney(x.delta_cny, true)}</b></td></tr>`).join('');
   box.innerHTML = verdict + `
     <div class="muted" style="margin:6px 0 8px">基准 ${esc(sn.date || '')}
-      ${sn.label ? '· ' + esc(sn.label) : ''} · 基准市值 ${_snMoney(t.baseline_cny)}
-      · 之后 ${r.trade_count || 0} 笔操作 · HKD/CNY ${r.fx}
+      ${sn.label ? '· ' + esc(sn.label) : ''} · 基准市值 ${_snMoney(sn.baseline_value_cny != null ? sn.baseline_value_cny : t.baseline_cny)}
+      <span class="faint">（快照锁定值，不随汇率漂移；下方推演金额统一按当前 HKD/CNY ${r.fx} 折算）</span>
+      · 之后 ${r.trade_count || 0} 笔操作
       ${r.fx_source === 'fallback' ? '<span style="color:var(--warn)">（汇率兜底值）</span>' : ''}</div>
     <div class="jq-metrics" style="margin-bottom:10px">
       <div class="jq-metric"><div class="jq-metric-v" style="color:${_snColor(t.flat_gain_cny)}">${_snMoney(t.flat_gain_cny, true)}</div>
@@ -7323,7 +7629,7 @@ async function loadBrain() {
 }
 function stopBrainTimer() { if (_brainTimer) { clearInterval(_brainTimer); _brainTimer = null; } }
 
-const TABS = ['market', 'sector', 'holdings', 'snapshot', 'cashflow', 'strategies', 'plans', 'calendar', 'news',
+const TABS = ['market', 'sector', 'holdings', 'snapshot', 'pnlcal', 'cashflow', 'strategies', 'plans', 'calendar', 'news',
               'bili', 'wb', 'xhs', 'mp', 'x', 'reports', 'paper', 'brain', 'tdesk', 'anchor',
               'notify', 'schedule',
               'jq', 'analysis', 'skills', 'research', 'chat'];
@@ -7336,8 +7642,9 @@ const TAB_LOADERS = {
   //   —— 之前我漏了这个注册，页面永远停在初始的「加载中…」。
   market:    () => { loadWatch(); loadAlerts(); loadCrypto(); loadDiscover(); loadFutures(); loadFx(); loadMarketTemp(); loadMacroGlobal(); loadEtfFlows(); loadCashBaseline(); loadHKSupplyStatus(); },
   sector:    () => { loadSector(); loadIntraday(); startIntradayAuto(); },
-  holdings:  () => { loadHoldings(); refreshTradeStrategyOptions(); },
+  holdings:  () => { loadHoldings(); refreshTradeStrategyOptions(); loadDailyAssets(); },
   snapshot:  loadSnapshotTab,
+  pnlcal:    loadPnlCal,
   cashflow:  loadCashFlows,
   strategies:() => { loadStrategies(); refreshTradeStrategyOptions(); },
   plans:     () => { loadPlans(); loadLlmConf(); },
@@ -7378,6 +7685,9 @@ window.addEventListener('DOMContentLoaded', () => {
   if (h && TABS.includes(h)) switchTab(h);
   loadLiveAlerts();                       // 告警条：进页面就拉，不等开持仓页
   setInterval(loadLiveAlerts, 5 * 60 * 1000);   // 5 分钟自刷
+  syncWatchMaxH();                        // 自选表容器高度 = 视口 − 导航条
+  window.addEventListener('resize', syncWatchMaxH);
+  try { const s = localStorage.getItem('kc-src'); if (s && $('kc-src')) $('kc-src').value = s; } catch (e) {}
 });
 
 // ---- 实盘告警条（全站最顶）----
@@ -7662,8 +7972,8 @@ async function loadAlerts() {
     if (!evs.length) {
       box.innerHTML = `<span class="muted">未来 ${MONTHS} 个月自选股暂无解禁/增发事件，`
         + `最近 ${data.reduce_lookback_days} 天也暂无减持 ✓</span>`
-        + '<span class="muted" style="margin-left:8px">（A股口径；港股不适用。数据源东财，'
-        + '工作日 8:30 自动扫描推微信）</span>';
+        + '<span class="muted" style="margin-left:8px">（A股=东财，工作日 8:30 自动扫描推微信；'
+        + '港股=港交所公告解析，自动并入本列表）</span>';
       return;
     }
     const today = new Date().toISOString().slice(0, 10);
@@ -7681,12 +7991,21 @@ async function loadAlerts() {
         : (e.cap_yi ? `约${e.cap_yi}亿元` : '');
       const amt = [e.shares_txt, capTxt]
         .filter(Boolean).join(' / ');
+      // 港股条目打「港股」标记：和 A 股同列但数据源不同，别让人误以为是东财报表
+      const mktTag = e.market === 'hk'
+        ? `<span style="font-size:10px;padding:0 4px;margin-right:3px;border:1px solid #d98c00;color:#d98c00;border-radius:3px">港股</span>` : '';
+      // 公告原文/引用挂 title，鼠标悬停可核对（金额「按现价估算」也已写进 capTxt）
+      const tipSrc = (e.announcement || e.quote)
+        ? ` title="${esc(((e.announcement || '') + '｜' + (e.quote || '')).slice(0, 400))}"` : '';
       return `<div style="padding:2px 0">` +
         `<span class="${soon ? 'down' : ''}">${icon} <b>${e.event_date}</b></span> ` +
-        `${e.name}（${e.code}）${label} ` +
+        `${mktTag}${e.name}（${e.code}）${label} ` +
         (amt ? `<b>${amt}</b> ` : '') +
-        `<span class="muted">${e.detail || ''}</span></div>`;
-    }).join('');
+        `<span class="muted"${tipSrc}>${e.detail || ''}</span></div>`;
+    }).join('') + `<div class="faint" style="font-size:11px;margin-top:4px">`
+      + `A股源：东财；港股源：港交所公告解析（本次并入 ${data.hk_count || 0} 条，`
+      + `人工核实条目已注明出处）。`
+      + (data.hk_error ? ` ⚠港股数据未更新：${esc(data.hk_error)}` : '') + `</div>`;
   } catch (e) {
     box.innerHTML = '<span class="muted">告警加载失败: ' + e.message + '</span>';
   }
@@ -8381,6 +8700,7 @@ const _volColorOf = r => r == null ? 'muted' : (r >= 1.15 ? 'up' : r <= 0.9 ? 'd
 async function loadWatch() {
   try {
     const items = await api('/api/watchlist');
+    _watchItems = items;
     const tbody = $('watch-body');
     $('watch-empty').classList.toggle('hide', items.length > 0);
     tbody.innerHTML = items.map(i => {
@@ -8390,9 +8710,15 @@ async function loadWatch() {
       if (i.keywords_pos) kwParts.push(`<div class="kw-line"><span class="badge" style="background:#e5f3e2;color:#1e7d32">🟢利好</span> ${esc(i.keywords_pos)}</div>`);
       if (i.keywords_neg) kwParts.push(`<div class="kw-line"><span class="badge" style="background:#ffe2e2;color:#b32424">🔴利空</span> ${esc(i.keywords_neg)}</div>`);
       return `<tr data-code="${i.code}">
+        <td><input type="checkbox" class="wf-cb" data-code="${i.code}" ${_wfSel.has(i.code) ? 'checked' : ''} onchange="wfSelOne('${i.code}', this.checked)" title="选入区间波动对比"></td>
         <td>${i.code}</td><td>${q.name || i.name || ''}</td>
         <td class="${cls(q.price)}">${fmtPx(q.price)}</td>
         <td class="${cls(q.change_pct)}">${typeof q.change_pct === 'number' ? signed(q.change_pct) + '%' : '—'}</td>
+        <td class="ma-cell" data-n="5"><span class="muted">…</span></td>
+        <td class="ma-cell" data-n="10"><span class="muted">…</span></td>
+        <td class="ma-cell" data-n="20"><span class="muted">…</span></td>
+        <td class="ma-cell" data-n="30"><span class="muted">…</span></td>
+        <td class="ma-cell" data-n="60"><span class="muted">…</span></td>
         <td>${fmt(q.open)}</td><td>${fmt(q.high)}</td><td>${fmt(q.low)}</td>
         <td>${yi(q.amount)}</td>
         <td>${capCell(q)}</td>
@@ -8400,13 +8726,370 @@ async function loadWatch() {
         <td class="muted">${(q.updated_at || '').replace(' ', '<br>') || '—'}</td>
         <td class="muted watch-note">${i.note || ''}${kwParts.join('')}
           <button class="btn ghost" style="font-size:11px;padding:2px 8px;margin-top:3px"
-            onclick="editWatch('${i.code}')">改</button></td>
+            onclick="editWatch('${i.code}')">改</button>
+          <button class="btn ghost anc-btn" id="anc-btn-${i.code}" style="font-size:11px;padding:2px 8px;margin-top:3px"
+            onclick="ancToggle('${i.code}')" title="锚定对标（展开/收起）">🧭</button></td>
         <td><button class="del" onclick="delWatch('${i.code}')" title="删除">×</button></td>
-      </tr>`;
+      </tr>${_ancOpen.has(i.code) ? ancDetailShell(i.code) : ''}`;
     }).join('');
     fillWatchlistDatalist(items);  // 「记一笔」代码输入框可下拉引用自选
+    wfSyncSelInfo();               // 区间波动对比：重渲染后回填勾选态与表头三态
     loadMarketVolume();  // 量能与行情并行取，回来后回填 .vol-cell
+    loadWatchMA();       // 均线列异步回填（_da_kline 30 分钟缓存，第二次秒回）
+    loadWatchAnchor();   // 锚定对标：按钮徽标 + 展开行内容异步回填
   } catch (e) { toastErr('加载自选失败: ' + e.message); }
+}
+
+// ---- 自选表均线列（2026-11-23）：MA5/10/20/30/60，前复权收盘，异步回填 ----
+// 着色按「现价 vs 均线」：现价在上=红（多头），在下=绿；悬停 title 带差价百分比。
+let _watchItems = [];
+async function loadWatchMA() {
+  try {
+    const q = await api('/api/watchlist-ma');
+    const ma = (q && q.ma) || {};
+    const priceBy = {};
+    _watchItems.forEach(i => {
+      const p = (i.quote || {}).price;
+      if (typeof p === 'number') priceBy[i.code] = p;
+    });
+    document.querySelectorAll('#watch-body tr[data-code]').forEach(tr => {
+      const code = tr.dataset.code, m = ma[code];
+      if (!m) return;
+      tr.querySelectorAll('.ma-cell').forEach(td => {
+        const v = m['ma' + td.dataset.n];
+        if (v == null) { td.innerHTML = '<span class="muted">—</span>'; td.title = ''; return; }
+        const p = priceBy[code];
+        const d = (typeof p === 'number' && v > 0) ? (p / v - 1) * 100 : null;
+        td.innerHTML = `<span class="${cls(d)}">${fmt(v)}</span>`;
+        td.title = d == null ? '' : `现价较MA${td.dataset.n} ${signed(Math.round(d * 100) / 100)}%`;
+      });
+    });
+  } catch (e) { /* 均线失败不影响主表展示（列留 …） */ }
+}
+
+// ---- 自选股「锚定对标」（2026-11-23）：每股可绑定锚定目标（如 Anthropic），
+// 对比 ARR/盈利/P/ARR/P-E，算「以目标估值为标准应涨/跌多少」+ 合理价。
+// 展开子行插在该股 tr 之后（缩进区分）；展开态存 _ancOpen，30s 自动刷新
+// 重渲染后按 Set 恢复（仿 _wfSel）。与模拟盘「🎯 锚定」tab 完全无关。
+const _ancOpen = new Set();
+let _anchorData = null;
+
+function ancDetailShell(code) {
+  return `<tr class="anc-detail" data-anc="${code}"><td colspan="19">
+    <div class="anc-box" data-anc-box="${code}"><span class="muted">锚定对标加载中…</span></div></td></tr>`;
+}
+const ancMul = v => (typeof v === 'number' ? v.toFixed(2) + 'x' : '—');
+const ancAmtYi = (v, ccy) => (typeof v === 'number' ? fmt(v) + ' 亿' + (ccy || '') : '—');
+const ancCny = v => (typeof v === 'number' ? fmt(v) + ' 亿CNY' : '—');
+
+function ancBoxHtml(code) {
+  if (!_anchorData) return '<span class="muted">锚定对标数据加载失败（/api/watch-anchor 不通）</span>';
+  const c = (_anchorData.computed || {})[code];
+  const tgtCount = ((_anchorData.targets) || []).length;
+  if (!c) {
+    return `<div class="muted" style="padding:4px 0">未设置锚定对标。
+      <button class="btn sm" onclick="anchorBindDlg('${code}')">绑定锚定目标</button>
+      ${tgtCount ? '' : '（还没有锚定目标，先点右上「🧭 锚定目标」创建，如 Anthropic）'}</div>`;
+  }
+  const m = c.metrics || {};
+  const t = c.target || {};
+  const effRow = m[c.primary_effective || 'p_arr'] || {};
+  let html = `<div class="anc-title">🧭 <b>${esc(c.name || code)}</b>（${esc(c.currency || '')} ${fmtPx(c.price)}，市值 ${ancCny(c.mcap_cny_yi)}）
+    → 锚定目标 <b>${esc(t.name || '')}</b>${t.ticker ? `(${esc(t.ticker)})` : ''}${t.mcap_source === 'manual' ? '【市值手填】' : (t.mcap_source === 'auto' ? '【市值自动】' : '')}（市值 ${ancCny(t.mcap_cny_yi)}）</div>`;
+  if (effRow.chg_pct != null) {
+    const dir = effRow.chg_pct > 0 ? '应涨' : (effRow.chg_pct < 0 ? '应跌' : '持平');
+    html += `<div class="anc-concl">以 <b>${esc(t.name || '')}</b> ${esc(effRow.label)} <b>${ancMul(effRow.target)}</b> 为标准，本票 ${ancMul(effRow.stock)} →
+      <span class="${cls(effRow.chg_pct)}"><b>${dir} ${signed(effRow.chg_pct)}%</b></span>
+      ${effRow.implied_price != null ? ` → 合理价 <b>${fmtPx(effRow.implied_price)} ${esc(c.currency || '')}</b>` : ''}
+      ${effRow.metric === 'p_arr_gadj' && effRow.growth_stock != null && effRow.growth_target != null
+        ? (() => { const gs = effRow.growth_stock, gt = effRow.growth_target;
+            const ratio = (gs > 0 && gt > 0) ? Math.max(gs, gt) / Math.min(gs, gt) : 1;
+            const warn = ratio > 2 ? ' ⚠增速口径差异大，合理价仅供参考' : '';
+            return `<span class="faint" style="font-size:11px">（增速 ${fmt(gs)}% vs ${fmt(gt)}%${warn}）</span>`; })() : ''}</div>`;
+  }
+  const metricLine = row => {
+    if (!row) return '';
+    if (row.chg_pct == null) return `<div class="anc-line">· <b>${esc(row.label)}</b>：${esc(row.reason || '不适用')}</div>`;
+    return `<div class="anc-line">· <b>${esc(row.label)}</b>：本票 ${ancMul(row.stock)} vs 目标 ${ancMul(row.target)}
+      → <span class="${cls(row.chg_pct)}">${signed(row.chg_pct)}%</span>${row.implied_price != null ? `（合理价 ${fmtPx(row.implied_price)}）` : ''}</div>`;
+  };
+  html += metricLine(m.p_arr) + metricLine(m.p_pe);
+  // P/GP：三口径毛利率折算（2026-11-24）。有任一毛利率才显示整块，否则不打扰。
+  const pgp = c.pgp || {}, pgpRows = pgp.rows || {};
+  const pgpKeys = Object.keys(pgpRows);
+  if (pgpKeys.length) {
+    html += `<div class="anc-pgp"><div class="anc-pgp-hd">⚖ P/GP 毛利率折算（ARR 含金量对齐）
+      <span class="faint" style="font-weight:400;font-size:11px">本票 GM ${pgp.stock_gm == null ? '未录入' : fmt(pgp.stock_gm) + '%'}</span></div>`;
+    for (const k of pgpKeys) {
+      const r = pgpRows[k] || {};
+      const label = r.label || k;
+      const tgm = r.gm_target == null ? '目标未录' : `目标GM ${fmt(r.gm_target)}%`;
+      if (r.chg_pct == null) {
+        html += `<div class="anc-pgp-row"><span class="nm">${esc(label)}</span>
+          <span class="faint">${esc(r.reason || '不适用')}</span><span class="faint" style="font-size:11px">${esc(tgm)}</span></div>`;
+      } else {
+        const dir = r.chg_pct > 0 ? '应涨' : (r.chg_pct < 0 ? '应跌' : '持平');
+        html += `<div class="anc-pgp-row"><span class="nm">${esc(label)}</span>
+          <span>本票 ${ancMul(r.stock)} vs 目标 ${ancMul(r.target)}</span>
+          <span class="${cls(r.chg_pct)}">${dir} ${signed(r.chg_pct)}%</span>
+          ${r.implied_price != null ? `<span>→ 合理价 <b>${fmtPx(r.implied_price)} ${esc(c.currency || '')}</b></span>` : ''}
+          <span class="faint" style="font-size:11px">${esc(tgm)}</span></div>`;
+      }
+    }
+    html += `<div class="faint" style="font-size:11px">GAAP 口径与港股财报对称但偏乐观；全算力口径最严。三种并存，不替你选。</div></div>`;
+  }
+  // 四修正视角（2026-11-24）：静态乘数漏掉时点/现金/增速/口径，并列展示不替用户选
+  const vw = c.views || {};
+  const vu = vw.arr_used || {};
+  const su = vu.stock || {}, tu = vu.target || {};
+  const basisTxt = b => !b || b.value == null ? '未录' : (b.basis === 'latest'
+    ? `前瞻 ${fmt(b.value)} 亿${esc(b.ccy || '')}${b.as_of ? '@' + esc(b.as_of) : ''}`
+    : `原值 ${fmt(b.value)} 亿${esc(b.ccy || '')}${b.as_of ? '@' + esc(b.as_of) : ''}`);
+  const vrow = (row, extra) => {
+    if (!row) return '';
+    if (row.chg_pct == null) return `<div class="anc-views-row"><span class="nm">${esc(row.label || '')}</span>
+      <span class="faint">${esc(row.reason || '不适用')}</span></div>`;
+    const dir = row.chg_pct > 0 ? '应涨' : (row.chg_pct < 0 ? '应跌' : '持平');
+    return `<div class="anc-views-row"><span class="nm">${esc(row.label || '')}</span>
+      <span>本票 ${ancMul(row.stock)} vs 目标 ${ancMul(row.target)}</span>
+      <span class="${cls(row.chg_pct)}">${dir} ${signed(row.chg_pct)}%</span>
+      ${row.implied_price != null ? `<span>→ 合理价 <b>${fmtPx(row.implied_price)} ${esc(c.currency || '')}</b></span>` : ''}
+      ${extra || ''}</div>`;
+  };
+  if (vw.p_arr_eff || vw.ev_arr || vw.growth_adj) {
+    html += `<div class="anc-views"><div class="anc-views-hd">🔧 修正视角（静态对比会失真，以下并列供参考）</div>`;
+    html += `<div class="anc-views-row" style="font-size:11px;color:var(--text-2,#666)">
+      <span class="nm">ARR 口径</span><span>本票 ${basisTxt(su)}</span><span>目标 ${basisTxt(tu)}</span></div>`;
+    html += vrow(vw.p_arr_eff);
+    const ev = vw.ev_arr || {};
+    html += vrow(vw.ev_arr, (ev.stock_ev_cny_yi != null && ev.target_ev_cny_yi != null)
+      ? `<span class="faint" style="font-size:11px">EV ${ancCny(ev.stock_ev_cny_yi)} vs ${ancCny(ev.target_ev_cny_yi)}</span>` : '');
+    const ga = vw.growth_adj || {};
+    html += vrow(vw.growth_adj, (ga.growth_stock != null && ga.growth_target != null)
+      ? `<span class="faint" style="font-size:11px">增速 ${fmt(ga.growth_stock)}% vs ${fmt(ga.growth_target)}%</span>` : '');
+    for (const cv of (vw.caveats || [])) html += `<div class="anc-views-cv">· ${esc(cv)}</div>`;
+    html += `</div>`;
+  }
+  const arr = c.arr || {}, pf = c.profit || {};
+  if (arr.stock != null || arr.target != null) {
+    html += `<div class="anc-line">· ARR：本票 ${ancAmtYi(arr.stock, arr.stock_ccy)}（≈${ancCny(arr.stock_cny_yi)}） vs 目标 ${ancAmtYi(arr.target, arr.target_ccy)}${arr.ratio != null ? `，目标为本票的 <b>${fmt(arr.ratio)}</b> 倍` : ''}</div>`;
+  }
+  if (pf.stock != null || pf.target != null) {
+    html += `<div class="anc-line">· 盈利：本票 ${ancAmtYi(pf.stock, pf.stock_ccy)}（≈${ancCny(pf.stock_cny_yi)}） vs 目标 ${ancAmtYi(pf.target, pf.target_ccy)}</div>`;
+  }
+  const scen = c.scenarios || [];
+  if (scen.length) {
+    html += `<div class="anc-scen"><div class="anc-scen-hd">🧪 多组 ARR 情景（同一 ${esc(t.name || '目标')} P/ARR 估值锚）</div>`;
+    for (const s of scen) {
+      const dir = s.chg_pct == null ? '' : (s.chg_pct > 0 ? '应涨' : (s.chg_pct < 0 ? '应跌' : '持平'));
+      html += `<div class="anc-scen-row"><span class="nm">${esc(s.name)}</span>
+        <span>ARR ${ancAmtYi(s.arr, s.arr_ccy)}</span>
+        <span>P/ARR ${ancMul(s.stock_multiple)}</span>
+        <span>${s.chg_pct != null ? `<span class="${cls(s.chg_pct)}">${dir} ${signed(s.chg_pct)}%</span>` : esc((s.missing || []).join('；') || '不适用')}</span>
+        ${s.implied_price != null ? `<span>→ P/ARR 合理价 <b>${fmtPx(s.implied_price)} ${esc(c.currency || '')}</b></span>` : ''}
+        ${s.gm != null ? `<span class="faint" style="font-size:11px">GM ${fmt(s.gm)}%</span>` : ''}
+        ${(() => {
+          const pr = s.pgp_rows || {};
+          const items = Object.keys(pr).filter(k => pr[k] && pr[k].chg_pct != null).map(k =>
+            `${esc(pr[k].label || k)} <span class="${cls(pr[k].chg_pct)}">${signed(pr[k].chg_pct)}%</span>${pr[k].implied_price != null ? '→' + fmtPx(pr[k].implied_price) : ''}`);
+          return items.length ? `<span style="flex-basis:100%;font-size:11px;padding-left:88px">P/GP：${items.join('　')}</span>` : '';
+        })()}
+        ${s.note ? `<span class="faint" style="font-size:11px">${esc(s.note)}</span>` : ''}</div>`;
+    }
+    html += `</div>`;
+  }
+  if ((c.missing || []).length) html += `<div class="anc-missing">⚠ ${c.missing.map(x => esc(x)).join('；')}</div>`;
+  if (c.note || c.as_of) html += `<div class="faint" style="margin-top:4px;font-size:11px">口径：${esc(c.as_of || '')}${c.note ? ' · ' + esc(c.note) : ''}（手工财务数据，可编辑）</div>`;
+  const fx = _anchorData.fx || {};
+  html += `<div style="margin-top:6px">
+    <button class="btn sm" onclick="anchorBindDlg('${code}')">编辑</button>
+    <button class="btn sm ghost" onclick="ancUnbind('${code}')">解除绑定</button>
+    <span class="faint" style="font-size:11px;margin-left:6px">汇率 USD ${fx.USD ?? '—'} / HKD ${fx.HKD ?? '—'}（取不到的相关项不折算）</span></div>`;
+  return html;
+}
+
+function ancPaint() {
+  const cmp = (_anchorData || {}).computed || {};
+  document.querySelectorAll('#watch-body tr[data-code]').forEach(tr => {
+    const btn = document.getElementById('anc-btn-' + tr.dataset.code);
+    if (btn) btn.classList.toggle('on', !!cmp[tr.dataset.code]);
+  });
+  document.querySelectorAll('#watch-body tr.anc-detail').forEach(tr => {
+    const box = tr.querySelector('.anc-box');
+    if (box) box.innerHTML = ancBoxHtml(tr.dataset.anc);
+  });
+}
+
+async function loadWatchAnchor() {
+  try { _anchorData = await api('/api/watch-anchor'); }
+  catch (e) { _anchorData = null; }
+  ancPaint();
+}
+
+function ancToggle(code) {
+  if (_ancOpen.has(code)) {
+    _ancOpen.delete(code);
+    const ex = document.querySelector(`#watch-body tr.anc-detail[data-anc="${code}"]`);
+    if (ex) ex.remove();
+    return;
+  }
+  _ancOpen.add(code);
+  const tr = document.querySelector(`#watch-body tr[data-code="${code}"]`);
+  if (!tr) return;
+  const ex = document.querySelector(`#watch-body tr.anc-detail[data-anc="${code}"]`);
+  if (!ex) tr.insertAdjacentHTML('afterend', ancDetailShell(code));
+  if (_anchorData) ancPaint(); else loadWatchAnchor();
+}
+
+async function ancUnbind(code) {
+  if (!await confirmDlg(`解除 ${code} 的锚定绑定？（手填的 ARR/盈利会一并移除）`)) return;
+  try {
+    await jsonDelete_('/api/watch-anchor/binding/' + encodeURIComponent(code));
+    toastOk('已解除绑定');
+    if (_anchorData) {
+      _anchorData.bindings = (_anchorData.bindings || []).filter(b => b.code !== code);
+      if (_anchorData.computed) delete _anchorData.computed[code];
+      ancPaint();
+    }
+  } catch (e) { toastErr('解除失败: ' + e.message); }
+}
+
+async function anchorBindDlg(code) {
+  if (!_anchorData) {
+    try { _anchorData = await api('/api/watch-anchor'); }
+    catch (e) { toastErr('加载锚定数据失败: ' + e.message); return; }
+  }
+  const targets = _anchorData.targets || [];
+  if (!targets.length) { toastErr('先创建锚定目标（右上「🧭 锚定目标」）'); return; }
+  const cur = (_anchorData.bindings || []).find(b => b.code === code) || {};
+  const scenText = (cur.scenarios || []).map(s =>
+    `${s.name}|${s.arr ?? ''}|${s.arr_ccy || 'USD'}|${s.note || ''}${s.gm != null ? '|' + s.gm : ''}`).join('\n');
+  const vals = await formDlg(`🧭 锚定对标 · ${code}`, [
+    { key: 'target_id', label: '锚定目标', type: 'select', value: cur.target_id || targets[0].id,
+      options: targets.map(t => t.id),
+      hint: '对照：' + targets.map(t => `${t.id}=${t.name}${t.ticker ? '(' + t.ticker + ')' : ''}`).join('，') },
+    { key: 'arr', label: '本票 ARR（亿）', type: 'number', step: '0.01', value: cur.arr ?? '', placeholder: '如 8；不知道留空' },
+    { key: 'arr_ccy', label: 'ARR 币种', type: 'select', value: cur.arr_ccy || 'USD', options: ['CNY', 'USD', 'HKD'] },
+    { key: 'arr_latest', label: '最新/前瞻 ARR（亿，可空）', type: 'number', step: '0.01', value: cur.arr_latest ?? '', placeholder: '如 20；优先于上面的原 ARR，解决时点错配',
+      hint: '留空=沿用原 ARR。填了则主口径与合理价用这个最新值，并标出时点' },
+    { key: 'arr_latest_ccy', label: '前瞻 ARR 币种', type: 'select', value: cur.arr_latest_ccy || 'USD', options: ['CNY', 'USD', 'HKD'] },
+    { key: 'arr_latest_asof', label: '前瞻 ARR 时点', value: cur.arr_latest_asof || '', placeholder: '如 2026-11' },
+    { key: 'net_cash', label: '净现金（亿原币，可空/负）', type: 'number', step: '0.01', allow_negative: true, value: cur.net_cash ?? '', placeholder: '如 25；净债务填负数',
+      hint: '现金及等价物 − 有息负债；可转债不计（对应有负债）。填了两家才算 EV/ARR' },
+    { key: 'net_cash_ccy', label: '净现金币种', type: 'select', value: cur.net_cash_ccy || 'USD', options: ['CNY', 'USD', 'HKD'] },
+    { key: 'growth', label: 'ARR 增速（%，可空/负）', type: 'number', step: '0.1', allow_negative: true, value: cur.growth ?? '', placeholder: '如 283（同比+283%）；两家都填才算增速调整口径',
+      hint: 'PEG 思路：P/ARR÷(1+增速%)；高增长方应享溢价。填了才显示增速调整合理价' },
+    { key: 'profit', label: '本票 盈利（亿，亏损填负数）', type: 'number', step: '0.01', allow_negative: true, value: cur.profit ?? '', placeholder: '如 -2.93；留空则 P/E 不适用' },
+    { key: 'profit_ccy', label: '盈利币种', type: 'select', value: cur.profit_ccy || 'USD', options: ['CNY', 'USD', 'HKD'] },
+    { key: 'gm', label: '本票毛利率（%）', type: 'number', step: '0.1', value: cur.gm ?? '', placeholder: '如 26.4（智谱）/ 17.9（MINIMAX）；留空则 P/GP 不适用',
+      hint: 'ARR 是收入不是利润，毛利率不同不能直接比 P/ARR。填了才显示 P/GP 折算合理价' },
+    { key: 'primary', label: '主指标（结论行）', type: 'select',
+      value: cur.primary === 'p_pe' ? 'P/E' : (cur.primary === 'p_arr_gadj' ? 'P/ARR·增速调整' : 'P/ARR'),
+      options: ['P/ARR', 'P/ARR·增速调整', 'P/E'],
+      hint: '增速调整=前瞻P/ARR÷(1+增速)，高增长方享溢价；需双方都录增速+前瞻ARR，缺数自动回落 P/ARR' },
+    { key: 'as_of', label: '财务数据口径时点', value: cur.as_of || '', placeholder: '如 2026-08' },
+    { key: 'note', label: '备注（来源+日期）', type: 'textarea', value: cur.note || '' },
+    { key: 'scenarios', label: '多组 ARR 情景（每行一组）', type: 'textarea', value: scenText,
+      placeholder: '乐观30亿|30|USD|若 ARR 达 30 亿美元|35\n悲观12亿|12|USD|若竞争加剧',
+      hint: '格式：名称|ARR(亿)|币种|备注|毛利率%(可省，省则沿用本票)。每组单独算 P/ARR 与 P/GP 三口径合理价；留空=清空全部情景，不填本项=保留原有' },
+  ], { wide: true });
+  if (!vals) return;
+  try {
+    await jsonPost('/api/watch-anchor/binding', {
+      code: code, target_id: vals.target_id,
+      arr: vals.arr === '' ? null : Number(vals.arr), arr_ccy: vals.arr_ccy,
+      arr_latest: vals.arr_latest === '' ? null : Number(vals.arr_latest),
+      arr_latest_ccy: vals.arr_latest_ccy, arr_latest_asof: vals.arr_latest_asof,
+      net_cash: vals.net_cash === '' ? null : Number(vals.net_cash),
+      net_cash_ccy: vals.net_cash_ccy,
+      growth: vals.growth === '' ? null : Number(vals.growth),
+      profit: vals.profit === '' ? null : Number(vals.profit), profit_ccy: vals.profit_ccy,
+      gm: vals.gm === '' ? null : Number(vals.gm),
+      primary: vals.primary === 'P/E' ? 'p_pe' : (vals.primary === 'P/ARR·增速调整' ? 'p_arr_gadj' : 'p_arr'),
+      as_of: vals.as_of, note: vals.note, scenarios: vals.scenarios });
+    toastOk('已保存锚定绑定');
+    _anchorData = null;              // 重取（带最新计算结果与市值/汇率）
+    await loadWatchAnchor();
+  } catch (e) { toastErr('保存失败: ' + e.message); }
+}
+
+async function anchorTargetsDlg() {
+  if (!_anchorData) {
+    try { _anchorData = await api('/api/watch-anchor'); }
+    catch (e) { toastErr('加载锚定数据失败: ' + e.message); return; }
+  }
+  const targets = _anchorData.targets || [];
+  const opts = ['＋ 新增目标', '🗑 删除目标…', ...targets.map(t => `${t.id} · ${t.name}`)];
+  const pick = await formDlg('🧭 锚定目标（对标标的，如 Anthropic）', [
+    { key: 'pick', label: '操作', type: 'select', value: opts[0], options: opts,
+      hint: targets.length ? '可编辑现有目标、新增或删除' : '还没有目标：直接选「＋ 新增目标」' },
+  ], { okText: '下一步' });
+  if (!pick) return;
+  if (pick.pick === '🗑 删除目标…') {
+    if (!targets.length) { toastErr('还没有可删除的目标'); return; }
+    const del = await formDlg('🗑 删除锚定目标', [
+      { key: 'tid', label: '要删除的目标', type: 'select', value: targets[0].id, options: targets.map(t => t.id),
+        hint: '引用它的自选绑定会一并解除（手填 ARR/盈利一并移除）' },
+    ], { okText: '删除' });
+    if (!del) return;
+    if (!await confirmDlg(`确认删除目标 ${del.tid}？级联解绑不可恢复`, { danger: true, okText: '删除' })) return;
+    try {
+      const r = await jsonDelete_('/api/watch-anchor/target/' + encodeURIComponent(del.tid));
+      toastOk(`已删除${(r.unbound || []).length ? '，解绑 ' + r.unbound.join('、') : ''}`);
+      _anchorData = null; await loadWatchAnchor();
+    } catch (e) { toastErr('删除失败: ' + e.message); }
+    return;
+  }
+  const picked = pick.pick === opts[0] ? {} : (targets.find(t => `${t.id} · ${t.name}` === pick.pick) || {});
+  const pgv = picked.gm_views || {};
+  const vals = await formDlg(picked.id ? `编辑目标：${picked.name}` : '新增锚定目标', [
+    { key: 'id', label: '目标 id', value: picked.id || '', placeholder: '如 anthropic；留空自动生成（小写字母/数字/_/-）' },
+    { key: 'name', label: '名称', value: picked.name || '', placeholder: '如 Anthropic', required: true },
+    { key: 'ticker', label: '美股代码（可空）', value: picked.ticker || '', placeholder: '如 ANT；填了则市值自动拉取' },
+    { key: 'mcap_manual', label: '市值手填（亿，可空）', type: 'number', step: '0.01', value: picked.mcap_manual ?? '', placeholder: '留空=自动拉（有 ticker 时）；手填优先' },
+    { key: 'currency', label: '手填市值币种', type: 'select', value: picked.currency || 'USD', options: ['USD', 'CNY', 'HKD'] },
+    { key: 'arr', label: 'ARR（亿）', type: 'number', step: '0.01', value: picked.arr ?? '', placeholder: '如 810' },
+    { key: 'arr_ccy', label: 'ARR 币种', type: 'select', value: picked.arr_ccy || 'USD', options: ['USD', 'CNY', 'HKD'] },
+    { key: 'arr_latest', label: '最新/前瞻 ARR（亿，可空）', type: 'number', step: '0.01', value: picked.arr_latest ?? '', placeholder: '如 810；优先于原 ARR',
+      hint: '留空=沿用原 ARR。填了则用它算前瞻 P/ARR，并标出时点' },
+    { key: 'arr_latest_ccy', label: '前瞻 ARR 币种', type: 'select', value: picked.arr_latest_ccy || 'USD', options: ['USD', 'CNY', 'HKD'] },
+    { key: 'arr_latest_asof', label: '前瞻 ARR 时点', value: picked.arr_latest_asof || '', placeholder: '如 2026-10-31' },
+    { key: 'net_cash', label: '净现金（亿原币，可空/负）', type: 'number', step: '0.01', allow_negative: true, value: picked.net_cash ?? '', placeholder: '如 892；净债务填负数',
+      hint: '现金及等价物 − 有息负债；可转债不计。填了两家才算 EV/ARR' },
+    { key: 'net_cash_ccy', label: '净现金币种', type: 'select', value: picked.net_cash_ccy || 'USD', options: ['USD', 'CNY', 'HKD'] },
+    { key: 'growth', label: 'ARR 增速（%，可空/负）', type: 'number', step: '0.1', allow_negative: true, value: picked.growth ?? '', placeholder: '如 100（同比+100%）',
+      hint: 'PEG 思路：P/ARR÷(1+增速%)；两家都填才算增速调整口径' },
+    { key: 'profit', label: '盈利（亿，亏损填负数）', type: 'number', step: '0.01', allow_negative: true, value: picked.profit ?? '', placeholder: '如 -1040' },
+    { key: 'profit_ccy', label: '盈利币种', type: 'select', value: picked.profit_ccy || 'USD', options: ['USD', 'CNY', 'HKD'] },
+    { key: 'gm_gaap', label: '毛利率·GAAP（%）', type: 'number', step: '0.1', value: pgv.gm_gaap ?? '', placeholder: '如 85.5（Anthropic 招股书 Note8）',
+      hint: '只扣收入成本，与港股财报毛利率对称；但对美股偏乐观（训练算力塞在研发里）' },
+    { key: 'gm_channel', label: '毛利率·含渠道（%）', type: 'number', step: '0.1', value: pgv.gm_channel ?? '', placeholder: '如 65（再扣云渠道分成）',
+      hint: '分析师口径，贴近真实获客成本；与港股 GAAP 口径不完全对称' },
+    { key: 'gm_all', label: '毛利率·全算力（%）', type: 'number', step: '0.1', value: pgv.gm_all ?? '', placeholder: '如 45（训练+推理全算服务成本）',
+      hint: '最严口径，含大量固定算力成本；合理价最高' },
+    { key: 'as_of', label: '数据口径时点', value: picked.as_of || '', placeholder: '如 2026-10' },
+    { key: 'note', label: '备注（来源+日期）', type: 'textarea', value: picked.note || '' },
+  ], { wide: true });
+  if (!vals) return;
+  try {
+    await jsonPost('/api/watch-anchor/target', {
+      id: vals.id, name: vals.name, ticker: vals.ticker.toUpperCase(),
+      mcap_manual: vals.mcap_manual === '' ? null : Number(vals.mcap_manual),
+      currency: vals.currency,
+      arr: vals.arr === '' ? null : Number(vals.arr), arr_ccy: vals.arr_ccy,
+      arr_latest: vals.arr_latest === '' ? null : Number(vals.arr_latest),
+      arr_latest_ccy: vals.arr_latest_ccy, arr_latest_asof: vals.arr_latest_asof,
+      net_cash: vals.net_cash === '' ? null : Number(vals.net_cash),
+      net_cash_ccy: vals.net_cash_ccy,
+      growth: vals.growth === '' ? null : Number(vals.growth),
+      profit: vals.profit === '' ? null : Number(vals.profit), profit_ccy: vals.profit_ccy,
+      gm_gaap: vals.gm_gaap === '' ? null : Number(vals.gm_gaap),
+      gm_channel: vals.gm_channel === '' ? null : Number(vals.gm_channel),
+      gm_all: vals.gm_all === '' ? null : Number(vals.gm_all),
+      as_of: vals.as_of, note: vals.note });
+    toastOk('锚定目标已保存');
+    _anchorData = null; await loadWatchAnchor();
+  } catch (e) { toastErr('保存失败: ' + e.message); }
 }
 // 自选股灌进 datalist：记一笔/新增持仓时直接下拉选，免手敲代码
 function fillWatchlistDatalist(items) {
@@ -8418,6 +9101,336 @@ function fillWatchlistDatalist(items) {
     const vol = typeof q.amount === 'number' ? `（额${yi(q.amount)}）` : '';
     return `<option value="${i.code}">${name}${vol}</option>`;
   }).join('');
+}
+
+// ---- 区间波动对比（2026-11-23）：指定日期→现在的涨跌幅，多选自选股对比 ----
+// 勾选状态存 _wfSel（loadWatch 重渲染后按 Set 回填）；基准=日期收盘（≤date 回看），
+// 现价=实时quote（失败兜底K线末根）；曲线归一化「基准=100」，多线断点不连。
+const _wfSel = new Set();
+const WF_COLORS = ['#2f62f4', '#d92d2d', '#f5a623', '#7b61ff', '#00a3a3', '#e04f9e', '#5da271', '#8b6f3d'];
+let _wfData = null;
+
+function wfLocalDate(dt) {
+  const p = n => String(n).padStart(2, '0');
+  return `${dt.getFullYear()}-${p(dt.getMonth() + 1)}-${p(dt.getDate())}`;
+}
+function wfQuickRange(days) {
+  const now = new Date();
+  if (days === 0) { $('wf-date').value = `${now.getFullYear()}-01-01`; return; }
+  $('wf-date').value = wfLocalDate(new Date(now.getTime() - days * 86400000));
+}
+function wfSelOne(code, on) { on ? _wfSel.add(code) : _wfSel.delete(code); wfSyncSelInfo(); }
+function wfToggleAll(on) {
+  document.querySelectorAll('#watch-body .wf-cb').forEach(cb => {
+    cb.checked = on;
+    if (on) _wfSel.add(cb.dataset.code); else _wfSel.delete(cb.dataset.code);
+  });
+  wfSyncSelInfo();
+}
+function wfClearSel() {
+  _wfSel.clear();
+  document.querySelectorAll('#watch-body .wf-cb').forEach(cb => { cb.checked = false; });
+  wfSyncSelInfo();
+}
+function wfSyncSelInfo() {
+  const info = $('wf-sel-info');
+  if (info) info.textContent = '已选 ' + _wfSel.size + ' 只';
+  const all = document.getElementById('wf-sel-all');
+  const cbs = document.querySelectorAll('#watch-body .wf-cb');
+  if (!all) return;
+  const n = [...cbs].filter(cb => cb.checked).length;
+  all.checked = cbs.length > 0 && n === cbs.length;
+  all.indeterminate = n > 0 && n < cbs.length;
+  const mir = document.getElementById('wf-sel-all-mirror');   // 镜像表头的全选框
+  if (mir) { mir.checked = all.checked; mir.indeterminate = all.indeterminate; }
+}
+
+function syncWatchMaxH() {   // 自选表容器高度 = 视口 − 吸顶导航条实际高度
+  const tb = document.querySelector('.topbar');
+  if (!tb) return;
+  document.documentElement.style.setProperty(
+    '--watch-max', (window.innerHeight - tb.offsetHeight - 36) + 'px');
+}
+
+// ---- 自选表镜像表头：容器顶边滚到吸顶导航条底下时，sticky 表头会被导航条
+// 盖住（容器内 sticky 无法跳出容器贴视口）——此时把表头克隆成 fixed 层挂在
+// 导航条正下方，列宽逐列同步、横向滚动同步、全选框双向同步。 ----
+let _mirrorRaf = 0;
+function syncWatchMirror() {
+  if (_mirrorRaf) return;
+  _mirrorRaf = requestAnimationFrame(() => { _mirrorRaf = 0; _applyWatchMirror(); });
+}
+function _applyWatchMirror() {
+  const wrap = document.querySelector('.watch-scroll');
+  const tb = document.querySelector('.topbar');
+  if (!wrap || !tb) return;
+  const thead = wrap.querySelector('thead');
+  if (!thead) return;
+  const r = wrap.getBoundingClientRect();
+  const tbH = tb.offsetHeight;
+  const need = r.top < tbH - 1 && r.bottom > tbH + 40;   // 顶被盖住 且 表体仍在视口
+  let mirror = document.getElementById('wf-head-mirror');
+  if (!need) {
+    if (mirror) mirror.style.display = 'none';
+    return;
+  }
+  if (!mirror) {
+    mirror = document.createElement('div');
+    mirror.id = 'wf-head-mirror';
+    document.body.appendChild(mirror);
+  }
+  const wasHidden = mirror.style.display !== 'block';
+  if (wasHidden) {
+    // 首次显示才重建 DOM（列宽随行情/均线回填变化，克隆后逐列抄宽）；已显示只更新位移
+    mirror.innerHTML = '';
+    const t2 = document.createElement('table');
+    t2.style.width = wrap.querySelector('table').offsetWidth + 'px';
+    const th2 = thead.cloneNode(true);
+    const sel = th2.querySelector('#wf-sel-all');
+    const all = document.getElementById('wf-sel-all');
+    if (sel) { sel.id = 'wf-sel-all-mirror'; sel.checked = !!all.checked; sel.indeterminate = !!all.indeterminate; }
+    t2.appendChild(th2);
+    mirror.appendChild(t2);
+  }
+  mirror.style.display = 'block';
+  mirror.style.top = tbH + 'px';
+  mirror.style.left = r.left + 'px';
+  mirror.style.width = r.width + 'px';
+  const t2 = mirror.querySelector('table');
+  const srcThs = thead.querySelectorAll('th');
+  const dstThs = t2.querySelectorAll('th');
+  srcThs.forEach((th, i) => {
+    if (dstThs[i]) { dstThs[i].style.width = th.offsetWidth + 'px'; dstThs[i].style.boxSizing = 'border-box'; }
+  });
+  t2.style.transform = `translateX(${-wrap.scrollLeft}px)`;
+}
+window.addEventListener('scroll', () => syncWatchMirror(), { passive: true });
+window.addEventListener('resize', () => syncWatchMirror());
+document.addEventListener('DOMContentLoaded', () => {
+  const wrap = document.querySelector('.watch-scroll');
+  if (wrap) wrap.addEventListener('scroll', () => syncWatchMirror(), { passive: true });
+});
+
+async function loadFluctuation() {
+  let d = $('wf-date').value;
+  if (!d) { wfQuickRange(90); d = $('wf-date').value; }
+  const codes = [..._wfSel];
+  if (!codes.length) { toastErr('先在自选表勾选要对比的票（或点表头全选）'); return; }
+  $('wf-summary').textContent = '对比中…（首次拉K线约几秒）';
+  try {
+    renderFluctuation(await api('/api/watchlist-fluctuation?date=' + d
+      + '&codes=' + encodeURIComponent(codes.join(','))));
+  } catch (e) { $('wf-summary').textContent = '对比失败：' + e.message; }
+}
+
+function renderFluctuation(q) {
+  _wfData = q || null;
+  const box = $('wf-summary');
+  if (!q || !q.ok) {
+    box.textContent = (q && q.error) || '对比失败';
+    $('wf-body').innerHTML = '';
+    $('wf-legend').innerHTML = '';
+    return;
+  }
+  const items = (q.items || []).filter(it => it.ok).sort((a, b) => b.change_pct - a.change_pct);
+  const failed = (q.items || []).filter(it => !it.ok);
+  const num = v => (Number(v) || 0).toLocaleString('zh-CN', { maximumFractionDigits: 2 });
+  let h = `${q.ok_count} 只对比，基准日 ${esc(q.date)}（非交易日自动回看前一交易日）→ 今天`;
+  if (q.failed_count) h += `，<span class="down">${q.failed_count} 只无数据：${esc(failed.map(f => f.code).join('、'))}</span>`;
+  if (q.capped) h += `，⚠ 共 ${q.total_codes} 只只对比前 30 只（上限 30），想看其余的单独勾选`;
+  box.innerHTML = h;
+  $('wf-body').innerHTML = items.map(it => `<tr>`
+    + `<td>${esc(it.code)}</td><td>${esc(it.name)}</td>`
+    + `<td>${num(it.now_price)}</td>`
+    + `<td class="${cls(it.change_pct)}"><b>${signed(it.change_pct)}%</b></td>`
+    + `<td class="muted">${num(it.base_price)}（${esc(it.base_date)}）</td>`
+    + `<td class="up">${num(it.max_price)}（${esc(it.max_date)}）</td>`
+    + `<td class="down">${num(it.min_price)}（${esc(it.min_date)}）</td>`
+    + `</tr>`).join('');
+  drawFluctChart(q);
+}
+
+function drawFluctChart(q) {
+  const cv = $('wf-cv');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(280, cv.clientWidth || cv.parentElement.clientWidth || 820);
+  const H = 260;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const dates = q.dates || [], n = dates.length;
+  const codes = Object.keys(q.values || {});
+  const legend = $('wf-legend');
+  if (legend) legend.innerHTML = '';
+  if (!n || !codes.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const grid = css.getPropertyValue('--border').trim() || '#e3e7ee';
+  const text = css.getPropertyValue('--text-3').trim() || '#8b95a7';
+  const norm = arr => {
+    const base = (arr || []).find(v => typeof v === 'number' && v > 0);
+    if (!base) return (arr || []).map(() => null);
+    return (arr || []).map(v => (typeof v === 'number' ? (v / base) * 100 : null));
+  };
+  const series = codes.map(c => ({ code: c, vals: norm(q.values[c]) }));
+  const all = series.flatMap(s => s.vals).filter(v => typeof v === 'number');
+  if (!all.length) return;
+  let lo = Math.min(...all), hi = Math.max(...all);
+  const m = (hi - lo) * 0.06 || 1;          // 纵轴留白，首尾不贴边
+  lo -= m; hi += m;
+  const padL = 36, padR = 12, padT = 10, padB = 24;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const X = i => padL + (n < 2 ? iw / 2 : (i / (n - 1)) * iw);
+  const Y = v => padT + ih - ((v - lo) / (hi - lo)) * ih;
+  ctx.strokeStyle = grid; ctx.fillStyle = text; ctx.lineWidth = 1;
+  ctx.font = '10px system-ui, sans-serif';
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * (i / 4), y = Y(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(v.toFixed(0), padL - 6, y);
+  }
+  ctx.setLineDash([3, 3]);                  // 基准线 100
+  ctx.beginPath(); ctx.moveTo(padL, Y(100)); ctx.lineTo(W - padR, Y(100)); ctx.stroke();
+  ctx.setLineDash([]);
+  const line = (vals, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 1.8;
+    ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+    ctx.beginPath();
+    let started = false;
+    vals.forEach((v, i) => {
+      if (typeof v !== 'number') { started = false; return; }   // 缺点断线，不连过去
+      if (!started) { ctx.moveTo(X(i), Y(v)); started = true; }
+      else ctx.lineTo(X(i), Y(v));
+    });
+    ctx.stroke();
+  };
+  const byCode = {};
+  (q.items || []).forEach(it => { byCode[it.code] = it; });
+  const legendParts = [];
+  series.forEach((s, i) => {
+    const color = WF_COLORS[i % WF_COLORS.length];
+    line(s.vals, color);
+    const it = byCode[s.code];
+    const p = it && it.ok ? it.change_pct : null;
+    legendParts.push(`<span class="row" style="gap:4px;align-items:center">`
+      + `<i class="lg" style="background:${color}"></i>`
+      + `<b>${esc(it ? (it.name || it.code) : s.code)}</b>`
+      + (p == null ? '' : `<span class="${cls(p)}">${signed(p)}%</span>`)
+      + `</span>`);
+  });
+  if (legend) legend.innerHTML = legendParts.join('');
+  ctx.fillStyle = text; ctx.textBaseline = 'top';
+  ctx.textAlign = 'left'; ctx.fillText(dates[0] || '', padL, H - padB + 6);
+  ctx.textAlign = 'right'; ctx.fillText(dates[n - 1] || '', W - padR, H - padB + 6);
+}
+
+// ---- 分钟K线蜡烛图（2026-11-23）：A股/港股 × 具体日期，5/15/30/60 分钟 ----
+// 数据源开关（2026-11-23 用户裁决「加开关：本地还是远程，默认远程」）：
+//   remote=经101服务（新浪，仅A股）；local=本机直连东财（A+港、任意历史日期）。
+// 开关选择存 localStorage（kc-src），每请求显式带 src 参数；两种模式落同一张库。
+let _kcData = null;
+function kcSaveSrc() {
+  try { localStorage.setItem('kc-src', $('kc-src').value); } catch (e) {}
+}
+async function loadKlineCandle() {
+  const code = $('kc-code').value.trim();
+  const date = $('kc-date').value;
+  const klt = $('kc-klt').value;
+  let src = 'remote';
+  try { src = localStorage.getItem('kc-src') || 'remote'; } catch (e) {}
+  const sel = $('kc-src');
+  if (sel && sel.value) src = sel.value;
+  if (!code) { toastErr('输入股票代码'); return; }
+  if (!date) { toastErr('选择日期'); return; }
+  $('kc-summary').textContent = '画K线中…（' + (src === 'local' ? '本机直连东财' : '经101拉新浪') + '，约 1-2 秒）';
+  try {
+    renderKlineCandle(await api('/api/kline-candle?code=' + encodeURIComponent(code)
+      + '&date=' + date + '&klt=' + klt + '&src=' + src));
+  } catch (e) { $('kc-summary').textContent = '获取失败：' + e.message; }
+}
+
+function renderKlineCandle(q) {
+  _kcData = q || null;
+  const box = $('kc-summary');
+  if (!q || !q.ok) { box.textContent = (q && q.error) || '获取失败'; return; }
+  box.innerHTML = `<b>${esc(q.name)}</b> ${esc(q.code)}　${esc(q.date)}　${q.klt} 分钟K　`
+    + `${q.bars.length} 根　`
+    + (q.from_cache ? '<span class="muted">🟢 已落库直读（本次未请求数据源）</span>'
+                    : (q.source === 'em' ? '<span class="muted">东财直连 · 已落库</span>'
+                                         : '<span class="muted">新浪源（经101）· 已落库</span>'));
+  drawKlineCandles(q);
+}
+
+function drawKlineCandles(q) {
+  const cv = $('kc-cv');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(320, cv.clientWidth || cv.parentElement.clientWidth || 820);
+  const H = 320;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const bars = q.bars || [];
+  if (!bars.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const up = css.getPropertyValue('--up').trim() || '#d92d2d';       // 红=涨（A股口径）
+  const down = css.getPropertyValue('--down').trim() || '#0f9d58';
+  const grid = css.getPropertyValue('--border').trim() || '#e3e7ee';
+  const text = css.getPropertyValue('--text-3').trim() || '#8b95a7';
+  const n = bars.length;
+  const padL = 54, padR = 10, padT = 8, padB = 20;
+  const volH = Math.round(H * 0.18);                                 // 底部成交量面板
+  const priceH = H - padT - padB - volH - 8;
+  const iw = W - padL - padR;
+  let lo = Infinity, hi = -Infinity, vmax = 0;
+  bars.forEach(b => { lo = Math.min(lo, b.l); hi = Math.max(hi, b.h); vmax = Math.max(vmax, b.v); });
+  if (!(hi > lo)) hi = lo + 1;
+  const m = (hi - lo) * 0.05; lo -= m; hi += m;
+  const step = iw / n;
+  const bw = Math.max(1, Math.min(14, Math.floor(step * 0.7)));
+  const X = i => padL + step * (i + 0.5);
+  const Y = v => padT + priceH - ((v - lo) / (hi - lo)) * priceH;
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.strokeStyle = grid; ctx.fillStyle = text; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * (i / 4), y = Y(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText(v.toFixed(2), padL - 5, y);
+  }
+  const bhi = bars.reduce((a, b) => (b.h > a.h ? b : a), bars[0]);
+  const blo = bars.reduce((a, b) => (b.l < a.l ? b : a), bars[0]);
+  bars.forEach((b, i) => {
+    const x = X(i);
+    const color = b.c >= b.o ? up : down;
+    ctx.strokeStyle = color; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, Y(b.h)); ctx.lineTo(x, Y(b.l)); ctx.stroke();  // 影线
+    const yo = Y(b.o), yc = Y(b.c);
+    const top = Math.min(yo, yc), hgt = Math.max(1, Math.abs(yc - yo));
+    ctx.fillStyle = color;
+    ctx.fillRect(x - bw / 2, top, bw, hgt);                                       // 实体
+    const vh = vmax > 0 ? (b.v / vmax) * (volH - 4) : 0;
+    ctx.globalAlpha = 0.65;
+    ctx.fillRect(x - bw / 2, padT + priceH + 8 + (volH - 4 - vh), bw, Math.max(1, vh));  // 量柱
+    ctx.globalAlpha = 1;
+  });
+  ctx.fillStyle = text; ctx.textBaseline = 'top';
+  ctx.textAlign = 'left'; ctx.fillText(bars[0].t, padL, H - padB + 4);
+  ctx.textAlign = 'center'; ctx.fillText(bars[n >> 1].t, X(n >> 1), H - padB + 4);
+  ctx.textAlign = 'right'; ctx.fillText(bars[n - 1].t, W - padR, H - padB + 4);
+  ctx.fillStyle = up; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+  ctx.fillText('高 ' + bhi.h, Math.min(W - padR - 64, X(bars.indexOf(bhi)) + 3),
+               Y(bhi.h) - 2);
+  ctx.fillStyle = down; ctx.textBaseline = 'top';
+  ctx.fillText('低 ' + blo.l, Math.min(W - padR - 64, X(bars.indexOf(blo)) + 3),
+               Y(blo.l) + 2);
 }
 async function addWatch() {
   await withBusy($('add-watch-btn'), '添加中', async () => {
@@ -8569,6 +9582,457 @@ async function loadAdviceFollowup() {
   }
 }
 
+// ---- 每日账户真实总资产曲线（2026-11-20）----
+// 口径与持仓页「账户真实总资产」卡片同源：/api/daily-assets 按日重放持仓与收盘价，
+// 真实现金从账户锚点逐日回溯/前推。折线用原生 canvas 手绘（与策略库曲线同款）。
+function daCurMonth() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
+}
+
+async function loadDailyAssets() {
+  const mEl = $('da-month');
+  if (mEl && !mEl.value) mEl.value = daCurMonth();
+  const month = (mEl && mEl.value) || daCurMonth();
+  $('da-summary').textContent = '计算中…（首次需取当月全部持仓日K，约 10 秒）';
+  try {
+    const q = await api('/api/daily-assets?month=' + encodeURIComponent(month));
+    renderDailyAssets(q);
+  } catch (e) {
+    $('da-summary').textContent = '加载失败：' + (e.message || e);
+  }
+}
+
+function drawDailyAssetsCurve(rows, peakDate) {
+  const el = $('daily-assets-cv');
+  if (!el || !rows || !rows.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const accent = css.getPropertyValue('--accent').trim() || '#2f62f4';
+  const grid = css.getPropertyValue('--border').trim() || '#e3e7ee';
+  const text = css.getPropertyValue('--text-3').trim() || '#8b95a7';
+  const up = css.getPropertyValue('--up').trim() || '#d92d2d';
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(320, el.clientWidth || el.parentElement.clientWidth || 900);
+  const H = 240;
+  el.width = Math.round(W * dpr); el.height = Math.round(H * dpr);
+  el.style.height = H + 'px';
+  const ctx = el.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const padL = 62, padR = 16, padT = 14, padB = 26;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const vals = rows.map(r => Number(r.total_cny) || 0);
+  const lo = Math.min(...vals), hi = Math.max(...vals);
+  const m = (hi - lo) * 0.08 || Math.max(1, hi * 0.01);
+  const yLo = lo - m, yHi = hi + m;
+  const X = i => padL + (rows.length < 2 ? iw / 2 : (i / (rows.length - 1)) * iw);
+  const Y = v => padT + ih - ((v - yLo) / (yHi - yLo)) * ih;
+  ctx.font = '10px system-ui, sans-serif'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = yLo + (yHi - yLo) * i / 4, y = Y(v);
+    ctx.strokeStyle = grid; ctx.beginPath();
+    ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = text; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText((v / 10000).toFixed(1) + '万', padL - 6, y);
+  }
+  ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v, i) => ctx.lineTo(X(i), Y(v)));
+  ctx.lineTo(X(vals.length - 1), padT + ih); ctx.lineTo(X(0), padT + ih); ctx.closePath();
+  ctx.globalAlpha = 0.10; ctx.fillStyle = accent; ctx.fill(); ctx.globalAlpha = 1;
+  ctx.strokeStyle = accent; ctx.lineWidth = 2; ctx.beginPath();
+  vals.forEach((v, i) => { const x = X(i), y = Y(v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.stroke();
+  ctx.fillStyle = text; ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  const step = Math.max(1, Math.ceil(rows.length / 7));
+  rows.forEach((r, i) => {
+    if (i % step === 0 || i === rows.length - 1) ctx.fillText(r.date.slice(5), X(i), H - padB + 6);
+  });
+  const pi = rows.findIndex(r => r.date === peakDate);
+  if (pi >= 0) {
+    ctx.fillStyle = up; ctx.beginPath();
+    ctx.arc(X(pi), Y(vals[pi]), 4, 0, Math.PI * 2); ctx.fill();
+    const right = pi > rows.length / 2;
+    ctx.textAlign = right ? 'right' : 'left'; ctx.textBaseline = 'bottom';
+    ctx.fillText('峰值 ' + (vals[pi] / 10000).toFixed(2) + '万',
+                 X(pi) + (right ? -8 : 8), Y(vals[pi]) - 6);
+  }
+}
+
+function renderDailyAssets(q) {
+  const box = $('da-summary');
+  if (!q || !q.ready) {
+    box.textContent = (q && q.error) || '暂无数据：请先到「设置账户基准」录入真实现金';
+    $('da-body').innerHTML = '';
+    return;
+  }
+  const rows = q.rows || [], peak = q.peak || {}, low = q.lowest || {};
+  const num = v => (Number(v) || 0).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+  box.innerHTML = `本月最高 <b>${esc(peak.date)}</b> ¥<b>${num(peak.total_cny)}</b>`
+    + `　（持仓市值 ¥${num(peak.holdings_mv_cny)} ＋ 真实现金 ¥${num(peak.cash_cny)}）`
+    + `　最低 ${esc(low.date)} ¥${num(low.total_cny)}`
+    + `　月内变化 <b class="${cls(q.month_change_cny)}">${signed(q.month_change_cny)}</b>`
+    + `　${rows.length} 个交易日`;
+  drawDailyAssetsCurve(rows, peak.date);
+  $('da-body').innerHTML = rows.slice().reverse().map(r => {
+    const isPeak = r.date === peak.date;
+    return `<tr${isPeak ? ' style="background:var(--accent-soft)"' : ''}>`
+      + `<td>${esc(r.date)}${isPeak ? ' <b>峰值</b>' : ''}</td>`
+      + `<td>${num(r.holdings_mv_cny)}</td><td>${num(r.cash_cny)}</td>`
+      + `<td><b>${num(r.total_cny)}</b></td>`
+      + `<td class="${cls(r.day_change_cny)}">${r.day_change_cny == null ? '—' : signed(r.day_change_cny)}</td>`
+      + '</tr>';
+  }).join('');
+  const chk = q.anchor_check || {};
+  let extra = `汇率 ${q.fx}（${esc(q.fx_source || '')}）；`;
+  if (chk.diff_cny != null) extra += `今日与账户真实总资产差 ¥${num(chk.diff_cny)}；`;
+  if ((q.negative_cash_days || []).length) extra += `${q.negative_cash_days.length} 天回溯现金为负（见下方说明）；`;
+  $('da-notes').textContent = extra + (q.notes || []).join('；');
+}
+
+// ---- 盈亏日历（2026-11-22）：每日投资盈亏 = 总资产日变动 − 区间净出入金 ----
+// 出入金不算盈亏（入金日不是赚钱日）；跨周末的入金随下一个交易日扣。
+// 历史月读落库 sa_daily_pnl（fast path），交易/流水/锚点写入后后端自动失效。
+let _pnlRows = {};        // date -> row（当月）
+let _pnlQ = null;         // 最近一次 /api/daily-pnl 响应
+let _pnlSel = null;       // 当前选中日期
+let _pnlMonthsCache = []; // /api/daily-pnl/months 年览数据
+let _pnlCalToken = 0;     // 快速切月的响应守卫（日历与归因必须同月）
+
+function pnlMonthStr() { return $('pnl-month').value || daCurMonth(); }
+
+function pnlShiftMonth(delta) {
+  const m = pnlMonthStr();
+  const d = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + delta, 1);
+  $('pnl-month').value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  loadPnlCal();
+}
+
+async function loadPnlCal() {
+  const inp = $('pnl-month');
+  if (inp && !inp.value) inp.value = daCurMonth();
+  const m = pnlMonthStr();
+  const token = ++_pnlCalToken;
+  $('pnl-month-summary').textContent = '计算中…（首次打开某月要回补全历史，约十几秒）';
+  try {
+    const q = await api('/api/daily-pnl?month=' + encodeURIComponent(m));
+    if (token !== _pnlCalToken) return;    // 快速切月：只认最后一次请求，免得日历与归因错月
+    renderPnlCal(q);
+  } catch (e) {
+    if (token !== _pnlCalToken) return;
+    $('pnl-month-summary').textContent = '加载失败：' + e.message;
+  }
+  loadPnlAttribution(m);   // 逐股归因独立加载，不阻塞日历渲染
+  loadPnlMonths();
+}
+
+function renderPnlCal(q) {
+  _pnlQ = q || null;
+  _pnlRows = {};
+  ((q && q.rows) || []).forEach(r => { _pnlRows[r.date] = r; });
+  const num = v => (Number(v) || 0).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+  const box = $('pnl-month-summary');
+  if (!q || !q.ok) {
+    box.textContent = (q && q.error) || '暂无数据：请先到持仓页「设置账户基准」录入真实现金';
+    $('pnl-grid').innerHTML = '';
+    $('pnl-day-detail').textContent = '点任意交易日看当日明细';
+    $('pnl-notes').textContent = '';
+    renderPnlYear(_pnlMonthsCache);
+    return;
+  }
+  const s = q.summary || {};
+  let h = `当月盈亏合计 <b class="${cls(s.pnl_cny)}" style="font-size:15px">¥${signed(s.pnl_cny)}</b>`
+    + `　盈利 <b class="up">${s.up_days ?? 0}</b> 天 / 亏损 <b class="down">${s.down_days ?? 0}</b> 天`;
+  if (s.worst) h += `　最大单日亏损 <b class="down">¥${signed(s.worst.pnl_cny)}</b>（${esc(s.worst.date)}）`;
+  if (s.best) h += `　最大单日盈利 <b class="up">¥${signed(s.best.pnl_cny)}</b>（${esc(s.best.date)}）`;
+  h += `　${q.persisted ? '已落库直读' : '实时计算'}`;
+  box.innerHTML = h;
+  renderPnlGrid(q);
+  const meta = q.meta || {};
+  let notes = '';
+  if (q.fx != null) notes += `汇率 ${q.fx}（${esc(q.fx_source || '')}，落库行按计算时汇率冻结，「重算本月」可刷新）；`;
+  if ((meta.negative_cash_days || []).length) notes += `⚠ ${meta.negative_cash_days.length} 天回溯现金为负（月初有未录入资金，该段绝对金额只作趋势比较）；`;
+  if ((meta.missing_codes || []).length) notes += `⚠ 缺收盘价：${esc(meta.missing_codes.join('、'))}（未计入市值）；`;
+  notes += (meta.notes || []).join('；');
+  $('pnl-notes').textContent = notes;
+  renderPnlYear(_pnlMonthsCache);
+}
+
+function renderPnlGrid(q) {
+  const m = q.month;
+  const y = +m.slice(0, 4), mo = +m.slice(5, 7);
+  const last = new Date(y, mo, 0).getDate();
+  const today = q.today || '';
+  let h = ['一', '二', '三', '四', '五', '六', '日'].map(d => `<div class="pnl-dow">${d}</div>`).join('');
+  for (let i = 0, lead = (new Date(y, mo - 1, 1).getDay() + 6) % 7; i < lead; i++) h += '<div></div>';
+  for (let d = 1; d <= last; d++) {
+    const date = `${m}-${String(d).padStart(2, '0')}`;
+    const r = _pnlRows[date];
+    if (!r) {   // 非交易日 / 期初前：淡显
+      h += `<div class="pnl-cell off"><div class="pnl-daynum">${d}</div></div>`;
+      continue;
+    }
+    const k = cls(r.day_pnl_cny);
+    h += `<div class="pnl-cell trade ${k}${date === _pnlSel ? ' sel' : ''}" onclick="showPnlDay('${date}')">`
+      + `<div class="pnl-daynum">${d}</div>`
+      + (date === today ? '<span class="pnl-live">实时</span>' : '')
+      + `<div class="pnl-amt ${k}">${r.day_pnl_cny == null ? '期初' : signed(r.day_pnl_cny)}</div>`
+      + '</div>';
+  }
+  $('pnl-grid').innerHTML = h;
+}
+
+function showPnlDay(date) {
+  _pnlSel = date;
+  if (_pnlQ) renderPnlGrid(_pnlQ);
+  const r = _pnlRows[date];
+  const box = $('pnl-day-detail');
+  if (!r) { box.textContent = date + '：无数据'; return; }
+  const num = v => (Number(v) || 0).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+  box.innerHTML = `<b>${esc(date)}</b>　总资产 ¥<b>${num(r.total_cny)}</b>`
+    + `（持仓市值 ¥${num(r.holdings_mv_cny)} ＋ 真实现金 ¥${num(r.cash_cny)}）`
+    + `　当日出入金 <span class="${cls(r.net_ext_flow_cny)}">${signed(r.net_ext_flow_cny)}</span>`
+    + `　当日盈亏 <b class="${cls(r.day_pnl_cny)}">${r.day_pnl_cny == null ? '—（期初基线）' : '¥' + signed(r.day_pnl_cny)}</b>`
+    + `　持仓 ${r.positions_count} 只`;
+}
+
+async function loadPnlMonths() {
+  try {
+    const q = await api('/api/daily-pnl/months');
+    _pnlMonthsCache = (q && q.months) || [];
+  } catch (e) { _pnlMonthsCache = []; }
+  renderPnlYear(_pnlMonthsCache);
+}
+
+function renderPnlYear(months) {
+  const box = $('pnl-year');
+  if (!box) return;
+  const y = pnlMonthStr().slice(0, 4);
+  $('pnl-year-label').textContent = y + '年';
+  const byM = {};
+  (months || []).forEach(b => { byM[b.month] = b; });
+  let h = '<div class="pnl-year-row">';
+  for (let i = 1; i <= 12; i++) {
+    const mm = `${y}-${String(i).padStart(2, '0')}`;
+    const b = byM[mm];
+    h += `<div class="pnl-mon${mm === pnlMonthStr() ? ' cur' : ''}" onclick="openPnlMonth('${mm}')">`
+      + `<div class="m">${i}月</div>`
+      + (b ? `<div class="${cls(b.pnl_cny)}">${signed(b.pnl_cny)}</div>` : '<div class="muted">·</div>')
+      + '</div>';
+  }
+  box.innerHTML = h + '</div>';
+}
+
+function openPnlMonth(mm) {
+  $('pnl-month').value = mm;
+  loadPnlCal();
+}
+
+async function recomputePnlMonth() {
+  const m = pnlMonthStr();
+  $('pnl-month-summary').textContent = '重算中…（K 线回补约十几秒）';
+  try {
+    renderPnlCal(await api('/api/daily-pnl/recompute?month=' + encodeURIComponent(m), {method: 'POST'}));
+    loadPnlAttribution(m);
+    loadPnlMonths();
+  } catch (e) {
+    $('pnl-month-summary').textContent = '重算失败：' + e.message;
+  }
+}
+
+// ---- 月度逐股盈亏归因（2026-11-24）：个股本月盈亏 = 期末市值 − 期初市值 + 期间净卖出 ----
+// 与盈亏日历同口径：所有票加总 = 当月月度合计；历史月用落库冻结汇率。
+// 独立请求、独立渲染，日历先出、归因后到（首次要拉全持仓日K，几秒）。
+let _attrToken = 0;
+
+async function loadPnlAttribution(m) {
+  const token = ++_attrToken;
+  const sum = $('attr-summary'), body = $('attr-body');
+  if (sum) sum.textContent = '归因计算中…（首次要拉全持仓日K，约几秒）';
+  if (body) body.innerHTML = '';
+  try {
+    const q = await api('/api/pnl-attribution?month=' + encodeURIComponent(m));
+    if (token !== _attrToken) return;      // 月份已切走，丢弃过期响应
+    renderPnlAttribution(q);
+  } catch (e) {
+    if (token !== _attrToken) return;
+    if (sum) sum.textContent = '归因加载失败：' + e.message;
+    if ($('attr-notes')) $('attr-notes').textContent = '';
+    if ($('attr-status')) $('attr-status').textContent = '—';
+  }
+}
+
+function renderPnlAttribution(q) {
+  const body = $('attr-body');
+  if (!body) return;
+  const sum = $('attr-summary'), notesEl = $('attr-notes'), status = $('attr-status');
+  if (!q || !q.ok) {
+    body.innerHTML = '';
+    sum.textContent = (q && q.error) || '该月没有可归因的数据';
+    notesEl.textContent = ((q && q.notes) || []).join('；');
+    if (status) status.textContent = '—';
+    return;
+  }
+  const s = q.summary || {};
+  const rows = q.rows || [];
+  const f2 = v => (v == null ? '—' : Number(v).toLocaleString('zh-CN', {maximumFractionDigits: 2}));
+  const px = v => (v == null ? '—' : Number(v).toLocaleString('zh-CN', {maximumFractionDigits: 3}));
+  const pct = v => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%');
+  const maxAbs = Math.max(1, ...rows.map(r => Math.abs(r.pnl_cny || 0)));
+  const top = (s.top_losers || []).map(x => x.code);
+  const dp = q.daily_pnl || {};
+
+  let h = '';
+  rows.forEach(r => {
+    const rank = top.indexOf(r.code);
+    const barW = r.pnl_cny == null ? 0 : Math.max(2, Math.abs(r.pnl_cny) / maxAbs * 100);
+    const trades = (r.trades || []).map(t =>
+      `${t.date.slice(5)} ${t.side === 'buy' ? '买' : '卖'} ${t.shares}@${t.price}`).join('；');
+    const tip = [trades, (r.missing || []).length ? '缺：' + r.missing.join('/') : '']
+      .filter(Boolean).join(' ｜ ');
+    h += `<tr class="${rank >= 0 ? 'attr-hot' : ''}" title="${esc(tip)}">`
+      + `<td>${esc(r.code)}${r.currency === 'HKD' ? ' <span class="tag">H</span>' : ''}</td>`
+      + `<td>${rank >= 0 ? `<span class="attr-rank">${rank + 1}</span>` : ''}${esc(r.name)}</td>`
+      + `<td>${r.q0}</td><td>${r.q1}</td>`
+      + `<td>${px(r.p0)}</td><td>${px(r.p1)}</td>`
+      + `<td class="${cls(r.chg_pct)}">${pct(r.chg_pct)}</td>`
+      + `<td>${f2(r.mv0_cny)}</td><td>${f2(r.mv1_cny)}</td>`
+      + `<td title="卖出为正、买入为负">${signed(r.net_flow_cny)}</td>`
+      + `<td class="${cls(r.pnl_cny)}"><b>${r.pnl_cny == null ? '缺价' : signed(r.pnl_cny)}</b>`
+      + `<div class="attr-bar"><i style="width:${barW.toFixed(1)}%"></i></div></td>`
+      + `<td class="${cls(r.price_effect_cny)}">${signed(r.price_effect_cny)}</td>`
+      + `<td class="${cls(r.trade_effect_cny)}">${signed(r.trade_effect_cny)}</td>`
+      + `<td>${r.share_of_loss_pct == null ? '—' : Number(r.share_of_loss_pct).toFixed(1) + '%'}</td>`
+      + '</tr>';
+  });
+  body.innerHTML = h || '<tr><td colspan="14" class="muted">本月没有持仓或交易</td></tr>';
+
+  const diff = s.diff_cny;
+  let line = `${esc(q.month)} 月度盈亏 <b class="${cls(s.total_cny)}" style="font-size:15px">`
+    + `¥${signed(s.total_cny)}</b>`;
+  line += `　逐股加总 ¥${signed(s.total_cny)}`
+    + (diff == null ? '' : (s.reconciled
+      ? (Math.abs(diff) < 0.005 ? '（与日历对齐 ✓）'
+        : `（与日历对齐，差 ¥${signed(diff)} 为分位舍入）`)
+      : `（与日历差 ¥${signed(diff)}${q.partial ? '，当月未收官' : ' ⚠'}）`));
+  line += `　亏损 <b class="down">${s.loss_count ?? 0}</b> 只合计 ¥${signed(s.loss_total_cny)}`
+    + ` ／ 盈利 <b class="up">${s.gain_count ?? 0}</b> 只合计 ¥${signed(s.gain_total_cny)}`;
+  const losses = s.top_losers || [];
+  if (losses.length) {
+    line += '<br>最大拖累：' + losses.map((x, i) =>
+      `<b>${esc(x.code)} ${esc(x.name)}</b> <span class="down">¥${signed(x.pnl_cny)}</span>`
+      + (x.share_of_loss_pct == null ? '' : `（占月亏损 ${Number(x.share_of_loss_pct).toFixed(1)}%）`)
+    ).join('　');
+  }
+  const gains = s.top_gainers || [];
+  if (gains.length) {
+    line += '<br>最大对冲：' + gains.map(x =>
+      `<b>${esc(x.code)} ${esc(x.name)}</b> <span class="up">¥${signed(x.pnl_cny)}</span>`).join('　');
+  }
+  sum.innerHTML = line;
+  status.textContent = `截至 ${q.d1 || q.month} · 汇率 ${q.fx}（${q.fx_note || ''}）· ${rows.length} 只 ·`
+    + ` ${dp.persisted ? '日历已落库' : '日历实时计算'}`;
+  const notes = [...(q.notes || [])];
+  if ((q.missing || []).length) notes.push('缺价票已从合计剔除，见上表「缺价」行');
+  notesEl.textContent = notes.join('；');
+}
+
+// ---- 清仓模拟（2026-11-24）：某日收盘清仓 vs 现在 ----
+// 累计口径 = 持仓页「累计总盈亏(系统)」；清仓后空仓不动，现金不计息。
+// 差额 = 现在 − 清仓；负数=清仓更好（少亏/多赚），正数=清仓更差（多亏/少赚）。
+let _liqToken = 0;
+
+function liqTodayStr() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function liqPrevMonthEnd() {
+  const d = new Date();
+  const e = new Date(d.getFullYear(), d.getMonth(), 0);   // 上个月最后一天
+  return `${e.getFullYear()}-${String(e.getMonth() + 1).padStart(2, '0')}-${String(e.getDate()).padStart(2, '0')}`;
+}
+
+function liqSetDate(kind) {
+  const inp = $('liq-date');
+  if (inp) inp.value = kind === 'today' ? liqTodayStr() : liqPrevMonthEnd();
+  loadLiquidationSim();
+}
+
+async function loadLiquidationSim() {
+  const inp = $('liq-date');
+  if (inp && !inp.value) inp.value = liqPrevMonthEnd();
+  const d = (inp && inp.value) || liqPrevMonthEnd();
+  const token = ++_liqToken;
+  const sum = $('liq-summary');
+  if (sum) sum.textContent = '模拟中…（首次要拉全持仓日K，约几秒）';
+  try {
+    const q = await api('/api/liquidation-sim?date=' + encodeURIComponent(d));
+    if (token !== _liqToken) return;        // 快速改日期：只认最后一次
+    renderLiquidationSim(q);
+  } catch (e) {
+    if (token !== _liqToken) return;
+    if (sum) sum.textContent = '模拟失败：' + e.message;
+    if ($('liq-body')) $('liq-body').innerHTML = '';
+    if ($('liq-notes')) $('liq-notes').textContent = '';
+  }
+}
+
+function renderLiquidationSim(q) {
+  const body = $('liq-body'), sum = $('liq-summary'), notesEl = $('liq-notes');
+  if (!body) return;
+  if (!q || !q.ok) {
+    body.innerHTML = '';
+    sum.textContent = (q && q.error) || '该日期无法模拟';
+    notesEl.textContent = ((q && q.notes) || []).join('；');
+    return;
+  }
+  const at = q.at || {}, now = q.now || {};
+  const f2 = v => (v == null ? '—' : Number(v).toLocaleString('zh-CN', {maximumFractionDigits: 2}));
+  const pct = v => (v == null ? '—' : (v > 0 ? '+' : '') + Number(v).toFixed(2) + '%');
+  const rows = q.rows || [];
+  const benefitCls = q.benefit_cny > 0 ? 'up' : q.benefit_cny < 0 ? 'down' : '';
+  const marketBenefit = q.hold_drift_cny == null ? null : -q.hold_drift_cny;
+  const tradeBenefit = q.trade_effect_cny == null ? null : -q.trade_effect_cny;
+
+  let h = `<b>${esc(q.date)} 收盘清仓</b>：累计盈亏 <b class="${cls(at.total_cny)}" style="font-size:15px">¥${signed(at.total_cny)}</b>`
+    + `（已实现 ¥${signed(at.realized_cny)} ＋ 浮动 ¥${signed(at.float_cny)}）`
+    + `　清仓 ${at.positions_count ?? 0} 只、市值 ¥${f2(at.market_value_cny)}`
+    + `<br>现在累计盈亏 <b class="${cls(now.total_cny)}" style="font-size:15px">¥${signed(now.total_cny)}</b>`
+    + `　→ <b class="${benefitCls}" style="font-size:15px">${esc(q.verdict)}</b>`;
+  if (marketBenefit != null) {
+    h += `<br><span class="muted">差额拆解：清仓后纯行情 <b class="${cls(marketBenefit)}">¥${signed(marketBenefit)}</b>`
+      + `（正=少亏/多赚）　后续实际买卖 <b class="${cls(tradeBenefit)}">¥${signed(tradeBenefit)}</b></span>`;
+  }
+  if (!q.complete) h += '　<span class="up">⚠ 有缺价/脏数据，合计不完整</span>';
+  sum.innerHTML = h;
+
+  body.innerHTML = rows.length ? rows.map(r => {
+    const tipTrades = (r.trades_after || []).map(t =>
+      `${t.date.slice(5)} ${t.side === 'buy' ? '买' : '卖'} ${t.shares}@${t.price}`).join('；');
+    const tip = [tipTrades, (r.missing || []).length ? '缺：' + r.missing.join('/') : '']
+      .filter(Boolean).join(' ｜ ');
+    return `<tr title="${esc(tip)}">`
+      + `<td>${esc(r.code)}${r.currency === 'HKD' ? ' <span class="muted" style="font-size:10px">港</span>' : ''}</td>`
+      + `<td>${esc(r.name)}</td>`
+      + `<td>${r.shares_at}</td>`
+      + `<td>${fmtPx(r.price_at)}${r.price_at_date && r.price_at_date !== q.date ? `<div class="muted" style="font-size:10px">${esc(r.price_at_date)}</div>` : ''}</td>`
+      + `<td class="${cls(r.pnl_at_cny)}">${r.pnl_at_cny == null ? '缺价' : signed(r.pnl_at_cny)}</td>`
+      + `<td>${r.shares_now}</td>`
+      + `<td>${fmtPx(r.price_now)}</td>`
+      + `<td class="${cls(r.pnl_now_cny)}">${r.pnl_now_cny == null ? '缺价' : signed(r.pnl_now_cny)}</td>`
+      + `<td class="${cls(r.benefit_cny)}"><b>${r.benefit_cny == null ? '—' : signed(r.benefit_cny)}</b></td>`
+      + `<td class="${cls(r.chg_since_pct)}">${pct(r.chg_since_pct)}</td>`
+      + `<td class="muted">${(r.trades_after || []).length ? (r.trades_after.length + ' 笔') : '—'}</td>`
+      + '</tr>';
+  }).join('') : '<tr><td colspan="11" class="muted">所选日没有持仓，也没有之后的交易</td></tr>';
+
+  const notes = [...(q.notes || [])];
+  if (q.summary && q.summary.closed_before_date) {
+    notes.push(`另有 ${q.summary.closed_before_date} 只在所选日前已清仓，累计盈亏已计入两端（差额 0），不占行`);
+  }
+  notesEl.textContent = notes.join('；');
+}
+
 async function loadHoldings() {
   loadAdviceFollowup();   // fire-and-forget：统计卡慢不阻塞持仓渲染
   try {
@@ -8691,6 +10155,7 @@ async function loadHoldings() {
     }).join('');
     if (_openTradeCode) { if (items.some(i => i.code === _openTradeCode)) await showTrades(_openTradeCode); else hideTrades(); }
   } catch (e) { toastErr('加载持仓失败: ' + e.message); }
+  loadLiquidationSim();   // 清仓模拟独立加载，不阻塞持仓表
 }
 function setHoldSort(mode) { _holdSort = mode; loadHoldings(); }
 

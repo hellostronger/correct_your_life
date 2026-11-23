@@ -265,6 +265,13 @@ def _build_context(deps, kind: str) -> str:
         lines.append(f"【市场概况】{deps['market_note_fn']() or '（暂无）'}")
     except Exception:
         lines.append("【市场概况】（暂无）")
+    # 盘前 8:00–9:30：日韩领先 A 股 1.5 小时，带报价时间与休市标记。
+    # 注入函数自己判窗口（窗口外返回空），失败只少一段，不能拖垮报告。
+    if kind == "premarket" and deps.get("global_early_fn"):
+        try:
+            lines.extend(deps["global_early_fn"]() or [])
+        except Exception:
+            pass
     lines.append("【自选股行情】")
     for s in stocks:
         bits = [f"- {s['name']}（{s['code']}）：现价 {s['price']:g} "

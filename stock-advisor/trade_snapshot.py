@@ -13,8 +13,10 @@
 --------------------------
 - **不 import app**：app 启动要 60~80 秒并起全套守护线程；所有数据经参数注入，
   模块只做纯计算 + 侧车文件读写，方便离线测试。
-- **不建数据库表**：快照是低频数据，存 `data/trade_snapshots.json`（加锁 + 原子
-  replace）。改 schema 按 AGENTS.md §0 需要先问用户，这里绕开。
+- **存储双后端（2026-11-23 用户裁决「所有快照都落库」）**：生产由 app 启动时注入
+  DB 连接工厂 `configure_db(get_conn)`，之后读写全走 `sa_trade_snapshots`；
+  侧车 `data/trade_snapshots.json` 降级为历史备份 + 首次迁移源。**显式传 path
+  或没注入 DB 工厂时仍走文件后端**（离线单测、临时脚本，避免污染生产库）。
 - **不改交易口径**：只复盘，不下单、不拦单、不写 sa_trades。
 - **币种**：港股 5 位代码 = HKD，其余 = CNY；分币种算完再按调用方传入的 fx
   折成人民币合计，**绝不能把 HKD 和 CNY 直接相加**。
@@ -91,11 +93,101 @@ def normalize_trades(trades: list[dict]) -> list[dict]:
     return out
 
 
-# ---------------- 侧车存取 ----------------
+# ---------------- 存储：DB 后端（生产） / 文件后端（离线、备份） ----------------
 
-def load_store(path=None) -> dict:
-    """读侧车；文件不存在/损坏时返回空库（附 error，绝不静默当成功）。"""
-    p = Path(path) if path else DEFAULT_STORE
+# 2026-11-23 用户裁决「所有快照都落库」。payload 存整份快照 JSONB，
+# 冗余列只用于排序/展示/查询；DDL 由 app.init_db 拼接执行（幂等）。
+DDL = """
+-- 实盘快照落库（2026-11-23）：一基准日一行，payload 为整份快照 JSONB。
+CREATE TABLE IF NOT EXISTS sa_trade_snapshots (
+  date DATE PRIMARY KEY,
+  label TEXT NOT NULL DEFAULT '',
+  created_at TEXT,
+  fx NUMERIC(10,4),
+  baseline_value_cny NUMERIC(18,2),
+  payload JSONB NOT NULL,
+  audit_note TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_DB_FACTORY = None      # 由 app 启动时注入；None = 纯文件后端（离线测试）
+
+
+def configure_db(conn_factory) -> None:
+    """注入生产 DB 连接工厂（无参、返回 psycopg2 连接）。不注入即保持文件后端。"""
+    global _DB_FACTORY
+    _DB_FACTORY = conn_factory
+
+
+def db_enabled(path=None) -> bool:
+    """显式传 path 一律走文件；未传 path 且已注入工厂才走 DB。"""
+    return path is None and _DB_FACTORY is not None
+
+
+def _db_cur():
+    """返回 (conn, cur)；调用方用 with 管理，退出时 psycopg2 自动提交。"""
+    conn = _DB_FACTORY()
+    return conn, conn.cursor()
+
+
+def _db_rows() -> list[dict]:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT payload FROM sa_trade_snapshots ORDER BY date")
+        return [dict(r[0]) if isinstance(r[0], dict) else json.loads(r[0])
+                for r in cur.fetchall()]
+
+
+def _db_upsert(snap: dict) -> dict:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sa_trade_snapshots "
+            " (date, label, created_at, fx, baseline_value_cny, payload, audit_note) "
+            " VALUES (%s, %s, %s, %s, %s, %s, %s) "
+            " ON CONFLICT (date) DO UPDATE SET "
+            " label=EXCLUDED.label, created_at=EXCLUDED.created_at, fx=EXCLUDED.fx,"
+            " baseline_value_cny=EXCLUDED.baseline_value_cny, payload=EXCLUDED.payload,"
+            " audit_note=EXCLUDED.audit_note, updated_at=now()",
+            (snap["date"], snap.get("label") or "", snap.get("created_at"),
+             snap.get("fx"), snap.get("baseline_value_cny"),
+             json.dumps(snap, ensure_ascii=False), snap.get("audit_note")))
+    return snap
+
+
+def migrate_file_to_db(path=None, force: bool = False) -> tuple[int, int]:
+    """把侧车里的快照补进 DB（**只插不覆盖**，幂等）：返回 (新增, 未新增)。
+
+    DB 为准且**只在库为空时迁移**：侧车是打快照那一刻的历史备份，落库后
+    新快照只写 DB、删除也只删 DB；若每次启动都拿侧车按日期补齐，会把用户
+    已经删掉的快照又「复活」回来。force=True 仅供离线测试/人工补漏。
+    """
+    if _DB_FACTORY is None:
+        return (0, 0)
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM sa_trade_snapshots")
+        existing = int(cur.fetchone()[0])
+    if existing and not force:
+        return (0, existing)
+    snaps = [s for s in _load_file(Path(path) if path else DEFAULT_STORE).get("snapshots", [])
+             if isinstance(s, dict) and s.get("date")]
+    if not snaps:
+        return (0, 0)
+    added = 0
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        for s in snaps:
+            cur.execute(
+                "INSERT INTO sa_trade_snapshots "
+                " (date, label, created_at, fx, baseline_value_cny, payload, audit_note) "
+                " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (date) DO NOTHING",
+                (s["date"], s.get("label") or "", s.get("created_at"), s.get("fx"),
+                 s.get("baseline_value_cny"), json.dumps(s, ensure_ascii=False),
+                 s.get("audit_note")))
+            added += cur.rowcount
+    return (added, len(snaps) - added)
+
+
+def _load_file(p: Path) -> dict:
+    """读文件后端；不存在/损坏时返回空库（附 error，绝不静默当成功）。"""
     empty = {"version": STORE_VERSION, "snapshots": []}
     if not p.exists():
         return empty
@@ -107,6 +199,14 @@ def load_store(path=None) -> dict:
         return data
     except (OSError, ValueError) as exc:
         return {**empty, "error": f"快照文件读取失败: {exc}"}
+
+
+def load_store(path=None) -> dict:
+    """生产（已注入 DB）读库；显式 path 或未注入时读文件。DB 故障直接抛，绝不静默当空库。"""
+    if db_enabled(path):
+        return {"version": STORE_VERSION, "snapshots": _db_rows(),
+                "backend": "postgres", "table": "sa_trade_snapshots"}
+    return _load_file(Path(path) if path else DEFAULT_STORE)
 
 
 def _write_store(data: dict, path=None) -> None:
@@ -123,17 +223,30 @@ def list_snapshots(path=None) -> list[dict]:
 
 
 def store_status(path=None) -> dict:
-    """给 API/UI 报侧车健康度：读坏了要看得见，不能静默当成「还没有快照」。"""
+    """给 API/UI 报存储健康度：读坏了要看得见，不能静默当成「还没有快照」。"""
     p = Path(path) if path else DEFAULT_STORE
-    data = load_store(path)
-    return {"file": str(p), "exists": p.exists(), "count": len(data.get("snapshots", [])),
-            "error": data.get("error")}
+    if db_enabled(path):
+        try:
+            with _DB_FACTORY() as conn, conn.cursor() as cur:
+                cur.execute("SELECT count(*) FROM sa_trade_snapshots")
+                n = int(cur.fetchone()[0])
+            return {"backend": "postgres", "table": "sa_trade_snapshots",
+                    "file": str(p), "exists": p.exists(), "count": n, "error": None}
+        except Exception as exc:
+            return {"backend": "postgres", "table": "sa_trade_snapshots",
+                    "file": str(p), "exists": p.exists(), "count": 0,
+                    "error": f"快照库读取失败: {exc}"}
+    data = _load_file(p)
+    return {"backend": "file", "file": str(p), "exists": p.exists(),
+            "count": len(data.get("snapshots", [])), "error": data.get("error")}
 
 
 def save_snapshot(snap: dict, path=None) -> dict:
     """按 date 幂等 upsert（同一天重复打 = 覆盖，不会堆出一堆同日快照）。"""
+    if db_enabled(path):
+        return _db_upsert(snap)
     with _LOCK:
-        data = load_store(path)
+        data = _load_file(Path(path) if path else DEFAULT_STORE)
         snaps = [s for s in data.get("snapshots", []) if s.get("date") != snap["date"]]
         snaps.append(snap)
         data["snapshots"] = sorted(snaps, key=lambda s: s.get("date", ""))
@@ -143,8 +256,12 @@ def save_snapshot(snap: dict, path=None) -> dict:
 
 
 def delete_snapshot(date: str, path=None) -> bool:
+    if db_enabled(path):
+        with _DB_FACTORY() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM sa_trade_snapshots WHERE date = %s", (date,))
+            return cur.rowcount > 0
     with _LOCK:
-        data = load_store(path)
+        data = _load_file(Path(path) if path else DEFAULT_STORE)
         before = len(data.get("snapshots", []))
         data["snapshots"] = [s for s in data.get("snapshots", []) if s.get("date") != date]
         if len(data["snapshots"]) == before:

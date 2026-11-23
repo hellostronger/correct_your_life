@@ -150,7 +150,10 @@ ck("import account_anchors" in app, "app 导入模块")
 ck('@app.get("/api/account-anchors")' in app and '@app.put("/api/account-anchors")' in app,
    "两个端点存在")
 ck("_account_view()" in app and "account_anchors.compute(" in app, "端点走纯函数计算")
-ck('"account": _account_view()' in app, "快照报告响应带账户锚点（联动）")
+# 2026-11-23：报告端点改成先取 view=_account_view() 再复用（算 ytd 主口径），
+# 响应里仍是 "account": view。功能未变，静态断言跟着代码重构更新。
+ck('view = _account_view()' in app and '"account": view,' in app,
+   "快照报告响应带账户锚点（联动）")
 ck('p.get("market_value_cny") or 0 for p in rows' in app
    and 'p.get("total_pnl_cny") or 0 for p in rows' in app,
    "系统推算值取 /api/holdings 同一口径")

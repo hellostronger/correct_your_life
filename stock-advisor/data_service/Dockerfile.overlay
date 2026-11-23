@@ -10,16 +10,21 @@
 #                        （财务代理 /financials/*，2026-10-28）。
 #   1.0.6（2026-11-08）= 新增 rates.py（现金基准 /cash-baseline：LPR + 货基
 #                        7 日年化）+ api.py 挂路由 + 同步 aggregate/market/
-#                        sources 到仓库最新（补上 1.0.3 待建的预算跳过上报
-#                        与 market 的 /global-index，101 此前一直跑旧版）。
+#                        sources 到仓库最新（补上 1.0.3 待建的预算跳过上报；
+#                        market.py 的 global_index() 函数当时已同步，但 api.py
+#                        **从未注册 /global-index 路由**，所以线上仍是 404）。
+#   1.0.8（2026-11-23）= 常规同步（api/market/init）。
+#   1.0.9（2026-11-24）= 补 GET /global-index 路由（东财 ulist.np 现货，
+#                        含日经 100.N225 / KOSPI 100.KS11）；market.py 的
+#                        global_index 增加 f124 报价时间（识别两地休市不同步）。
 #
 # 构建（在部署目录 /opt/sa-data-service 下，换成你要的标签）：
-#   docker build -f Dockerfile.overlay -t sa-data-service:1.0.6 .
-#   docker run --rm --entrypoint sha256sum sa-data-service:1.0.6 /app/data_service/*.py
-#   docker run --rm -i --entrypoint python3 sa-data-service:1.0.6 - < 校验脚本
-#   sed -i 's|image: sa-data-service:.*|image: sa-data-service:1.0.6|' docker-compose.yml
+#   docker build -f Dockerfile.overlay -t sa-data-service:1.0.9 .
+#   docker run --rm --entrypoint sha256sum sa-data-service:1.0.9 /app/data_service/*.py
+#   docker run --rm -i --entrypoint python3 sa-data-service:1.0.9 - < 校验脚本
+#   sed -i 's|image: sa-data-service:.*|image: sa-data-service:1.0.9|' docker-compose.yml
 #   docker compose up -d          # 不要加 --build
 #
 # ⚠️ 部署目录是**平铺拷贝**（没有 .git），改代码靠 scp 覆盖文件后重建叠层镜像。
-FROM sa-data-service:1.0.5
+FROM sa-data-service:1.0.8
 COPY --chown=svc:svc api.py aggregate.py market.py rates.py sources.py __init__.py /app/data_service/

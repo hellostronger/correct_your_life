@@ -4,6 +4,610 @@
 
 ---
 
+### 📐 K线形态模块 `tech_patterns.py`（2026-11-24，只读，未接交易）
+
+**来源**：用户连发三篇公众号技术笔记（BOLL 收口/开口、M头、W底），核心是
+「BOLL 环境 + M头 S1/S2 卖点 + W底 B1/B2 买点 + MACD/量能/K线形态确认」。
+三篇都强调技术分析是概率，要结合消息面/基本面，题材股不适用。
+
+**现状（关键）**：系统原来**没有** BOLL/MACD/M头/W底计算；`t_trading` 只到
+MA20/60、RSI14、量比、5分钟 VWAP；对话 agent 没有 K 线工具；`sa_analysis_techniques`
+1417 条 active 里 0 条讲 BOLL/M头/W底，三篇文章也还没进 `sa_mp_articles`。
+
+**模块**：`tech_patterns.py` 纯函数（不 import app/psycopg2）：
+- BOLL(20,2)：带宽分位、squeeze/expand、价格上/中/下轨、中轨拐头；
+- MACD(12,26,9)：DIF/DEA、金叉/死叉、零轴上/下；
+- M头：两峰、颈线、第一峰量>第二峰、第一峰上轨/第二峰未到、长上影/三只乌鸦、破颈线；
+- W底：两谷、颈线、第一谷下轨/第二谷抬离、放量站上中轨、B1/B2；
+- **严格时效**：第二峰/谷必须最近 15 根内，破位/确认最近 5 根内，否则只算历史形态；
+- 输出 `state/confidence/reasons/invalidation`，confidence = 满足文章条件数/5（不是胜率）。
+
+**验证**：`tech_patterns_test.py` **29/29**（合成 M头/W底/BOLL/MACD、旧形态不误报、
+单边上涨不硬造、K线不足报错）。当前持仓扫描（11/23 收盘）高置信度≥80%：
+512710 军工ETF M头 100%、003035 南网能源 80%、000839 国安股份 80%、
+002276 万马股份 80%、01024 快手-W 80%、600406 国电南瑞 W底B1 100%。
+其中多数 M头 MACD 在零轴下方死叉，按文章标准属弱信号；512710 是 ETF。
+**未接**：UI/agent/t_trading 都没接，避免形态概率直接变买卖指令。
+
+---
+
+### ⚠️ 001309 除权口径（2026-11-24，待裁决，未实施）
+
+用户 8 月逐笔核对发现 001309 两笔买入价（8/11 @407.72、8/21 @417.03）比 101 日K
+（285.35、295.44）高 40%+。排查结论：**不是录入错误**，是 001309 在 **2026-10-13 除权**
+（10 转 4.06 左右），101 日K是前复权；真实成交价 / 前复权 ≈ **1.406**。
+- 本地 `sa_market_kline`（不复权，到 9/30）8/31=436.50、9/30=358.46，与因子后
+  `310.71×1.406=436.86`、`254.97×1.406=358.49` 误差 0.1%，可作独立校验。
+- 影响：8/31 001309 市值少算约 25,200（62,142 → 87,300），8 月归因约 −20,333 → +4,900，
+  9 月归因约 +21,560 → −3,670；8+9 月合计不变，只是把盈亏从 9 月挪回 8 月。
+- **建议方案 B**：sidecar 因子表 `{code: ex_date, factor, kind}`，只在历史 K 线估值
+  路径乘回（daily_assets / pnl_attribution / liquidation_sim / trade_snapshot），
+  不改 `sa_trades` 成交价、不改实时盈亏、不改 `_da_kline`（技术面继续前复权）。
+- 送转股数：001309 已于 9/10 清仓，10/13 无持仓，本次不用补股数；以后持仓跨除权日需补记。
+- **未实施**：等用户确认方案 B；残差约 3,100 待修正后逐项查，不微调 factor 凑数。
+
+---
+
+### 🧮 清仓模拟：某日收盘清仓，累计盈亏会是多少（2026-11-24，用户「如果我某天清仓了，累计亏损会是多少，比现在少亏或者少赚多少」）
+
+**口径（用户裁决 = 系统累计总盈亏，与持仓页「累计总盈亏(系统)」一致，勿改）**：
+个股累计(t) = 已实现(t) + 浮动(t) = Σ卖出 + 持股(t)×价格(t) − Σ买入（平均成本法，未计费用）；
+累计(t) = Σ个股 × (港股 ? 当前 fx : 1)。「某日清仓」= 按所选日收盘价一次性卖光，
+之后空仓、不再交易、现金不计息 → 清仓后的累计冻结在累计(D)。
+差额 = 现在 − 清仓；负数 = 清仓更好（少亏/多赚），正数 = 清仓更差（多亏/少赚）。
+差额拆「纯行情 = 清仓日持股×(现价−清仓价)」与「后续交易 = 差额 − 纯行情」，
+`benefit + hold_drift + trade_effect = 0` 逐分成立。
+
+**真机结论（fx 0.8497、现价实时；现在系统累计 −648,342.02）**：
+
+| 若在 | 收盘清仓累计 | 比现在 | 拆解（纯行情 / 后续交易） |
+|---|---:|---:|---:|
+| 08-31 | −139,380.27 | 少亏 508,961.75 | +432,114.69 / +76,847.06 |
+| 09-30 | −356,165.44 | 少亏 292,176.58 | +243,431.91 / +48,744.67 |
+| 10-31 | −514,451.55 | 少亏 133,890.47 | +95,093.33 / +38,797.14 |
+| 11-11（今年峰值） | −455,616.00 | 少亏 192,726.02 | +182,830.61 / +9,895.41 |
+| 今天 | −648,342.02 | 持平 | 0 / 0 |
+
+单票最大：9/30 清仓的话，00100 少亏 113,756、02513 少亏 97,571、00992 少亏 13,476。
+
+| 组件 | 要点 |
+|---|---|
+| `liquidation_sim.py` | 纯计算 + deps（today/fx/query_trades/kline/quotes/names），不 import app/psycopg2；`replay` 平均成本法回放 ≤D，**avg 取 4 位、realized 取 2 位**（与 app.calc_position 逐字一致，否则现价合计差几十元）；日期校验（格式/真实日期/未来/早于首笔交易）；非交易日价格回看并回显 `price_at_date`；缺价票 pnl=None 从合计剔除、`complete=False`、missing 点名 |
+| `app.py` | `GET /api/liquidation-sim?date=`；quotes 复用 `_ts_now_prices`、K线复用 `_da_kline`；**顺带修 `_holdings_with_pnl` 的港股折算 bug**：`is_hk` 原来依赖 `q.get("market")`，已清仓港股没行情 → 按 1.0 混入人民币（09896 realized 252 HKD 被当 252 CNY），改为 `_market_of(code)=="hk"`；系统累计 −648,304.14 → **−648,342.02**（−37.88），模拟与持仓页现逐分一致 |
+| `static/index.html` | 持仓 tab 表下新增「🧮 清仓模拟」卡片：日期选择（默认上月末，另有今天/上月末快捷键）、汇总条（清仓累计/现在/少亏或多赚/纯行情与后续交易拆解）、11 列明细（清仓日持股/价、清仓时累计、现在持股/价/累计、清仓 vs 现在、清仓后涨跌、后续交易笔数，行 title 带买卖明细）；`loadHoldings` 末尾 fire-and-forget 加载，token 守卫防快速改日期错渲染 |
+
+**验证**：`liquidation_sim_test.py` **61/61**（回放、买入/卖出/部分卖/清仓、港股 fx、今天清仓、缺价、日期校验、非交易日回看、恒等式、源码接线）；`liquidation_sim_render_test.js` 全过；真机 5 个日期全部 `complete=True`、`benefit+drift+trade=0.00`，现在合计与 `/api/holdings` **0.00**；回归 liquidation 61、pnl_attribution 66、daily_pnl 88、daily_assets 84、trade_snapshot 133、broker_cash 83、account_anchors 70、holding_metrics 43、watch_fluct 70、_t_log 83 全过；`py_compile` + 两段 script 语法检查；重启 8686 后端点 200。
+
+**坑**：① `calc_position` 返回 avg 4 位、realized 2 位，持仓页浮动用这个 4 位成本算——模拟若用全精度 avg，合计差 ¥37.88（首跑逮到）；② 差额拆解必须用「市值先 round2、再折汇、再 round2」的同一口径，否则三项恒等式差几分；③ 已清仓港股没有 quote，`is_hk` 依赖行情会漏折汇（见上）；④ 日期早于首笔交易要明确拒绝，不能显示「清仓累计 0」；⑤ 所选日非交易日要回看并回显取价日，否则用户以为用了当天不存在的收盘。
+
+---
+
+### 🧾 月度逐股盈亏归因（2026-11-24，用户「9 月份亏损那么多主要是哪些股导致的，我要做这个功能」）
+
+**9 月实证（直连库核对）**：`/api/daily-pnl` 9 月合计 **−216,785.66**（22 个交易日逐日加总）；
+逐股归因 31 只，**亏损 26 只 −256,120.64 / 盈利 5 只 +39,334.96**，加总 −216,785.68
+（差 0.02 为分位舍入）。拖累前三：**02513 智谱 −155,834.98（占月亏损 71.9%，1195→641 HKD，
+9/10 还加仓 100@813）**、**688795 摩尔线程 −43,578.65（20.1%，535.89→393.94）**、
+**09696 天齐锂业 −20,280.64（9.4%）**——三只合计 −219,694 已超过整月亏损；对冲：
+001309 德明利 **+21,560**（9/10 在 417~419 卖掉 200 股）、00136 中国儒意 +11,419.96、
+603366 日出东方 +3,908。
+
+**口径（用户裁决 = 期间盈亏，勿改）**：个股本月盈亏 = 期末市值 − 期初市值 + 期间净卖出
+（卖出为正）；所有票加总 = 盈亏日历月度合计。拆「价格效应 = 期初持股×(期末价−期初价)」与
+「交易效应 = 盈亏 − 价格效应」（本月买入按期末价计浮盈、卖出相对期末价的超额）。
+已清仓股也列出（001309 的 +21,560 正是卖点高于月末价，trade_eff +32,708）。
+**不用成本口径**：成本口径加总对不上当月亏损，也切不出月份。
+
+| 组件 | 要点 |
+|---|---|
+| `pnl_attribution.py` | 纯计算 + deps 注入，不 import app/psycopg2；`prev_month_end`（跨年/闰月）、`month_bounds`（当月期末=今天）、`build`。缺价票 `pnl=None` 从合计剔除并点名，`reconciled` 因差额转 False，绝不猜价凑数；fx 取不到直接报错（不拿 1.0 冒充）；期初/期末价取「<= 该日最后一根前复权日K」（停牌沿用最后收盘，与 daily_assets 同口径） |
+| `app.py` | `GET /api/pnl-attribution?month=`：先 `daily_pnl.build_month` 拿月度合计（历史月落库 fast path），再把该月**冻结 fx** 传给归因，保证同口径；`_daily_pnl_deps(today, need_account=False)` 历史月不拉 `_account_view`（省行情）；响应带 `partial`（当月未收官）、`daily_pnl` 元信息 |
+| `static/index.html` | 盈亏日历 tab 新增「🧾 月度盈亏归因（逐股）」卡片：跟随月份选择（日历与归因各自 token 守卫，快速切月不会错月；归因 fire-and-forget 不阻塞日历）；14 列（含价格/交易效应、占月亏损）、盈亏贡献条、亏损前三徽标、行 title 带本月每笔买卖；summary 直接给「最大拖累 / 最大对冲」；**顺带修** `pnl-summary` 与持仓页重复 id——日历改用 `pnl-month-summary`（此前日历汇总写进了持仓页的 div） |
+
+**验证**：`pnl_attribution_test.py` **66/66**（月份边界/跨年/闰月、买入/卖出/清仓/日内往返、
+港股 fx、缺价不猜价、对账差额、Top3、分享占比、源码接线）；`daily_pnl_render_test.js` 全过
+（原 9 组 + 归因渲染/跟随月份/缺价/错误路径）；真机：9 月 3.9s → 明细 31 只
+`total=-216785.68 vs cal=-216785.66 diff=-0.02`，8 月 +41,775 逐分对齐，11 月当月
+`diff=+14.59`（盘中价 vs 实时合计，已标 partial）；回归 daily_pnl **88/88**（签名断言更新）、
+daily_assets 84/84、trade_snapshot 133/133、broker_cash 83/83、account_anchors 70/70、
+watch_fluct 70/70；`py_compile` + 两段 script `new Function` 语法检查全过；重启 8686 后
+`/api/pnl-attribution?month=2026-09` 200。
+
+**坑**：① PowerShell 5.1 的 `Get-Content/Set-Content` 读写无 BOM UTF-8 会把中文写成乱码
+（`daily_pnl_render_test.js` 未跟踪、无 git 备份，只能按上下文重写）——**改中文源码一律用
+edit/write 工具，别用 PowerShell 文本管道**；② `mv0 = q0*P0` 在 q0=0 且 P0=None 时照样求值炸
+TypeError（条件表达式只保护了 None 分支）→ 先判 q0==0 再乘；③「缺期末价」的测试夹具只给到
+8/31，`_close_on` 会回看最后一根（这是与 daily_assets 一致的停牌语义），不是缺价——要造缺价
+必须整只票没有 K 线；④ 逐股 round(2) 再加总会与日历差几分（本次 0.02），UI 明确写「分位舍入」
+而不是硬对齐。
+
+---
+
+### 🧭 自选股「锚定对标」收尾验收（2026-11-23，用户「之前说在自选股多加一个锚定股的，好像没有开发完」）
+
+**功能定位**：每只自选可绑定一个估值锚定目标（预填 Anthropic/ANT，绑定 00100、02513），
+对比 ARR / 盈利 / P/ARR / P/E，算「以目标估值为标准本票应涨/跌多少 + 合理价」。
+**与模拟盘「🎯 锚定」（`paper_anchor.py`，锚定持仓轨道）完全无关**，UI 统一用「🧭 锚定对标」。
+入口按用户裁决放在**自选表每只个股下方的展开子行**（行内 🧭 按钮，不另开 tab/卡片）。
+
+| 组件 | 要点 |
+|---|---|
+| `watch_anchor.py` | 纯计算 + 侧车 CRUD，不 import app / psycopg2；deps 注入行情/汇率/美股快照。金额一律「亿原币」，先折 CNY 再算乘数；**fx 取不到 → 相关 `*_cny` 全 None，绝不拿旧汇率或 1.0 冒充**；**盈利 ≤ 0 → P/E = None**（亏损期不适用，UI 写明原因）；`chg = 目标乘数/自票乘数 − 1`，合理价 = 现价×(1+chg) |
+| `app.py` | `import watch_anchor`、`_usd_cny_rate()`（`whUSDCNY` 10 分钟缓存 + 6~8.5 护栏）、`_us_quote` 保留 `market_cap`（**美股 f45 同为「亿 USD」，真机核对 usANT ≈ 1.17 万亿美元**）、5 个端点（GET view / POST+DELETE target / POST+DELETE binding）；删目标**级联解绑**并在响应列出 `unbound` |
+| `static/index.html` | `_ancOpen` Set 保存展开态（30s 自动刷新重渲染后恢复）、`loadWatchAnchor` 异步回填、绑定票按钮高亮 `.anc-btn.on`、`anchorBindDlg` / `anchorTargetsDlg` 弹窗；红涨绿跌沿用 `cls()` |
+| 数据 | 侧车 `data/watch_anchor.json`（加锁 + tmp 原子写，损坏时 `load_store` 返回 error 且**拒绝写入**，防覆盖手填财务数）；预填三条均带 `as_of` + `note` 标注公开报道来源日期，可编辑 |
+
+**本次收尾补齐的缺口**（代码主体早上已写完，但验收/文档未闭环）：
+1. **真机全链路自检**：GET 0.43s、手算复核 P/ARR 与合理价（02513 +7.52%、00100 +142.57%，
+   目标 P/ARR 14.28x）、POST 临时 target/binding → DELETE 级联解绑 → DELETE binding
+   单删，预填三条（anthropic / 02513 / 00100）逐项无残留。备份 `watch_anchor.json.bak_20261123_2355`。
+2. **新增 `watch_anchor_render_test.js`**（10 组，stub DOM + `new Function` 跑 index.html 真函数）：
+   子行 colspan=19、未绑定/无目标引导、应涨红 `up` / 应跌绿 `down`、亏损 P/E 文案、
+   手填/自动市值标注、missing 透出、徽标 on、GET 失败诚实报错、展开态 Set、
+   取消不解绑、绑定/目标弹窗 POST 载荷（P/E→p_pe、空值→null、ticker 大写）。
+3. **修两个真实缺陷**：① `formDlg` 的 number 输入框原先无条件 `min="0"`，与「盈利亏损填负数」
+   冲突 → 加 `allow_negative` 白名单，两个锚定弹窗的盈利字段启用（其它表单默认仍是 min=0）；
+   ② `_compute_one` 用 falsy 判断主指标可用性，双方乘数**恰好相等（chg=0 持平）**会被误判成
+   不可用而回落到另一指标 → 改 `chg_pct is None`，并加「持平不回落」单测。
+4. **顺带修两条遗留回归失败**：`account_anchors_test` #41 断言仍写
+   `'"account": _account_view()'`，而报告端点已重构为 `view = _account_view()` 再 `"account": view`
+   （功能没坏、断言过时）→ 更新断言；`watch_fluct_render_test.js` 的 `new Function` 抽取段
+   被后加的「冻结表头/镜像表头」代码覆盖，注册 `window/document.addEventListener` 时 stub
+   缺方法而 TypeError → 给桩补 `addEventListener/removeEventListener/querySelector`。
+
+**验证**：`watch_anchor_test` **118/118**（原 104 + 持平边界 3 + 静态接线 11）、
+`watch_anchor_render_test.js` 10 组、`account_anchors_test` 70/70、
+`watch_fluct_render_test.js` 全过、`watch_fluct_test` 70/70、`broker_cash_test` 83/83、
+`trade_snapshot_test` 133/133、`trade_snapshot_db_test` 21/21、`daily_pnl` 87/87、
+`daily_assets` 84/84、`kline_candle` 52/52、`paper_anchor` 105/105、
+JS `node --check` + py_compile 全过；重启 8686 后 GET `/api/watch-anchor` 200、
+首页实时含 🧭 入口与 `allow_negative` 新代码。
+
+**边界 / 未做**：① 锚定对标数据**仍在侧车，没落库**——用户本轮只裁决「所有快照落库」，
+改 schema 按 §0 必须先问，未擅自建表；② ARR/盈利是手工录入（AI 公司无公开接口），
+预填值来自公开报道，不会自动更新；③ 市值与汇率走实时行情，同一份绑定每次
+刷新的应涨跌百分比会小幅漂移（本次 02513 +7.63% → +7.52% 即 usANT 价格变动，不是数据错）。
+
+**财务数据更新（2026-11-24，用户「补充搜索 minimax 和智谱的 arr 和 anthropic 的 arr 和市值」）**：
+联网核实三家用最新公开数据重写侧车（备份 `watch_anchor.json.bak_20261124_0015`，走 POST 端点不手改）：
+- **Anthropic 已 IPO**（2026-11-19 纳斯达克上市，代码 ANT，发行价 $83，完全摊薄估值约 1.5 万亿美元，
+  募资 813 亿美元史上最大）。ARR 按**招股书截至 10/31 年化收入运行率 810 亿美元**替换旧媒体口径 823.3
+  （10/30 报道值，9 月底约 710 亿、+100 亿）；前三季度 GAAP 净亏损 1040 亿美元（含大额非现金费用）
+  替换旧 807 亿（H1 口径）。ticker ANT 保留 → `mcap_manual=null` 仍走 `usANT` 实时抓取
+  （当前约 1.18 万亿美元 ≈ ¥78,346 亿 CNY），**不手填固化市值**。
+- **智谱 02513** ARR 16 亿美元（2026-08 业绩会**月化**口径；周度年化口径超 20 亿，note 标注两种），
+  亏损 20.72 亿元（H1，同比收窄 12.1%）；**MINIMAX 00100** ARR 超 8 亿美元（B 端约 80%，
+  H1 收入 1.17 亿美元同比 +283%），经调整净亏损 2.93 亿美元——两家数值与旧预填一致，note 补细来源。
+- 更新后目标 P/ARR 14.28 → **14.51x**（ARR 从 823.3 降到 810、市值实时微动共同所致）；
+  02513 合理价 +9.8%、00100 +147.7%（均相对美股锚的估值折价）。回归 watch_anchor 118/118、
+  render 10 组、trade_snapshot 133/133 全过。
+
+**多组 ARR 情景假设（2026-11-24，用户「支持录入多组，如果智谱年 arr 达到 30 亿美元股价应到多少」）**：
+- 数据模型：binding 加 `scenarios` 列表（`_loose_scenarios` 读容错 / `parse_scenarios` 写严格），
+  每项 `{name, arr, arr_ccy, note}`；顶层 `arr/profit` 仍是「现状基准」，向后兼容老数据。
+  录入格式「名称|ARR亿|币种|备注」每行一组（前端 textarea），最多 `SCEN_MAX=12` 组。
+  **写语义**：`save_binding(scenarios=None)` 省略=保留原组、空串/空列表=清空——改主字段不误删情景。
+- 计算：`build_comparison` 挂 `res["scenarios"]`，每组**只换本票 ARR**，目标乘数/市值/现价/CNY 口径
+  全复用现状；情景结论一律走 P/ARR（不管主指标选没选 P/E），配 `arr_cny_yi/stock_multiple/
+  target_multiple/chg_pct/implied_price/missing`，前端展开行列成 `anc-scen` 小表（红涨绿跌沿用 cls）。
+- 真机录入：02513 三组（乐观30亿/中性25亿/悲观12亿）、00100 两组（乐观20亿/悲观5亿），
+  备份 `watch_anchor.json.bak_20261124_scen`；30 亿情景当时算出合理价 **≈¥707 HKD（+108%）**
+  （fx USD 6.666、ANT 市值约 ¥79,172 亿 CNY，随实时行情漂移属正常）。
+- 验证：watch_anchor **142/142**（新增 G 段 24 条：解析/计算/写盘/静态接线）、render **11 组**，
+  其余回归全过；重启 8686 后 GET 带 scenarios、展开行/弹窗新代码上线。
+
+**毛利率与 P/GP 折算（2026-11-24，用户「是不是还需要考虑毛利率」→ 裁决「加毛利字段+P/GP，三种口径都算」）**：
+- **为什么要加**：P/ARR = 市值/收入，隐含「每块钱 ARR 含金量相同」，但三家毛利率天差地别——
+  Anthropic **85.5%**（招股书 Note8，2026 前 9 月收入 332 亿$−收入成本 48.1 亿$）、
+  智谱 **26.4%**（2026 中报，从去年 50% 降下来，云端 24.6%/本地化 37.9%）、
+  MINIMAX **17.9%**（2026 中报，从 12.1% 升上来）。直接比 P/ARR 会系统性高估低毛利公司。
+- **口径陷阱（关键）**：Anthropic 85.5% 只扣推理算力、训练算力塞在研发里，与港股财报 GAAP
+  毛利率**对称但对美股偏乐观**；分析师更严口径 **65%**（再扣云渠道分成）、
+  **45%**（训练+推理全算服务成本）。三种并存展示、**不替用户选**，避免单一口径假精确。
+- 数据模型：target 加 `gm_gaap/gm_channel/gm_all`（读侧规整为 `gm_views` dict，
+  `_gm_views_from` 兼容平铺与 dict 两种形态）；binding 加 `gm`；情景第 5 段可选 `gm`
+  （省略=继承个股 GM，不编 0）。`_norm_gm` 严格校验 0–100 百分数，空=None（绝不默认 0）。
+- 计算：新增 `gp_multiple(mcap, arr, gm)=市值/(ARR×GM)`，每个 GM 口径出一行 `pgp.rows[k]`
+  （字段同 metric row，另带 `gm_target/desc`），结果挂 `res["pgp"]`。数学等价
+  `P/GP 合理价 = P/ARR 合理价 × (个股GM/目标GM)`。**不抢占主指标位**，P/ARR/P/E 结论不变，
+  无 GM 时 P/GP 三行均 None + reason，向后兼容。情景每组也带 `gm` 与 `pgp_rows` 三口径。
+- **结论翻转（真机，fx USD 6.666/HKD 0.8497，ANT 市值实时）**：智谱现价 340.2，
+  P/ARR 合理价 368（+8.25%）→ P/GP 三口径 **113.7（−66.6%）/149.6（−56.0%）/216.0（−36.5%）**；
+  MINIMAX 104.3，P/ARR 254.7（+144%）→ P/GP **53.3（−48.9%）/70.1（−32.8%）/101.3（−2.9%）**。
+  **用户此前问的「智谱 30 亿 ARR → 708 HKD（+107%）」按毛利折算只剩 213（GAAP）～405（全算力）HKD**——
+  那个 +107% 主要是忽略毛利率撑出来的。结论：相对美股锚，两只港股其实是溢价的。
+- 改动：`watch_anchor.py`（GM_VIEWS/gp_multiple/_norm_gm + 存储/计算/情景全链路）、
+  `app.py`（WatchTargetIn/WatchBindingIn 三个+一个 GM 字段与端点透传）、
+  `static/index.html`（anc-pgp 三口径块 + 目标/绑定弹窗 GM 输入 + 第5段情景 + POST）、
+  `watch_anchor_test.py`（H 段 22 条）、`watch_anchor_render_test.js`（第 12 组）。
+- **踩坑**：`load_store` 把平铺 `gm_*` 规整成 `gm_views` dict，早期 POST 写入后计算读到 None
+  （目标三口径全空）；`_gm_views_from` 改为兼容两种形态后修复。前端回填也须从 `picked.gm_views`
+  取，不是平铺字段。备份 `watch_anchor.json.bak_20261124_gm`。
+- 验证：watch_anchor **164/164**、render **12 组**，其余回归（account_anchors 70/watch_fluct 70/
+  trade_snapshot 133+DB 21/daily_pnl 87/daily_assets 84）全过；重启 8686 后真机三口径与情景全自洽。
+
+---
+
+### 🗄 所有快照落库 + 17 份全量复核（2026-11-23，用户裁决「复核一下所有快照，所有快照都落库」）
+
+**推翻旧裁决**：11-11 定的「不建表、快照走侧车 `data/trade_snapshots.json`」作废；
+用户明确要求落库。侧车降级为**历史备份 + 首次迁移源**，生产以 DB 为准。
+
+| 组件 | 要点 |
+|---|---|
+| `sa_trade_snapshots` | `date DATE PK` + `label/created_at/fx/baseline_value_cny/audit_note` + `payload JSONB`（整份快照）+ `updated_at`；DDL 在 `trade_snapshot.DDL`，由 `app.init_db` 拼接执行 |
+| `trade_snapshot.py` | `configure_db(conn_factory)` 注入后**生产 CRUD 全走 DB**；**显式传 path 或未注入 → 文件后端**（离线单测不污染库）；`load_store` 的 DB 故障直接抛，不静默当空库 |
+| 迁移 | `migrate_file_to_db()` **只在 DB 表为空时全量插入**（`force=True` 才强制补齐）。🔴 若每次启动按日期补齐，用户删掉的快照会被侧车「复活」——DB 非空直接跳过 |
+| `app.py` 启动 | `init_db()` 后 `configure_db(get_conn)` + 迁移；失败 `configure_db(None)` 回退文件后端不阻断启动 |
+| 前端 | `snap-meta` 显示「数据库 sa_trade_snapshots」；报告「基准市值」改显示**快照锁定值** `snapshot.baseline_value_cny`，不再用按当前 fx 重算的 `totals.baseline_cny`（后者随汇率每次刷新都变，用户报「基准 1008 的钱不对」的根源） |
+
+**全量复核（239 笔全流水回放 + 40 只票各 2000 根日K逐票比对）**，17 份修正后全部自洽
+（股数/价格/price_date/基准金额/缺价零差异）：
+1. **10/8 缺价**（上一轮已修）：600406 日K RST → 1300 股按 0 计入，补 22.86 后
+   783,431.57 → 813,149.57。
+2. **9/10 快照 603366 记 6000 股、全流水回放只有 100 股**：9/10 卖出 5900 股是后从
+   券商流水补录的，打快照时还没这笔 → `shares_now` 虚增 5900 股。改 100 股，
+   基准 970,146.79 → **921,077.79**（含下一项 −217）。
+3. **301308 前复权除息 2.17 元**：老快照（9/10、9/30、10/30）打于除息前，
+   价格是当时的 qfq（= 不复权）；新快照（10/8、11 月）用的是除息后 qfq（−2.17）。
+   三份统一到当前 qfq，各 −217：9/30 → **836,651.91**、10/30 → **677,915.06**。
+   🔴 **前复权会回改历史价**：跨快照比价前先确认复权因子，老快照与当前日K的
+   固定差额不是错价。
+4. **基准金额显示漂移**：报告按当前 fx 重算两端（9/30 .8503 → 现在 .8496 差 347.74），
+   列表/下拉用快照锁定 fx。前端统一显示锁定值，计算口径不动（caveats 已写明
+   「统一按当前汇率折算两端」）。
+
+**验证**：`trade_snapshot_test` 133/133、`trade_snapshot_db_test` **21/21**（双后端分流/
+upsert/删除幂等/迁移防复活/DB 故障抛错）、`daily_pnl` 87/87、`daily_assets` 84/84、
+JS `node --check` OK；真机 DB 17 行与侧车逐份 JSON 完全一致。
+
+---
+
+### 📅 快照报告加「今年累计盈亏」两口径（2026-11-23，用户公式 + 三次修正定稿）
+
+**需求演进**（三轮才定稿，口径教训完整保留）：
+① 初版把主口径设为**锚点实时参考收益**（−575,042）→ 用户指正「我今年累计实际亏损
+是 **−66.07万**，对不上」——锚点口径继承了 11-14 手填基准与系统推算的 80,060 缺口，
+不代表系统可复算的盈亏；② ③ 定稿：主口径 = **系统口径**（`system_total_pnl_cny` =
+Σ total_pnl_cny 浮动+已实现，1-9 起全流水，**未计费用/汇兑**）＝ 报告里躺平段、
+操作差额同一套推演口径，分解自洽；锚点口径降级为参考行（`anchor_real_pnl` +
+`anchor_gap`＝手填基准与系统推演的缺口）。与用户券商口径 −660,700 的残差
+**−5,598 ≈ 费用+汇兑折算**（系统未计费用的既有边界，UI 已写明）。
+
+**最终展示**（结论条内分行）：实际（系统口径）＝ 操作差额（快照日→今天）＋ 快照前盈亏
+（含行情漂移，= 累计−差额，恒等式）；若快照后不操作 = 快照前盈亏 ＋ 躺平段 ＝ 合计；
+→ 快照后操作比躺平多亏/少亏（gap_vs_flat，切换主口径平移不变）；锚点参考行。
+
+**验证**：trade_snapshot_test **133/133**（主口径/锚点参考行/费用边界文案断言）；
+真机 05-01：total −655,102.10 / delta −423,163.14 / before −231,938.96 /
+flat_total −388,395.46 / gap −266,706.64，两条恒等式成立；浏览器 11-19 渲染 ✓。
+🔴 验收坑：`loadSnapshotReport` 有失败回退到最新快照的逻辑，且 tab loader 也会并发
+拉报告——自动化验收时两次调用竞态会用最新快照覆盖指定日期的渲染（不是产品 bug，
+页面上用户单次点击无此竞态）。🔴 文案坑：`gapWord` 已含「操作」，模板勿再拼前缀。
+
+**口径边界（诚实标注在 UI）**：快照前盈亏 = 累计 − 操作差额（定义式），它含
+年初→快照日盈亏 **和** 快照日后的行情漂移——不是独立的「截至快照日重放成本」，
+两口径的差额（gap_vs_flat）与报告自身的操作差额（delta）是两个不同的量
+（delta = A−F 比较持仓组合；gap = 实际累计 − 用户公式不动累计）。
+
+---
+
+### 🔀 分钟K数据源开关：远程(101)/本地(直连)，默认远程（2026-11-23）
+
+---
+
+### 🔀 分钟K数据源开关：远程(101)/本地(直连)，默认远程（2026-11-23）
+
+**裁决链**：上午「必须通过101」→ 港股分钟K排查无通道 → 用户裁决「**加个开关，本地请求
+还是远程获取，默认远程**」（修订原裁决：东财直连为一个可选通道，**默认仍是 101**）。
+
+**实现**：
+- 前端蜡烛图卡片加「数据源」下拉（`kc-src`，localStorage `kc-src` 持久化、load 时恢复），
+  每请求显式带 `&src=remote|local`；后端 `src` 参数校验白名单。
+- `src=remote`（默认）：走 101 /kline（source=sina，仅 A 股）——**逐字节不变**；
+  港股在此模式 400 并提示「切 src=local」。
+- `src=local`：本机直连东财 push2his（A+港、任意历史日期）。🔴 **东财反爬按
+  (镜像×市场×时间) 分钟~小时级随机 RST**——实测主域上午通下午断、63 号镜像港股
+  5/5 稳定而 A 股同时不通。对策：`_EM_PUSH_HOSTS` 6 镜像轮换 + 成功宿主记忆
+  （`_EM_HOST_OK` 放队首）+ 浏览器 UA + `source=pc` + 两轮退避；全失败报错带
+  「稍后重试/切回远程/已落库日期不受影响」。**local 是 best-effort 通道**，
+  落库价值在此放大：成功拉过的日期永久可用。
+- 两种模式落同一张 sa_kline_minute（source=sina/em 区分），库命中跨模式共享。
+
+**验证**：kline_candle_test **52/52**（src 校验/local→source=em 落库/端点 src 默认/
+前端开关+localStorage+请求带 src）；浏览器：开关切换、local 港股链路通到东财
+（封锁窗口内报错文案清晰）。remote 默认回归 ✓（库命中 48 根）、港股门/非法 src 400 ✓。
+🔴 **封锁窗口实测**：E2E 当场 local 全镜像失败持续 >20 分钟（上午同一代码 5/5 成功）
+——失败≠代码错，是通道现实；已落库数据不受影响。
+
+---
+
+### 📌 自选表冻结表头 + 镜像表头；港股分钟K排查结论（2026-11-23）
+
+**冻结表头**（用户报「往下滚动看不到表头」）：全局 `th` 一直有 `sticky top:0`，但
+`.table-scroll` 的 `overflow-x:auto` 把自己变成滚动容器、sticky 相对它失效（162-169 行
+注释记载的 2026-11-15 已知代价）。解法分两层：
+
+1. **容器内双轴滚动**：`.watch-scroll { overflow:auto; max-height: var(--watch-max) }`，
+   th 在容器内吸顶、横向滚动表头随列走。`--watch-max = 视口 − .topbar 实际高度`
+   （`syncWatchMaxH()` 在 load/resize 写入，导航条换行/窗口变化自适应）——表格撑满
+   导航条以下视口，页面滚动时表头不会被导航条盖住。
+2. **镜像表头**（补最后一种状态）：页面把容器**顶边**滚到导航条底下时，容器内 sticky
+   表头仍会被导航条盖住（sticky 无法跳出容器贴视口，纯 CSS 无解）——`syncWatchMirror()`
+   此时把 thead 克隆成 `position:fixed` 层挂在导航条正下方：逐列抄宽（tbody 变化会改
+   列宽）、translateX 同步横向滚动、全选框 id 改名 `wf-sel-all-mirror` 双向同步；
+   rAF 节流（scroll 高频）、已显示只更新位移不重建 DOM、容器离开视口即隐藏。
+   监听：window scroll/resize + wrap scroll。
+
+验证（浏览器）：容器内滚动表头吸顶 ✓；页面滚到容器顶被导航盖住 → 镜像表头出现在
+导航条下方（top=159px、19 个 th、列宽 70/71px 同步、全选框就位）✓。
+
+**港股分钟K排查**（用户问「港股暂无分钟K数据源，没有其他办法了吗」）：101 出口
+逐家实测——东财 push2his **全家族封死**（主域+编号镜像 91/48/34/7/21/63/15/34+HTTP/80
+全空，仅 wap.eastmoney.com 主站 200 但无数据 API）；腾讯 mkline/hkfqkline 港股
+`param error`（确认无港股分钟）；新浪港股两域名变体 `Service not valid`；
+Yahoo `Edge: Too Many Requests`（数据中心 IP 在边缘被封，cookie+crumb 流程拿不到）；
+雪球反爬 302（匿名 cookie 拿不到）。**结论：经 101 没有任何通道能拿港股历史日期的
+分钟K**。可选后续（待用户裁决）：①维持不支持；②特批例外——港股分钟K 允许本机直连
+东财（实测可用，任意历史日期，其余仍走 101）；③降级展示港股**当日分时**（腾讯
+tx_trend 经 101 已可用，/intraday 现成）。本机直连东财实测仍可用（对比：101 封）。
+
+---
+
+### 📏 自选表常用均线列：MA5/10/20/30/60（2026-11-23）
+
+用户要求「给每个自选股加 5 日/20 日等常用 K 线观察价格」。实现小而全复用：
+
+- `watch_fluct.ma_last(closes, n)`：纯函数 SMA，**数据不足 N 根返回 None 不编造**（自选表与对比场景共用）。
+- `GET /api/watchlist-ma`：全自选并发拉 `_da_kline`（250 根前复权、进程缓存 30 分钟——首访 2.6s/49 只，之后 0.27s 纯缓存），逐码算 ma5/10/20/30/60。
+- 前端自选表插 5 列（涨跌幅之后），**异步回填**（同量能列模式：loadWatch 渲染占位 `…` → `loadWatchMA()` 回填，`_watchItems` 存现价供比对）；着色按「**现价 vs 均线**」：在上=红（多头）、在下=绿，hover title 带 `现价较MA5 +x.xx%`。
+- 均线口径 = 前复权收盘（与 _da_kline/分钟K同源）；**除权日附近前复权价与实时价可能有基差**，属已知口径非 bug。
+- 验证：watch_fluct_test **70/70**（ma_last 精确均值/不足 None/非法 N/舍入 + 端点/表头/占位/回填接线断言）；真机 49 只 245 格 0 None、二次 0.27s；浏览器 600519 多头全红、00100 空头全绿。
+
+---
+
+### 🕯 分钟级蜡烛K线：具体股票×具体日期，经101+落库（2026-11-23）
+
+**需求**：用户要看「具体股票、具体某个日期的分秒级别K线图」。两轮裁决：
+①「**必须通过101获取数据**」（明确否掉本机直连东财——我按推荐项准备放开直连时被叫停，
+**数据源决策以用户这条裁决为准**）；②「获取过的数据落库，避免重复请求」。
+
+**数据源实测（勿重试已被证伪的路）**：
+- 东财 push2his 分钟K：本机直连**可用**（klt=5/15/30/60 beg/end 历史定位生效，
+  11-13/10-20 精确返回；klt=1 beg/end 不生效只给最近 ~240 根=最近交易日），
+  **但 101 出口不可达**（10-22 起一直如此，日K靠腾讯备源；502 RemoteDisconnected 复现）。
+- 新浪 `CN_MarketDataService.getKLineData`：101 出口**可达**；A 股 5/15/30/60 分钟，
+  **滚动窗口 1023 根**（5分钟≈1个月/15≈3个月/30≈半年/60≈1年），无日期定位参数
+  （拉回后自行过滤）；量单位=**股**（÷100 转手对齐 f56）；**无 1 分钟档**。
+- 新浪港股分钟：`__ERROR Service not valid` —— **不可用**，港股明确报错。
+- 结论：**分钟 K 的可用源只有新浪（经101）**；秒级分笔无公开通道，诚实告知不支持。
+
+| 组件 | 要点 |
+|---|---|
+| data_service 1.0.7→1.0.8 | `_em_kline` 加 klt 透传（101 上 EM 不可达暂用不上，source=em 保留给恢复后手动指定）；`_sina_mkline`（json_v2.php 返回裸 JSON 数组）+ `_filter_rows_date`；`kline()` klt<101 → sina（klt=1/港股/source=tx/非默认 fields → ValueError）。**api.py 的 source Query pattern 和 market.kline 的白名单两处都要加 sina**（只改一处会 422/400）；`errs` 初始化必须提到分钟分支之前（UnboundLocalError 实测）。叠层构建 FROM 1.0.5 已被 prune → 改 FROM 1.0.6（403 mirror 拉取失败的教训：**部署前核对 FROM 指向的镜像真的还在**） |
+| `kline_candle.py` | 纯计算+deps（fetch/names/conn），DDL `sa_kline_minute`（PK code+klt+bar_time TIMESTAMP）；**历史日期库命中即回（不打101）**、当天/refresh=1 重拉 upsert 覆盖（盘中 bar 在变）；`parse_bars` 双保险过滤日期不符行；端口/窗口错误全部明确报错 |
+| app.py | `GET /api/kline-candle?code&date&klt&refresh`；`_fetch_minute_kline` 走 `_svc_get`；🔴 `_em_secid` 要**腾讯符号**（sh600519）——裸代码传进去返回 None → requests 丢参数 → 422 "secid required"（首跑踩到），必须 `_em_secid(_tx_symbol(code))`；港股 400 |
+| 前端 | market tab「🕯 分钟K线」卡片：代码（datalist）/日期/周期下拉；手写 canvas 蜡烛渲染器（红涨绿跌 close vs open、影线、价格轴 5 网格、底部量柱 18% 面板、首/中/尾时间标签、高低点标注）；**market loader 不自动跑**；summary 显示「🟢 已落库直读（本次未请求 101）」 |
+
+**验证**：data_service 离线 **232/232**（market_proxy 60→70 项：新浪解析/量折手/klt=1拒绝/
+港股拒绝/窗口外带说明/source=em 透传/日K回归）；部署四道校验 + 外部 curl（sina 48 根、
+klt=1 400、港股 400、日K回归 source=tx）；`kline_candle_test.py` **41/41**、
+`kline_candle_render_test.js` 全过；回归 watch_fluct 49/49、daily_assets 84/84、
+daily_pnl 87/87、trade_snapshot 126/126。真机：首次 4.4s 拉 48 根落库 →
+**二次 from_cache=True 未请求 101**；限制路径全 400（klt=1/港股/未来/窗口外）；
+库中 (600519,5,11-20) 48 行 09:35~15:00；浏览器：周六报错清晰、交易日 48 根蜡烛
+红涨绿跌全渲染、第二次查看显示落库直读。
+
+**坑**：① 🔴 **EM CSV 字段序是「开,收,高,低」**（f52开 f53收 f54高 f55低）——parse 按
+「开高低收」想当然写，OHLC 全错位（离线测试的期望值恰好也写错、双错相消只露出一项，
+修正测试期望后才炸出来）；② `_em_secid` 要腾讯符号不是裸代码；③ source=sina 要同时过
+api.py 的 Query pattern 与 market.kline 的白名单；④ 8686 重启 hang 两轮（进程活/空闲PG
+连接/不绑端口，45s~4min+），杀掉重启即恢复——**启动 hang 的判定特征与处置：杀重启**；
+⑤ 测试 stub 的 fake checkbox 直接改 checked 不同步 Set（真实路径 onchange→handler）。
+
+---
+
+### 📈 自选股区间波动对比：指定日期→现在，多选（2026-11-23）
+
+**需求**：用户要在自选股里「指定某个日期到现在的价格波动，支持选多个股进行对比」。
+
+**口径（勿改）**：基准价 = 所选日期收盘（复用 `trade_snapshot.parse_close_on`，≤date 回看
+周末/节假日）；现价 = 实时 `fetch_quotes` 的 price（失败兜底 K 线末根收盘，不编造）；
+涨跌幅 = 现价/基准 − 1；另附区间最高/最低（带日期）覆盖「波动幅度」读法；对比曲线 =
+各码窗口收盘按 **A/H 日期并集 + 前向填充**（另一市场休市顺延），前端归一化「基准=100」。
+
+| 组件 | 要点 |
+|---|---|
+| `watch_fluct.py` | 纯计算+deps（`klines`=_da_kline / `quotes`=fetch_quotes / `names`=_stock_names），不建表不落库；`normalize_codes`（中英文逗号、去重保序、**cap=False 开关**——build 要拿全量做 capped 判定再自己截 30）；`fetch_klines` 并发 ≤8；🔴 `parse_close_on` 只吃原始 "date,close" **字符串行**——传解析后的元组会被 `str(tuple)` 拆出带括号的"日期"、全部行**静默跳过**返回 (None,None)（首跑逮到） |
+| 端点 | `GET /api/watchlist-fluctuation?date=&codes=`（空 codes=全部自选；日期复用 `_parse_trade_date` + 未来日期 400；`_da_kline` 250 根复用盈亏日历的缓存）。响应带 `capped/total_codes`——自选 49 只一次最多对比 30，**截断必须透出不静默丢** |
+| 前端 | 自选表新增**勾选列**（仿 mp 全选三态 indeterminate，`_wfSel` Set 存选择态、loadWatch 重渲染后回填）+ market tab 新卡片「📈 区间波动对比」（近1月/近3月/今年以来快捷键、归一化 canvas 多线 + 8 色调色板 `WF_COLORS` + HTML 图例带涨跌幅、对比表按涨跌幅排序红涨绿跌）。**market 的 TAB_LOADERS 不自动跑对比**（K 线首拉数秒，不拖慢首屏） |
+
+**验证**：`watch_fluct_test.py` **49/49**（周末回看、quote 优先/兜底、坏码隔离、A/H 前向填充、
+上限+截断透出、坏日历日期 strptime 防御——`2026-13-01` 过正则不过 strptime）；`watch_fluct_render_test.js`
+全过（new Function 同 realm）；回归 daily_assets 84/84、trade_snapshot 126/126、daily_pnl 87/87。
+真机：A/H 混选 3 只 +1.1s（600519 +3.24% 手算吻合、999999 隔离）、全自选 6.3s（49→30 capped
+透出）、错误路径全 400；浏览器：勾选→对比→三线曲线/图例/表格全渲染（近1月基准 10-24 周六
+自动回看 10-23，茅台 1485.75/1335−1=+11.29% 逐分对上）。
+
+**坑**：① 测试 stub 里 fake checkbox 直接改 `checked` 不会同步 Set——真实路径是 onchange→
+wfSelOne，测试要走同一入口；② Playwright 定位卡片内按钮别用 `locator(sel, {hasText})`
+（该 surface 不支持，strict 冒 5 个）——getByRole 名字超时可直接 evaluate 调 onclick 函数
+（全是 inline handler）；③ 重启 8686 轮次耗时 45s~240s 波动，轮询上限留足 6 分钟。
+
+---
+
+### 🗓 盈亏日历：每日/每月投资盈亏 + 落库 + 交易写入触发重算（2026-11-22，用户裁决口径=投资盈亏、新 tab）
+
+**需求**：用户要「每日亏损、每月亏损的日历」，并点名「数据落库、调整交易记录时触发重算」。
+两问裁决：**口径 = 投资盈亏**（当日总资产变动 − 区间净出入金，入金不算盈利）、
+**UI = 新 tab**（AskUserQuestion 确认）。
+
+**口径（勿改）**：`day_pnl(d) = total(d) − total(上一交易日) − 净出入金((上一交易日, d])`。
+total 复用 `daily_assets.build_series`（账户锚点口径）。出入金区间是 **(上一交易日, d]** 而非
+当日——周末/节假日入金要归入下一个交易日扣（按日扣会漏扣）；周末成交无此问题（买卖对
+总资产净影响为零，跨日自洽）。**注意 (周一, 周二] 不含周一自身的出入金**——周一的出入金
+已算进周一行的区间 (上周五, 周一]。月亏损 = 当月各日 day_pnl 之和；期初月首日 = NULL
+（基线未知，格子显示「期初」）。含浮动+已实现，未计佣金（沿上游口径）。
+
+| 组件 | 要点 |
+|---|---|
+| `daily_pnl.py` | 纯计算+deps 注入（与 daily_assets 同款 deps），不 import app/psycopg2；自带 DDL 两张表：`sa_daily_pnl`（日行，date 主键）+ `sa_daily_pnl_month`（月 meta JSONB：notes/negative_cash_days/missing_codes/fx）。`invalidate(get_conn)` 全量清+自管连接，失败只吞日志 |
+| 落库策略 | 历史月（<当前月）落过库 fast path 直读；当前月每次实时算（today_mv 覆盖），date<today 闭盘行落库；**首日跨月回看**：月 M 首日 pnl = total(首日) − 上月最后落库行 total，没落库就向后逐月回补（walk 到 build_series 空 rows 自然停在期初前，24 个月保险上限）——首次打开某月即全历史落库 |
+| 触发重算 | **9 个写入点**挂 invalidate（宁可全清不可少算，表仅几百行）：add_trade / remove_trade / remove_holding / t_record / cash_flows_add+update+delete / chat_transfer_commit（截图导入，仅 added 非空时）/ account_anchors_put。当前月永不 fast path，历史月靠 invalidate 保新鲜 |
+| `_da_kline` 160→250 根 | 🔴 160 根只回溯到 ~2026-04，期初 2026-01-09 需 ~215 个交易日——不加深则 1~4 月缺价、市值不全（`daily_assets_test` 第 79 项断言同步改 250） |
+| 端点 | `GET /api/daily-pnl?month=`（网格+月汇总+meta）、`GET /api/daily-pnl/months`（纯读落库聚合，年览条）、`POST /api/daily-pnl/recompute?month=`（fx 漂移后手动刷新）。响应**顶层带 fx**（前端注释行读 q.fx——首版只放 meta 里，渲染测试 payload 手造导致假通过，实测补上） |
+| 前端 | 新 tab「🗓 盈亏日历」（snapshot 与 pnlcal 之间，四处注册）：7 列月网格（**红=盈利/绿=亏损** A股口径，今天徽标「实时」仅当今天是交易日，非交易日淡显）、月汇总（合计/盈亏天数/最大单日）、12 月年览条（未算显示「·」点击即算）、点格子出明细（总资产/市值/现金/出入金/持仓数）、fx 冻结说明+负现金警示透出 |
+
+**验证**：`daily_pnl_test.py` **87/87**（口径单测含周末入金归属、回补链、fast path、
+闭盘行过滤=今天不落、invalidate 吞错、9 写入点源码断言、kline 250）；`daily_pnl_render_test.js`
+全过（**用 `new Function` 同 realm 而非 vm.createContext**——vm 跨 realm 共享可变对象在 async
+边界两侧属性写入会分裂成两个视图，同步代码看不出、一加 await 断言就假失败）；回归
+daily_assets 84/84、broker_cash 83/83、trade_snapshot 126/126、JS 两 script 块 node --check。
+真机 E2E：首次拉取 26.8s 回补全历史（11 个月 218 天落库，K 线 250 根首拉）；**数学恒等式
+逐分吻合**：Σday_pnl+Σ出入金 = −169,790.23 = 11月末−10月末 total（telescoping 跨月对上月末
+收口，**不是**对本月首行——核对口径别再犯）；月内 Σ(rows[1:]) = last−first = −156,778.78
+与 /api/daily-assets 的 month_change 逐分一致；触发重算：POST 测试交易（999999 买 1 股
+@1.0）→ 日志 `[daily-pnl] 落库已失效` → months 0 → 重算 41.7s 重落库 → DELETE → 失效 →
+最终重算干净（幻影仓 0、positions 回 28）。浏览器实测：网格 7 列红盈绿亏、点格子出明细、
+年览条 12 格当月高亮。
+
+**踩坑**：① 🔴 **代码库的 `$` 是裸 id**（`document.getElementById(id)`，无 `#` 前缀）——我
+插入的 JS 写成 jQuery 风格 `$('#pnl-month')`，真实页面 `getElementById('#pnl-month')` 返回
+null 直接炸，测试 stub 里则变成两个不同 key 的元素，制造「vm 跨 realm 分裂视图」的假象
+排查半天——**根因是自己的 $ 用错而非测试框架**，新 JS 块一律沿用裸 id 惯例；② 🔴 容器
+`<div id="pnl-grid">` 忘挂 `class="pnl-grid"`，CSS `.pnl-grid{display:grid}` 等于没写，
+格子竖着堆叠——截图验收逮到；③ 重启后 stdout 块缓冲吞掉所有启动标记（只有 stderr 的
+Pydantic 警告现形），排障要 `python -u`；本轮重启一轮卡死 13 分钟（进程活、1 条空闲 PG
+连接、CPU 空闲、pg_stat_activity 无人等锁），无缓冲重启一轮 60s 就绪——判定为环境瞬时
+问题非代码问题；④ 测试断言月份边界 telescoping 时先算错（漏了首行对上月末收口），
+差值恰好=首行 pnl 才发现是核对口径错不是代码错。
+
+---
+
+### 🔓 MCP trading server 放开 watchlist_add（2026-11-21，用户裁决「放开吧」）
+
+**背景**：用户在对话 agent 里让加自选，agent 答「我只有只读权限」（工具清单全是 GET，
+它没说谎）。真因：`mcp/trading_mcp.py` 头部红线「只读、不写任何库」（2026-11-15 路线 B
+裁决），而 8686 的 `POST /api/watchlist` 一直在。用户裁决放开一处：**只加
+`watchlist_add`，其余照旧只读**（不下单、不改配置、不 import app）。
+
+**实现（trading_mcp.py 三处）**：① 头部红线改写为「唯一写操作 = watchlist_add」；
+② 新增 `_post()` 助手（与 `_get` 同款：本地直连、proxies 置空、带超时）；③
+`watchlist_add(code, note, keywords, keywords_pos, keywords_neg)` → POST /api/watchlist。
+工具文档钉死三条诚实边界：**404 detail 原文转告不编造股票名**；**upsert 覆盖语义**
+（同代码重复添加会把 note/keywords 覆盖为本次传入值，传空=清空，覆盖前先确认）；
+keywords 会真实影响新闻监控，用户没明说就留空。HTTPError 单独捕获取
+`response.json().get("detail")`（8686 的 404/400 信息用户看得懂）。
+
+**验证**：离线 `mcp/trading_mcp_test.py` **23/23**（stub 掉 `mcp`/`requests` 任何 python
+可跑：注册集恰好 10 工具、payload 去空格/proxies 置空、404 detail 透传、空 code 不发请求、
+`_cap` 截断标注真实原长；**AST 级红线断言**：全文件仅 1 处 `_post` 调用点、无
+delete/put/patch/request、不 import app）；真握手探针（D:/tmp/mcp_handshake_probe.py，
+nanobot venv 拉起 trading_mcp.py 走 JSON-RPC stdio）tools/list 10 工具含 watchlist_add
+且 schema 字段齐；重启 nanobot serve 后 E2E 两轮：300676 重复加（upsert 幂等无副作用）+
+600519 加自选带备注——serve 日志 CallToolRequest、库内 note 落库、回复带行情现价
+32.78/1485.75 与行情时间戳，工具真调实锤。
+
+**🔴 本次事故（自伤自愈，别重演）**：E2E 用 600519 验证写入后「验完即删」，但该行
+`added_at=2026-09-05` 是**原有自选**（我以为是我建的测试行）——agent 的 upsert 已把原
+note/keywords 清成传入值（不可恢复，data/ 无 watchlist.json.migrated、无 sa_watchlist
+备份），我的 DELETE 又删了整行。**恢复**：POST 重加（note/keywords 不编造保持空）+
+直连 SQL 把 added_at 修回 2026-09-05T06:59:25+00:00（list 按 added_at 排序，不乱序）。
+**教训**：① 「测试清理」DELETE 前必须先看 added_at/来源，**验证打印和破坏性操作严禁
+链在同一命令里**（打印结果回来时 DELETE 已经跑了）；② MCP 工具的 upsert 覆盖语义对
+已有行的静默破坏，正是工具文档里那条警告的现实版——agent 层防不住，得靠写前读；③
+Git Bash 里 curl -d 内联中文 JSON 会 400 Invalid JSON body，一律 `--data-binary @file`。
+
+**坑**：① nanobot venv python 是 Windows shim 链（cmd → venv python → uv 真 python =
+一次启动 3 个 PID），`CommandLine match 'nanobot serve'` 会把自己的 bash/powershell
+查询进程也匹配进来——之前的「双开 serve」是假象，数进程先排除自匹配；② 重启脚本落
+D:/tmp/*.ps1 纯 ASCII（PowerShell 5.1 ANSI 坑再现）；③ .env 在**仓库根**
+`D:\correct_your_life\.env`（app.py `ENV_FILE = BASE_DIR.parent / ".env"`），
+stock-advisor/ 下没有，直连 PG 排障别连 127.0.0.1。
+
+---
+
+### 💬 网页对话异步化：send 立即返回 + 前端轮询落库（2026-11-21，用户报「为什么没有回应」后裁决「修复这个先」）
+
+**症状与真相**：用户连发三次「全仓智谱回本可能性有多大」，agent **三次都完整回答并落库**
+（真实数字：总盈亏 −57.5 万、回本需智谱涨 ~108%），但用户一次都没看到——网页对话是
+**同步请求**：一轮 agent 工具循环 4~9 分钟（GLM-5.3-Flash 每轮 30~100s × 持仓/锚点/
+行情/新闻多工具，回复里自己承认「行情接口刚才也超时」），前端只有无限 typing 动画；
+**刷新/切走/新开会话 = 请求死掉，回复永远不上屏**（只躺在 sa_chat_messages 里）。
+
+**改造（三处）**：
+| 层 | 要点 |
+|---|---|
+| `web_chat.generate_reply` | 新增后台生成主体（原 chat_send 的同步逻辑整体搬入）：agent → 单轮 LLM 回退 → 落 assistant 行；**总失败也落 `src="error"` 行**——前端轮询的终止条件是「最后一行是 assistant」，没这行会转圈到超时；落库失败只留日志线程绝不抛 |
+| `app.py chat_send` | user 行**先落库**再 `threading.Thread(daemon)` 起 `_chat_gen_worker`，立即返回 `{"mode":"async","pending":true,"user_message":...}`。进程中途死掉消息也不丢（旧代码 agent+LLM 全失败时 502、连 user 行都不留）。`_chat_gen_pending` set+lock 同会话并发守卫（409「上一条回复还在生成中」）——nanobot 的 session 历史是它自己的存储，两条并发会把上下文顺序写乱 |
+| 前端 | `chatPollReply(sid)` 每 3s 轮询 `history?limit=6`，终止=最后一行是 assistant → 渲染+刷新会话列表；**双守卫**（`_chatPollToken` 自增 + `sid !== chatSid`）切会话/新轮询静默退出；15 分钟上限提示去会话列表看（agent_timeout 420s + 回退余量）；乐观行带 `id="chat-pending-user"` 回填——顺手修了旧版 `[...querySelectorAll].find(e=>user)` 会**错位替换第一条 user 消息**的潜伏 bug；`openChatSession` 末行是 user 且 12 分钟内 → 自动续 typing+轮询（刷新后回复照样能追上）；等待中再按发送 → toast 提示（原来静默忽略） |
+
+**口径变化（勿混淆）**：user 行 created_at 语义从「回复完成时刻」变为「发出时刻」，
+assistant 行=生成完成时刻；等待期间会话列表 preview 显示用户的问题（原来该会话整条
+不可见）。老会话不受影响（行都在，只差时间戳含义）。
+
+**验证**：`web_chat_async_test.py` **35/35**（generate_reply 8 个行为用例全 stub 不联网
+——agent 成功/空/异常/LLM 回退/未配置/截断/落库炸不抛/sid 透传；app.py 静态接线含
+「user 行先于线程」顺序断言与 `wx_chat.agent_chat` 已从 chat_send 清零；前端轮询守卫/
+自动续接/旧同步渲染清零；两 script 块 node --check）；回归 chat_transfer_test **62/62**、
+py_compile OK。真机：重启 35s 后 E2E——send **0.66s** 返回 mode=async（user 行 id=113
+带 created_at）、紧接着第二发 **409** 原文正确、history 轮询第 2 拍（~7s）命中
+assistant 行 src=agent。**用户需 Ctrl+F5 刷新旧标签页拿新前端**（FileResponse no-cache
+只保证新开页拿到新版）。
+
+**坑**：① 测试断言 JSON 中文别用 curl 内联（同日第 2 次撞）——一律 `--data-binary @file`；
+② uvicorn 只在响应完成时打访问日志，**在途的 send 不留痕**，判断「是否有请求在跑」要靠
+MCP 子进程的 CallToolRequest 突发 + /api/holdings 等工具访问流，别拿日志行数当在途计数。
+
+
+### 📈 实盘每日总资产曲线 `/api/daily-assets`（2026-11-20 新增）
+
+**需求/落点**：用户要看当月每日总资产（折人民币）曲线与峰值。持仓 tab 新增卡片
+`#daily-assets-card`（原生 canvas 手绘折线 + 日表 + 峰值行高亮，
+`loadDailyAssets/renderDailyAssets/drawDailyAssetsCurve`，挂在 `TAB_LOADERS.holdings`），
+端点 `GET /api/daily-assets?month=YYYY-MM`。新增 `daily_assets.py`（纯计算、IO 全靠 deps 注入）、
+`daily_assets_test.py` 76/76、`daily_assets_render_test.js`（stub DOM/canvas 跑真函数）。
+
+**口径（勿改）**：真实总资产(t) = 当日持仓市值（收盘价 × 当日收盘持股）+ 真实现金(t)；
+真实现金(t) = 锚点现金 + [cum_flow(t) − cum_flow(asof)]，
+cum_flow(t)=Σ(<=t)(实盘买卖净流 + 银证转账净出入金)，港股按 fx 折 CNY。
+这样 cash(asof) 精确回锚点，t>asof 与 `_net_trade_flow_cny` / `net_in_range`
+的「严格大于基准日」逐字一致。`pnl_gap` 不进总资产（只用于反推本金）。
+统一当前 HKD/CNY 折算两端、不含汇兑损益（系统没有历史日汇率表，别伪造）。
+
+**坑**：① 本地 `sa_market_kline` 停在 2026-09-30，11 月无数据；`sa_hk_kline` 只有港股池
+60 只 → 两市统一走在线 101 `/kline`（`_em_kline_fields(_tx_symbol(code),160,"f51,f53")`），
+按 code 进程级缓存 30 分钟（首次约 8s）。② 日K 对低价 ETF 只有 2 位小数、实时价 3 位，
+几十只票累计差约 ¥10 → 端点用 `_account_view().computed.holdings_mv_cny` 覆盖市值
+（`today_mv_cny` deps），`anchor_check.diff_cny` 实测 **0.00**；覆盖后必须重算
+total/day_change/peak（离线测试锁住）。
+**覆盖条件（2026-11-21 修）**：判定「当前月」而非「末行 == 今天」——跨日/周末时
+本月最后一个交易日仍是账户最新状态，实时行情依然适用；历史月绝不覆盖；
+末行之后若已有新成交则跳过（实时持仓已变，不能拿今天的市值标昨天）。
+`anchor_check` 同样只对当前月做，历史月返回 `skipped`。
+③ 锚点日之前现金是已录入流水回溯推算，
+11-02~11-04 为负（存在未录入资金）→ 返回 `negative_cash_days` + notes 警示；
+这只会让整条曲线平移，**不改变峰值日期**，但绝对金额只作同口径比较。
+④ 只列交易日（所有票 K 线日期并集），周末不打点。⑤ 首屏手写加载清单不读
+`TAB_LOADERS`，但持仓 tab 非首屏，挂这里即可。
+⑥ fx 是实时刷新的（0.8508 → 0.8509 会让整条曲线平移约 ¥80），
+所以**峰值日期稳定、绝对金额会随汇率微小漂移**，跨会话不要硬背旧数字。
+
+**验证**：11 月 15 个交易日、价格全覆盖、峰值 **11-11**（fx 0.8508 时 ¥738,795.72 /
+0.8509 时 ¥738,876.54），最低 11-20 ¥534,545.63（与账户真实总资产逐分一致，
+`anchor_check.diff_cny = 0.00`）；10 月历史月也能算 21 天。
+`daily_assets_test.py` 84/84（含跨日、历史月、末行后新成交三组覆盖条件用例）、
+`daily_assets_render_test.js` 全过；account_anchors 70/70、broker_cash 83/83、
+trade_snapshot 126/126 回归全过；重启 8686 生效。
+
+**服务启动（2026-11-21 踩坑）**：用工具后台 shell 起的 `python app.py` 会随会话回收
+（跑了约 2h 后退出，8686 不通）。常驻要走 `start_stock_advisor.bat` 的
+`start "sa-server" /min cmd /c ...`，且**必须用 `D:\Python312\python.exe`**：
+PATH 里的 uv/anaconda `python` 没有 psycopg2，`where python` 命中它会让 app.py
+启动即崩。bat 已加 `python -c "import psycopg2"` 探测自动回退。
+
+---
+
 ### 📥 券商成交全历史导入 sa_trades（2026-11-20，用户提供 19 张长截图）
 
 **数据源**：券商 App「成交」页长截图 19 张（1260px 宽、最高 4 万 px 拼接图）：
@@ -4187,7 +4791,56 @@ compose 改标签**必须用通配**并 `grep` 复核（写死版本号会静默
 三个名字**不存在**，`stock_restricted_release_queue_em` 只返回 4 行近期批次，
 无法交叉验证）。
 
-### 美日韩：KOSPI 真的取不到（试过 4 条路径，2026-10-06）
+### ⚠️ 2026-11-24 复核：**下面 10-06 的「KOSPI 取不到」结论已过时，日经源已失真**
+
+用户问「101 能不能取日韩、早开盘更有参考价值」，逐层实测后推翻旧结论，**改 `global_markets.py` 前必读**：
+
+| 实测项 | 结果 |
+|---|---|
+| 101 出口直连东财 `push2/ulist.np`（SSH `~/.ssh/sa_deploy_ed25519`） | **HTTP 200 / 270B**，`100.N225` 日经225 + `100.KS11` 韩国KOSPI **都能拿到**，带 f3 涨跌幅；一次可批量多个指数 |
+| 数值交叉核实 | `100.N225`=56436.65 / −5.06%，与央广/财联社 11-20 收盘**逐字吻合**；`100.KS11`=4708.54 / −3.31%。东财口径可信 |
+| 🔴 新浪 `int_nikkei`（现在主应用在用的） | **44946.64 / −0.90% —— 失真约 25%**，是陈旧快照，`int_kospi` 空串。`global_markets.py` 目前拿这个错值算「港资抽离」，信号不可信 |
+| `data_service/market.py::global_index()` | 函数写好了（含 f1 缩放 / f13 不恒为 100 / total 非成功标志 三个坑），但 `api.py` **从未注册 `/global-index` 路由**（git 全历史 routes=0），线上 404 → 半成品。`api.py` 头部注释声称有该端点是误记 |
+| `GET /quote?symbols=jpN225,krKS11,100.N225,100.KS11` | 全部「行情未返回」——只认腾讯符号，腾讯没有日韩 |
+| `GET /kline?secid=100.N225 / 100.KS11` | **502**；`100.HSI`/`1.000001` 走腾讯源才有 60 根 → 日韩**只有当日现货，没有历史日K**，算不了 5日/20日 |
+| 本机直连东财 | `requests` 走代理 127.0.0.1:6478 报 ProxyError；**标准库 `urllib` 稳定可用** → 降级路径必须用 urllib，`trust_env=False` 也挡不住 requests 的 RST |
+
+**时差**：日韩 UTC+9，9:00 当地 = **北京 8:00**；A股/港股 9:30 → 实际领先 **1.5 小时**（用户说「一小时」偏小）。
+日本 8:00–10:30 / 11:30–14:30、韩国 8:00–14:30（北京时间）。
+🔴 **两地休市不同步**：2026-11-23 是日本勤劳感谢日休市 → 当时日经停在 11-20 收盘、
+KOSPI 已到 11-23，直接比涨跌会得出错结论。做盘前领先信号**必须带数据时间戳 + 休市标记**。
+
+→ 旧章节「KOSPI 标为不可用」「日经走新浪」已于当日重做（见下节）。
+
+### ✅ 2026-11-24 实施：日韩早盘接入 + 101 `/global-index` 上线（1.0.9）
+
+**用户选择「全套接入」后的落地口径**（改 `global_markets.py` / 日韩数据前必读）：
+
+1. **101 侧**：`data_service/api.py` 注册 `GET /global-index`（此前 git 全历史都没有路由，
+   头部注释是误记）；`market.py::global_index()` 请求加 `f124`，返回 `quote_time`
+   （显式 +08:00，不依赖容器时区）；叠层镜像 `sa-data-service:1.0.9`（FROM 1.0.8），
+   远端原文件备份 `.bak.20261124`。部署后实测路由生效。
+2. **🔴 101 出口的 `ulist.np` 会间歇 RST**：同 URL 时而 200 时而 `RemoteDisconnected`
+   （`qt/stock/get` 与 quote.eastmoney.com 正常，不是整域封禁）。因此主应用取数顺序是
+   **先 101 `/global-index`，失败降级本机 `urllib.request` 直连**（`requests` 被本机代理
+   劫持，不可用）；`source` 原样标 `101/em` 或 `local/em` 并透出到报告，不隐瞒降级。
+   实测当时 101 被 RST、本机降级成功拿到日经 56436.65 / KOSPI 4708.54。
+3. **主应用**：`global_markets.py` 停用新浪 `int_nikkei`（错值），新增 `krKS11`；
+   保留旧 key `int_nikkei` 只是为兼容 exists 调用方。`UNAVAILABLE` 改为
+   「日韩历史日K取不到」。新增 `hk_vs_kr` 信号，休市时（stale）**不触发跨市场对照**。
+   `render()` 每行带报价时间+休市标记；`render_early_session()` 给盘前简报。
+4. **盘前简报**：`app.py::_global_early_brief()` 只在**北京 8:00–9:30** 返回日韩领先段
+   （窗口外返回空，不污染盘后/手动简报），注入 `daily_reports._build_context` 的
+   premarket 分支，位于「市场概况」之后。取数失败只写一行说明，不编造点位。
+5. **坑**：`source` 曾在两处都拼 `/em` 变成 `101/em/em`；测试 Fake 用 requests.Session
+   而无法覆盖 urllib 降级路径（要 patch `G.urllib.request.urlopen`）；`test_rates.py`
+   原硬编码版本 1.0.8，升版后假红，已改成动态校验。
+6. **验证**：data_service 253/253（新 `test_global_index` 21 项）、global_markets 26、
+   daily_reports_global 7、daily_assets 84、account_anchors 70、broker_cash 83、
+   trade_snapshot 133、test_ts_upgrade 63、paper_lazy 36 全过；真机
+   `/api/global-markets/snapshot` 返回日经/KOSPI 带时间戳+休市标记，source=local/em。
+
+### 美日韩：KOSPI 真的取不到（试过 4 条路径，2026-10-06）※ 已被上方复核推翻
 
 | 源 | 结果 |
 |---|---|

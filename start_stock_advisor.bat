@@ -76,11 +76,13 @@ if %errorlevel%==0 (
 )
 
 rem ---- find python ----
+rem  PATH 里可能有别的 python（uv/anaconda shim）却没有 psycopg2，
+rem  只判断 "where python" 会选错解释器导致 app.py 启动即崩，故再探一次依赖。
 set PYEXE=python
 where python >nul 2>&1
-if not %errorlevel%==0 (
-    set PYEXE=D:\Python312\python.exe
-)
+if not %errorlevel%==0 set PYEXE=D:\Python312\python.exe
+"%PYEXE%" -c "import psycopg2" >nul 2>&1
+if not %errorlevel%==0 set PYEXE=D:\Python312\python.exe
 
 echo [START] python app.py  (middleware = 101.43.25.101)
 echo [LOG]   console output -> app_console.log

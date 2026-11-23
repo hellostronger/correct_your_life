@@ -235,5 +235,75 @@ M._get = lambda url, *, params=None, timeout=15, referer=None: FakeResp(
 i = M.intraday("688795", period="m5", count=10)
 chk(abs(i["vwap"] - 22000 / 2000) < 1e-6, "科创板 VWAP 不乘 100, got %r" % i["vwap"])
 
+# ---------- F. 新浪分钟K（klt=5/15/30/60，A 股，2026-11-23） ----------
+SINA_BARS = [
+    {"day": "2026-11-20 15:00:00", "open": "1481.61", "high": "1485.75",
+     "low": "1481.61", "close": "1485.75", "volume": "192200", "amount": "285574528.00"},
+    {"day": "2026-11-21 09:35:00", "open": "10.00", "high": "11.00",
+     "low": "9.00", "close": "10.50", "volume": "12345", "amount": "123456.00"},
+    {"day": "2026-11-20 09:35:00", "open": "1450.89", "high": "1459.00",
+     "low": "1449.60", "close": "1452.90", "volume": "134600", "amount": "195708378.00"},
+]
+captured.clear()
+M._get = lambda url, *, params=None, timeout=15, referer=None: (
+    captured.update(url=url, params=params, referer=referer),
+    FakeResp(payload=SINA_BARS))[1]
+r = M._sina_mkline("1.600519", 5, 1023)
+chk(len(r) == 3, "新浪 3 根, got %d" % len(r))
+chk(r[0].startswith("2026-11-20 09:35"), "升序排序")
+p0 = r[0].split(",")
+chk(p0[0] == "2026-11-20 09:35" and len(p0[0]) == 16, "f51 带时分（秒剥掉）")
+chk(p0[1] == "1450.89" and p0[2] == "1452.9" and p0[3] == "1459.0"
+    and p0[4] == "1449.6", "CSV 对齐 EM 字段序 f52开/f53收/f54高/f55低")
+chk(float(p0[5]) == 1346.0, "量 股->手 /100, got %s" % p0[5])
+chk("sina" in captured["url"] and captured["params"]["scale"] == "5"
+    and captured["params"]["symbol"] == "sh600519", "请求参数（symbol/scale）")
+
+# kline() 走 sina + 日期过滤
+M._get = lambda url, *, params=None, timeout=15, referer=None: FakeResp(payload=SINA_BARS)
+r = M.kline("1.600519", days=1023, klt=5, beg="2026-11-20", end="2026-11-20")
+chk(r["source"] == "sina" and r["count"] == 2,
+    "klt=5 走新浪并按日期过滤, got %d" % r["count"])
+chk(all(k.split(",")[0][:10] == "2026-11-20" for k in r["klines"]), "只留请求日期的行")
+
+# klt=1 / 港股 / source=tx / 非默认 fields -> ValueError
+for label, fn in [
+    ("klt=1 拒绝", lambda: M.kline("1.600519", klt=1)),
+    ("港股无分钟源", lambda: M.kline("116.00700", klt=5)),
+    ("source=tx 拒绝", lambda: M.kline("1.600519", klt=5, source="tx")),
+    ("fields 非默认拒绝", lambda: M.kline("1.600519", klt=5, fields="f51,f53")),
+]:
+    try:
+        fn()
+        chk(False, label + "（竟然没报错）")
+    except ValueError as exc:
+        chk(True, label + "：%s" % str(exc)[:40])
+
+# 窗口外日期 -> UpstreamError 带窗口说明
+M._get = lambda url, *, params=None, timeout=15, referer=None: FakeResp(
+    payload=[b for b in SINA_BARS if b["day"].startswith("2026-11-20")])
+try:
+    M.kline("1.600519", klt=5, beg="2026-09-01", end="2026-09-01")
+    chk(False, "窗口外应报错")
+except M.UpstreamError as exc:
+    chk("窗口" in str(exc), "窗口外报错带窗口说明")
+
+# source=em 保留（东财恢复后手动指定）：klt 透传
+captured.clear()
+M._get = lambda url, *, params=None, timeout=15, referer=None: (
+    captured.update(url=url, params=params),
+    FakeResp(payload={"data": {"klines": [
+        "2026-11-20 09:35,1450.89,1452.90,1459.00,1449.60,1346,195708378.00"]}}))[1]
+r = M.kline("1.600519", klt=5, beg="2026-11-20", end="2026-11-20", source="em")
+chk(r["source"] == "em" and r["count"] == 1, "source=em 走东财并透传 klt")
+chk(str(captured["params"].get("klt")) == "5", "klt=5 传给东财")
+
+# 日K 回归：klt 默认 101 行为不变（auto 先东财失败退腾讯）
+M._get = lambda url, *, params=None, timeout=15, referer=None: FakeResp(
+    payload={"data": {"klines": [
+        "2026-10-21,100.00,101.00,102.00,99.00,1000,10100000.00"]}})
+r = M.kline("1.600519", days=5)
+chk(r["source"] == "em" and r["klines"][0].startswith("2026-10-21"), "日K 默认路径不变")
+
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

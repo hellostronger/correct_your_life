@@ -254,6 +254,19 @@ ck("一动不动拿到现在" in js_seg and "实际操作到现在" in js_seg,
    "报告结论条把「不动到现在 vs 现在」写清楚")
 ck("和券商账户对账" in js_seg and "不是券商账户里的真实现金" in js_seg,
    "结论条要能把推演值拆成持仓市值 + 虚拟现金供对账")
+ck("今年累计盈亏" in js_seg and "快照前盈亏" in js_seg and "后不操作" in js_seg,
+   "结论条有今年累计两口径（实际 + 若快照后不操作）")
+ck("未计费用/汇兑" in js_seg, "系统口径的费用边界写明")
+ck("锚点口径实时参考收益" in js_seg, "锚点口径降级为参考行")
+ck('if (d.ytd) rep.ytd = d.ytd;' in js_seg, "报告加载时带回 ytd 块")
+seg_ytd = app_src[app_src.index("def trade_snapshots_report"):
+                  app_src.index("def trade_snapshots_report") + 2400]
+ck('"flat_total"' in seg_ytd and '"gap_vs_flat"' in seg_ytd
+   and '"anchor_real_pnl"' in seg_ytd and '"anchor_gap"' in seg_ytd,
+   "报告端点 ytd 块：系统主口径 + 若不操作 + 锚点参考")
+ck('system_total_pnl_cny' in seg_ytd, "主口径 = 系统已录入盈亏（浮动+已实现）")
+ck('source": "system"' in seg_ytd or '"source": "system"' in seg_ytd,
+   "ytd.source 固定 system")
 ck("期末资产" not in js_seg, "「期末资产」是误导标签，必须全部改掉")
 ck("${leadWord} ${pp} 个百分点" in js_seg and "% 个百分点" not in js_seg,
    "百分点文案不再出现多余的百分号，也不再自相矛盾")

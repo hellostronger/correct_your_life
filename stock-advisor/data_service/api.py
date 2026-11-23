@@ -93,7 +93,8 @@ def root() -> dict:
             "endpoints": ["/health", "/boards",
                           "/boards/{code}/constituents",
                           "/zt-pool", "/history/{name}", "/collect",
-                          "/kline", "/quote", "/intraday", "/fx", "/futures",
+                          "/kline", "/quote", "/intraday", "/global-index",
+                          "/fx", "/futures",
                           "/sw-calendar", "/sw-month", "/sw-day", "/index-hist",
                           "/financials/report", "/financials/preannounce",
                           "/financials/express", "/financials/consensus",
@@ -242,16 +243,19 @@ def force_collect(include_concept: bool = Query(True),
 def kline(secid: str = Query(..., description="东财 secid，如 1.600519 / 116.02513"),
           days: int = Query(60, ge=1, le=2000),
           fields: str = Query("f51,f52,f53,f54,f55,f56,f57"),
-          source: str = Query("auto", pattern="^(auto|em|tx)$"),
-          beg: str = Query(""), end: str = Query("")) -> dict:
-    """日 K。返回东财 CSV 口径的 klines，调用方按 fields 的位置解析。
+          source: str = Query("auto", pattern="^(auto|em|tx|sina)$"),
+          beg: str = Query(""), end: str = Query(""),
+          klt: int = Query(101, description="K线周期：101=日K（默认）；1/5/15/30/60=分钟")) -> dict:
+    """K 线。返回东财 CSV 口径的 klines，调用方按 fields 的位置解析。
 
-    东财（push2his）在 101 上实测可用，失败自动退腾讯 newfqkline。
+    klt=101 为日 K（历史行为不变，失败自动退腾讯 newfqkline）；
+    klt=5/15/30/60 为分钟 K（f51 带 HH:MM，走新浪 CN_MarketDataService，
+    A 股 only、滚动窗口 1023 根按 beg/end 过滤，无 1 分钟档）。
     """
     from . import market as M
     try:
         return M.kline(secid, days=days, fields=fields,
-                       source=source, beg=beg, end=end)
+                       source=source, beg=beg, end=end, klt=klt)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except M.UpstreamError as exc:
@@ -269,6 +273,29 @@ def quote(symbols: str = Query(..., description="逗号分隔腾讯符号，如 
         return M.quotes(lst)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/global-index")
+def global_index(secids: str = Query(
+        "100.N225,100.KS11",
+        description="逗号分隔东财 secid，如 100.N225 / 100.KS11 / 100.DJIA")) -> dict:
+    """批量全球指数现货（东财 ulist.np，带 f124 报价时间）。
+
+    腾讯/新浪都没有日韩符号；东财 `100.N225`/`100.KS11` 从 101 出口实测可用。
+    只有当日现货、**没有历史日K**（push2his 从 101 空回复），别拿它算 5/20 日。
+    返回 `{quotes:{secid:{name,price,pct,change,quote_time}},notes:[]}`；
+    上游缺哪条会在 quotes 里带 error 并在 notes 点名，不能只看 HTTP 200。
+    """
+    from . import market as M
+    lst = [s.strip() for s in str(secids or "").split(",") if s.strip()]
+    if not lst:
+        raise HTTPException(400, "secids 不能为空")
+    try:
+        return M.global_index(lst)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except M.UpstreamError as exc:
+        raise HTTPException(502, str(exc)) from exc
 
 
 @app.get("/intraday")

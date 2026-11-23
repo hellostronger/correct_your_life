@@ -49,6 +49,7 @@ SUITES = [
     ("selftest", "包内自测"),
     ("tests.test_budget", "请求预算限流"),
     ("tests.test_market_proxy", "行情代理"),
+    ("tests.test_global_index", "全球指数代理 /global-index"),
     ("tests.test_rates", "现金基准 LPR/货基"),
 ]
 

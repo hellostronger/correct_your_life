@@ -25,7 +25,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -33,6 +33,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 EM_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+SINA_MKLINE_URL = ("https://quotes.sina.cn/cn/api/json_v2.php/"
+                   "CN_MarketDataService.getKLineData")
 TX_KLINE_URL = ("https://proxy.finance.qq.com/ifzqgtimg/appstock/app/"
                 "newfqkline/get")
 TX_QUOTE_URL = "https://qt.gtimg.cn/q="
@@ -145,8 +147,11 @@ def tx_to_secid(symbol: str) -> str:
 # ---------------- 日 K ----------------
 
 def _em_kline(secid: str, days: int, fields: str,
-              beg: str, end: str) -> list[str]:
-    params = {"secid": secid, "klt": 101, "fqt": 1,
+              beg: str, end: str, klt: int = 101) -> list[str]:
+    # klt: 101=日K（默认，历史行为不变）；1/5/15/30/60=分钟（f51 变成
+    # "YYYY-MM-DD HH:MM"）。分钟K 实测 beg/end 历史定位生效（klt=1 除外，
+    # 东财忽略 beg 只给最近 ~240 根），调用方须自行校验返回行的日期。
+    params = {"secid": secid, "klt": int(klt or 101), "fqt": 1,
               "lmt": max(int(days or 1), 1),
               "fields1": "f1,f2,f3", "fields2": fields,
               "end": (end or "20500101").replace("-", "")}
@@ -244,23 +249,126 @@ def _tx_kline(secid: str, days: int, fields: str,
     return out
 
 
-def kline(secid: str, days: int = 60, fields: str = DEFAULT_FIELDS,
-          source: str = "auto", beg: str = "", end: str = "") -> dict:
-    """日 K。`source=em|tx|auto`；auto 先东财、失败退腾讯。
+# ---------------- 分钟 K（新浪，A 股） ----------------
+# 新浪 CN_MarketDataService.getKLineData：滚动窗口最近 1023 根，无日期定位参数，
+# 取回后按 beg/end 过滤。窗口随周期：5分钟≈1个月 / 15分钟≈3个月 / 30分钟≈半年 /
+# 60分钟≈1年。最细 5 分钟（无 1 分钟档）；港股分钟接口不可用（__ERROR Service not valid）。
+# 量单位：新浪给「股」，统一 ÷100 转手（与 EM 日K f56 的 A 股口径一致）。
 
-    返回 {"secid","source","count","klines":["YYYY-MM-DD,开,收,..."],"notes"}。
+SINA_SCALE = (5, 15, 30, 60)
+
+
+def _sina_symbol(secid: str) -> str:
+    mkt, code = secid.split(".", 1)
+    if mkt == "1":
+        return "sh" + code
+    if mkt == "0":
+        return "sz" + code
+    raise ValueError("新浪分钟K仅支持 A 股（secid 前缀 1/0），拿到 %r" % secid)
+
+
+def _sina_mkline(secid: str, scale: int, datalen: int = 1023) -> list[str]:
+    sym = _sina_symbol(secid)
+    resp = _get(SINA_MKLINE_URL,
+                params={"symbol": sym, "scale": str(int(scale)),
+                        "ma": "no", "datalen": str(max(int(datalen), 1))},
+                referer="https://finance.sina.com.cn/", timeout=15)
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise UpstreamError("新浪分钟K返回非 JSON: %s" % exc) from exc
+    if not isinstance(data, list):
+        raise UpstreamError("新浪分钟K返回结构异常（%s）" % type(data).__name__)
+    rows: list[str] = []
+    for it in data:
+        if not isinstance(it, dict):
+            continue
+        day = str(it.get("day", ""))[:16]       # '2026-11-20 14:50:00' -> 'YYYY-MM-DD HH:MM'
+        try:
+            vals = {"f51": day,
+                    "f52": float(it["open"]), "f53": float(it["close"]),
+                    "f54": float(it["high"]), "f55": float(it["low"]),
+                    "f56": float(it["volume"]) / 100.0,   # 股 -> 手
+                    "f57": float(it["amount"])}
+        except (KeyError, TypeError, ValueError):
+            continue
+        rows.append(",".join(str(vals[f]) for f in ("f51", "f52", "f53",
+                                                    "f54", "f55", "f56", "f57")))
+    if not rows:
+        raise UpstreamError("新浪无可用分钟bar（%s scale=%s）" % (sym, scale))
+    rows.sort(key=lambda r: r.split(",")[0])
+    return rows
+
+
+def _filter_rows_date(rows: list[str], beg: str, end: str) -> list[str]:
+    """按 f51 的日期部分（前 10 位）做 [beg, end] 闭区间过滤。"""
+    b, e = _norm_date(beg), _norm_date(end)
+    out = []
+    for r in rows or []:
+        d = str(r).split(",")[0][:10]
+        if b and d < b:
+            continue
+        if e and d > e:
+            continue
+        out.append(r)
+    return out
+
+
+def kline(secid: str, days: int = 60, fields: str = DEFAULT_FIELDS,
+          source: str = "auto", beg: str = "", end: str = "",
+          klt: int = 101) -> dict:
+    """K 线。`source=em|tx|auto|sina`；日K auto 先东财、失败退腾讯（仅日K）。
+
+    klt=101（默认，日K，行为与历史版本逐字节一致）；5/15/30/60 = 分钟K
+    （f51 为 "YYYY-MM-DD HH:MM"，走新浪 CN_MarketDataService，A 股 only，
+    滚动窗口 1023 根按 beg/end 过滤）；klt=1 不支持；source=em 的分钟K 保留
+    给东财恢复后手动指定（101 出口东财 2026-10-22 起不可达）。
+    返回 {"secid","source","count","klines":[CSV...],"notes"}。
     """
     parse_secid(secid)
     source = (source or "auto").strip().lower()
-    if source not in ("auto", "em", "tx"):
-        raise ValueError("source 只能是 auto / em / tx")
+    if source not in ("auto", "em", "tx", "sina"):
+        raise ValueError("source 只能是 auto / em / tx / sina")
     if not fields or any(f not in EM_FIELDS for f in fields.split(",")):
         raise ValueError("fields 只能取 %s" % ",".join(EM_FIELDS))
+    try:
+        klt = int(klt or 101)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("klt 必须是整数") from exc
+    if klt not in (1, 5, 15, 30, 60, 101):
+        raise ValueError("klt 只支持 1/5/15/30/60（分钟）或 101（日K）")
+    errs: list[str] = []            # 分钟分支也会放进 notes，须先于分支初始化
     order = ("em", "tx") if source == "auto" else (source,)
-    errs: list[str] = []
+    if klt < 101:
+        if source == "tx":
+            raise ValueError("腾讯备源不支持分钟K（klt<101）")
+        if klt == 1:
+            raise ValueError("新浪无 1 分钟档（最细 5 分钟）；1 分钟K 东财侧仅保留"
+                             "最近交易日且 101 出口不可达，暂不支持")
+        if fields.split(",") != DEFAULT_FIELDS.split(","):
+            raise ValueError("分钟K 固定输出 f51..f57（日期时间,开,收,高,低,量,额），"
+                             "fields 请用默认值")
+        # 新浪分钟（A 股，滚动窗口）：101 出口东财 push2his 不可达（2026-10-22 实测），
+        # 腾讯备源无分钟能力——分钟 K 的可用源只有新浪。source=em 保留给「东财恢复后
+        # 手动指定」（klt 已透传，见 _em_kline），auto 直接走新浪不浪费时间。
+        if source == "em":
+            rows = _filter_rows_date(_em_kline(secid, days, fields, beg, end, klt=klt),
+                                     beg, end)
+            if not rows:
+                raise UpstreamError("东财分钟K窗口内无 %s~%s 数据" % (beg, end))
+            return {"secid": secid, "source": "em", "count": len(rows),
+                    "klines": rows, "notes": errs}
+        rows = _filter_rows_date(_sina_mkline(secid, klt, datalen=min(days, 1023)),
+                                 beg, end)
+        if not rows:
+            raise UpstreamError(
+                "新浪分钟K窗口内没有 %s~%s 的数据（窗口随周期：5分钟≈最近1个月/"
+                "15分钟≈3个月/30分钟≈半年/60分钟≈1年）" % (beg or "窗口起点", end or "今天"))
+        return {"secid": secid, "source": "sina", "count": len(rows),
+                "klines": rows, "notes": errs}
     for src in order:
         try:
-            rows = (_em_kline(secid, days, fields, beg, end) if src == "em"
+            rows = (_em_kline(secid, days, fields, beg, end, klt=klt) if src == "em"
                     else _tx_kline(secid, days, fields, beg, end))
             return {"secid": secid, "source": src, "count": len(rows),
                     "klines": rows, "notes": errs}
@@ -481,7 +589,10 @@ def quotes(symbols: list[str]) -> dict:
 #    传 `fltt=2` 会让字段语义变化，所以这里**刻意不传**，自己按 `f1` 缩放。
 
 EM_ULIST_URL = "https://push2.eastmoney.com/api/qt/ulist.np/get"
-_EM_GI_FIELDS = "f1,f2,f3,f4,f12,f13,f14"
+# f124 是行情时间戳（Unix 秒），实测日经 11-20 14:30、KOSPI 11-23 14:29:59
+# 都带得回来 —— 盘前对照必须用它识别「某地休市、报价停在上一交易日」。
+_EM_GI_FIELDS = "f1,f2,f3,f4,f12,f13,f14,f124"
+_CST = timezone(timedelta(hours=8))   # 显式东八区，别依赖容器/本机时区
 
 
 def _gi_price(f1, f2):
@@ -498,6 +609,20 @@ def _gi_ratio(v):
     """f3(涨跌幅) / f4(涨跌额) 都是 ×100 的整数。"""
     n = _num(str(v).replace(",", "") if v is not None else None)
     return None if n is None else n / 100.0
+
+
+def _gi_quote_time(v):
+    """f124 -> 带 +08:00 的 ISO 时间；缺字段/异常值返回 None（不编造）。"""
+    try:
+        ts = int(v)
+    except (TypeError, ValueError):
+        return None
+    if ts < 1_000_000_000:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, _CST).isoformat(timespec="seconds")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def global_index(secids: list[str]) -> dict:
@@ -549,7 +674,8 @@ def global_index(secids: list[str]) -> dict:
                       "name": str(row.get("f14") or "").strip() or code,
                       "price": _gi_price(row.get("f1"), row.get("f2")),
                       "pct": _gi_ratio(row.get("f3")),
-                      "change": _gi_ratio(row.get("f4"))}
+                      "change": _gi_ratio(row.get("f4")),
+                      "quote_time": _gi_quote_time(row.get("f124"))}
 
     if not got:
         raise UpstreamError("东财全球指数没有解析出任何一行（total=%s）"
