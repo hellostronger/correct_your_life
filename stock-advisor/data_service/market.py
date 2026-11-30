@@ -453,6 +453,8 @@ def _tencent_quotes(symbols: list[str]) -> dict[str, dict]:
             "low": _num(at(34)),
             "amount": amount,                  # 绝对元 / 港元
             "market_cap": _num(at(45)),
+            "pe": _num(at(39)),                # 市盈率 TTM，亏损为负（自选表盈利/PE 列）
+            "pb": _num(at(46)),                # 市净率（自选表「破净」列；<1 即破净）
             "ratio": _num(at(49)),             # 量比
             "updated_at": _fmt_quote_time(at(30)),
         }
@@ -502,36 +504,42 @@ _hk_cap_lock = threading.Lock()
 
 
 def _fill_hk_market_cap(result: dict[str, dict]) -> None:
-    """港股行情（新浪无市值）用腾讯 `hk{code}` 的 f45 补，按代码缓存 1 小时。"""
+    """港股行情（新浪无市值/PE）用腾讯 `hk{code}` 的 f45/f39 补，按代码缓存 1 小时。"""
     hk = [s for s, q in result.items()
-          if s.startswith("hk") and s[2:].isdigit() and q.get("name")
-          and q.get("market_cap") is None]
+          if s.startswith("hk") and s[2:].isdigit() and q.get("name")]
     if not hk:
         return
     now = time.time()
     with _hk_cap_lock:
         stale = [s for s in hk
                  if s not in _hk_cap_cache
-                 or now - _hk_cap_cache[s][1] >= _HK_CAP_TTL]
+                 or now - _hk_cap_cache[s][3] >= _HK_CAP_TTL]
         for s in hk:
             if s in _hk_cap_cache:
                 result[s]["market_cap"] = _hk_cap_cache[s][0]
+                result[s]["pe"] = _hk_cap_cache[s][1]
+                result[s]["pb"] = _hk_cap_cache[s][2]
     if not stale:
         return
-    caps: dict[str, float | None] = {}
+    extra: dict[str, tuple] = {}
     try:
         resp = _get(TX_QUOTE_URL + ",".join(stale), timeout=10)
         text = resp.content.decode("gbk", "ignore")
         for s in stale:
             m = re.search(rf'{re.escape(s)}="([^"]*)"', text)
             f = m.group(1).split("~") if m else []
-            caps[s] = _num(f[45]) if len(f) > 45 else None
+            cap = _num(f[45]) if len(f) > 45 else None
+            pe = _num(f[39]) if len(f) > 39 else None
+            pb = _num(f[46]) if len(f) > 46 else None
+            extra[s] = (cap, pe, pb)
     except Exception:                       # noqa: BLE001
         return
     with _hk_cap_lock:
-        for s, v in caps.items():
-            _hk_cap_cache[s] = (v, now)
-            result[s]["market_cap"] = v
+        for s, (cap, pe, pb) in extra.items():
+            _hk_cap_cache[s] = (cap, pe, pb, now)
+            result[s]["market_cap"] = cap
+            result[s]["pe"] = pe
+            result[s]["pb"] = pb
 
 
 def quotes(symbols: list[str]) -> dict:

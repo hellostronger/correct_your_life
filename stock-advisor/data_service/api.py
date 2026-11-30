@@ -298,6 +298,22 @@ def global_index(secids: str = Query(
         raise HTTPException(502, str(exc)) from exc
 
 
+@app.get("/dividend")
+def dividend(codes: str = Query(..., description="逗号分隔代码：A股6位/港股5位；其余明确 note 不编造")) -> dict:
+    """A股/港股滚动 12 个月每股股息（东财分红明细，进程缓存 24h）。
+
+    返回 {dividends: {code: {dps_ttm, last_ex_date, events, error?, note?}}, notes:[]}；
+    股息率 = dps_ttm/现价（调用方拿现价算）。美股无同源表，note 明示。
+    """
+    from . import dividend as D
+    lst = [s.strip() for s in str(codes or "").split(",") if s.strip()]
+    if not lst:
+        raise HTTPException(400, "codes 不能为空")
+    if len(lst) > 300:
+        raise HTTPException(400, "单次最多 300 个代码")
+    return {"dividends": D.dividend_yields(lst), "notes": []}
+
+
 @app.get("/intraday")
 def intraday(code: str = Query(..., description="600519 / 00100 / sh600519"),
              period: str = Query("m5"), count: int = Query(320, ge=1, le=1000)) -> dict:

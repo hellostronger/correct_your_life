@@ -305,5 +305,121 @@ M._get = lambda url, *, params=None, timeout=15, referer=None: FakeResp(
 r = M.kline("1.600519", days=5)
 chk(r["source"] == "em" and r["klines"][0].startswith("2026-10-21"), "日K 默认路径不变")
 
+
+# ---------- I. PE(f39) 解析 + 港股回填 pe + 分红明细（2026-11-28 自选基本面列） ----------
+M._hk_cap_cache.clear()
+_pe_tx = ('v_sh600519="%s";' % build_tencent(60, {
+    1: "贵州茅台", 3: "1472.36", 39: "22.40", 45: "18405.70", 46: "6.79"})
+    + 'v_hk00100="%s";' % build_tencent(50, {
+        1: "MINIMAX-W", 3: "110.1", 39: "-2.66"})
+    + 'v_usIXIC="%s";' % build_tencent(40, {
+        1: "纳斯达克", 3: "24129.5"})).encode("gbk")
+fake_pe = lambda url, *, params=None, timeout=15, referer=None: (
+    FakeResp(content=_pe_tx) if "qt.gtimg.cn" in url
+    else fake_get_q(url, params=params, timeout=timeout, referer=referer))
+M._get = fake_pe
+q_pe = M.quotes(["sh600519", "hk00100", "usIXIC"])
+chk(q_pe["quotes"]["sh600519"]["pe"] == 22.40, "A股 f39 = PE TTM")
+chk(q_pe["quotes"]["sh600519"]["pb"] == 6.79, "A股 f46 = PB（破净列数据源）")
+chk(q_pe["quotes"]["usIXIC"]["pe"] is None, "指数无 f39 → pe None（诚实）")
+chk(q_pe["quotes"]["hk00100"]["market_cap"] is None, "港股基础行情仍无市值")
+chk(q_pe["quotes"]["hk00100"]["pe"] == -2.66, "港股腾讯回填 f39 = PE（负=亏损）")
+
+M._hk_cap_cache.clear()
+_cap_pe_tx = ('v_hk00100="%s";' % build_tencent(50, {
+    1: "MINIMAX-W", 45: "780.5", 39: "-2.66", 46: "3.67"})).encode("gbk")
+fake_cap_pe = lambda url, *, params=None, timeout=15, referer=None: (
+    FakeResp(content=_cap_pe_tx) if "qt.gtimg.cn" in url
+    else fake_get_q(url, params=params, timeout=timeout, referer=referer))
+M._get = fake_cap_pe
+q3 = M.quotes(["hk00100"])
+chk(q3["quotes"]["hk00100"]["market_cap"] == 780.5 and q3["quotes"]["hk00100"]["pe"] == -2.66,
+    "港股回填同时带市值与 PE")
+chk(q3["quotes"]["hk00100"]["pb"] == 3.67, "港股回填 PB")
+chk(M._hk_cap_cache["hk00100"][3] > 0 and len(M._hk_cap_cache["hk00100"]) == 4,
+    "缓存四元组 (市值, PE, PB, ts)")
+
+# 分红明细：datacenter RPT_SHAREBONUS_DET → 滚动 12 月 DPS
+from data_service import dividend as DD
+_events = [
+    {"EX_DIVIDEND_DATE": "2026-06-26 00:00:00", "PRETAX_BONUS_RMB": 280.2423},
+    {"EX_DIVIDEND_DATE": "2025-12-19 00:00:00", "PRETAX_BONUS_RMB": 239.57},
+    {"EX_DIVIDEND_DATE": "2025-06-26 00:00:00", "PRETAX_BONUS_RMB": 276.73},   # 刚好出窗(≤365天窗按日期算)
+    {"EX_DIVIDEND_DATE": None, "PRETAX_BONUS_RMB": 999.0},                     # 未除权跳过
+    # 港股分支用：金额在 PLAN_EXPLAIN 文本里（HK 走 _fetch_events_hk）
+    {"EX_DIVIDEND_DATE": "2026-03-01 00:00:00", "PRETAX_BONUS_RMB": None,
+     "PLAN_EXPLAIN": "每股派港币5.3元"},
+    {"EX_DIVIDEND_DATE": "2026-09-01 00:00:00", "PRETAX_BONUS_RMB": None,
+     "PLAN_EXPLAIN": "每股送1股"},   # 非现金行：HK 解析不了 → 跳过（不编造）
+]
+DD._get = lambda url, *, params=None, timeout=12, referer=None: FakeResp(payload={
+    "result": {"data": _events, "count": 4}})
+DD._CACHE.clear()
+d1 = DD.trailing_dps("600519", today="2026-11-28")
+chk(d1["dps_ttm"] == round((280.2423 + 239.57) / 10, 6), "滚动12月 DPS = (280.2423+239.57)/10")
+chk(d1["last_ex_date"] == "2026-06-26" and d1["events"] == 2, "末次除权日与事件数")
+chk(d1["error"] is None, "成功无 error")
+d2 = DD.trailing_dps("000000", today="2026-11-28")   # 同 fake：窗口内无事件 → 0.0（真零分红）
+# _events 首条 2026-06-26 在窗内，换 code 也命中缓存外新拉——用未分红 fake 重打
+DD._get = lambda url, *, params=None, timeout=12, referer=None: FakeResp(
+    payload={"result": {"data": [], "count": 0}})
+DD._CACHE.clear()
+d3 = DD.trailing_dps("300999", today="2026-11-28")
+chk(d3["dps_ttm"] == 0.0 and d3["events"] == 0, "从未分红 → 0.0（不是 None）")
+DD._get = lambda url, *, params=None, timeout=12, referer=None: FakeResp(payload={"result": None})
+DD._CACHE.clear()
+d4 = DD.trailing_dps("300998", today="2026-11-28")
+chk(d4["dps_ttm"] is None and d4["error"], "上游失败 → None + error（不冒充 0）")
+DD._get = lambda url, *, params=None, timeout=12, referer=None: FakeResp(payload={
+    "result": {"data": _events, "count": 4}})          # 恢复正常 fake（d4 的坏 fake 不能残留）
+DD._CACHE.clear()
+# 港股真实 TTM 盈利（晶泰案例）：最新累计 − 上年同期 + 最近年报
+_main_rows = [
+    {"REPORT_DATE": "2026-06-30 00:00:00", "HOLDER_PROFIT": -251901000,
+     "HOLDER_PROFIT_SQ": 82795000, "EPS_TTM": -0.13, "CURRENCY": "HKD",
+     "OPERATE_INCOME": 393627000, "OPERATE_INCOME_YOY": -23.87,
+     "OPERATE_INCOME_QOQ": -15.38, "HOLDER_PROFIT_YOY": -404.25,
+     "HOLDER_PROFIT_QOQ": -270.47, "REPORT_TYPE": "中期分配"},
+    {"REPORT_DATE": "2025-12-31 00:00:00", "HOLDER_PROFIT": 123747000,
+     "HOLDER_PROFIT_SQ": -1516606000, "EPS_TTM": 0.08, "CURRENCY": "HKD",
+     "REPORT_TYPE": "年度分配"},
+]
+_main_fake = lambda url, *, params=None, timeout=12, referer=None: FakeResp(
+    payload={"result": {"data": _main_rows, "count": 2}})
+_saved_get = DD._get
+DD._get = _main_fake
+m02228 = DD._fetch_hk_main("02228")
+chk(m02228["ttm_profit"] == -210949000.0,
+    "晶泰 TTM 归母净利 = −2.52−0.83+1.24 = −2.11 亿（亏损）")
+chk(m02228["eps_ttm"] == -0.13 and m02228["report_date"] == "2026-06-30", "EPS_TTM/报告期透出")
+chk(m02228["error"] is None, "TTM 计算成功")
+chk(m02228["rev_yoy"] == -23.87 and m02228["np_yoy"] == -404.25
+    and m02228["rev_qoq"] == -15.38 and m02228["np_qoq"] == -270.47,
+    "港股主指标表自带同比/环比（零额外请求）")
+chk(m02228["cumulative"] is True, "港股口径标记为累计")
+chk(m02228["pb"] is None, "F10 无 PB_TTM → None（fake 未给）")
+DD._get = _saved_get
+
+# A股单季成长字段（东财 F10 DJD_*）
+_a_main = lambda url, *, params=None, timeout=12, referer=None: FakeResp(
+    payload={"result": {"data": [{
+        "REPORT_DATE": "2026-09-30 00:00:00", "REPORT_DATE_NAME": "三季报",
+        "DJD_TOI_YOY": 1.8179, "DJD_TOI_QOQ": -5.2,
+        "DJD_DPNP_YOY": -0.2465, "DJD_DPNP_QOQ": 12.3}], "count": 1}})
+DD._get = _a_main
+am = DD._fetch_a_main("600519")
+chk(am["rev_yoy"] == 1.8179 and am["rev_qoq"] == -5.2, "A股单季营收同比/环比")
+chk(am["np_yoy"] == -0.2465 and am["np_qoq"] == 12.3, "A股单季净利同比/环比")
+chk(am["report_type"] == "三季报", "报告期名透出")
+DD._get = _saved_get
+
+multi = DD.dividend_yields(["600519", "00100", "usIXIC"])
+chk(multi["usIXIC"].get("note"), "美股代码明确 note 不编造")
+chk(multi["00100"]["dps_ttm"] == 5.3, "港股 00100：每股派港币5.3元 → DPS=5.3（每股口径，不÷10）")
+chk(multi["00100"]["events"] == 1 and multi["00100"]["last_ex_date"] == "2026-03-01",
+    "港股事件数/末次除权日（每股送1股的行被跳过）")
+chk("600519" in multi and multi["600519"]["dps_ttm"] is not None, "A股代码正常进表")
+
+
 print("PASS=%d FAIL=%d" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

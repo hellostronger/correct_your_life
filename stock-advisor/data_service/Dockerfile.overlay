@@ -26,5 +26,10 @@
 #   docker compose up -d          # 不要加 --build
 #
 # ⚠️ 部署目录是**平铺拷贝**（没有 .git），改代码靠 scp 覆盖文件后重建叠层镜像。
-FROM sa-data-service:1.0.8
-COPY --chown=svc:svc api.py aggregate.py market.py rates.py sources.py __init__.py /app/data_service/
+#   1.0.10（2026-11-28）= 自选表基本面列：market.py 的 _tencent_quotes 解析
+#                        f39 = PE(TTM)（亏损为负，A/HK 美股通用）；_fill_hk_market_cap
+#                        扩展为市值+PE 双回填（缓存三元组）；新增 dividend.py
+#                        （A股滚动 12 月每股股息，东财分红明细，/dividend 端点，
+#                        datacenter-web 从 101 实测可达）；api.py 挂路由。
+FROM sa-data-service:1.0.9
+COPY --chown=svc:svc api.py aggregate.py market.py rates.py sources.py dividend.py __init__.py /app/data_service/
