@@ -17,7 +17,9 @@
 
 设计边界
 --------
-- 不建表（AGENTS.md §0），侧车 `data/account_anchors.json`，模块级锁 + tmp 原子写。
+- **2026-11-30 起生产落库**：`configure_db(get_conn)` 注入后读写全走
+  `sa_account_anchors`（单行 id=1）；显式传 path 或未注入 → 文件后端（离线测试）。
+  侧车降级为**历史备份 + 首次迁移源**（DB 空时才导入，防删后复活）。
 - 不 import app，纯标准库；金额一律折人民币（CNY）。
 - **未录入 = None**，绝不默认成 0 冒充真实数据；`compute` 对未录入项返回 None。
 - 只存当前值（单条记录），不是流水；历史出入金在 `broker_cash` 侧车里。
@@ -49,6 +51,88 @@ def _r(v):
     return round(_f(v), 2)
 
 
+# ---------------- 存储：DB 后端（生产） / 文件后端（离线、备份） ----------------
+# 2026-11-30 用户要求「资金流水/持仓锚点/锚定配置落 101 数据库」。
+# 单条记录 → 单行表（id=1 约束）；DDL 由 app.init_db 拼接执行（幂等）。
+
+DDL = """
+-- 账户真实锚点落库（2026-11-30）：单行 id=1
+CREATE TABLE IF NOT EXISTS sa_account_anchors (
+  id SMALLINT PRIMARY KEY,
+  cash_cny NUMERIC(18,2),
+  reference_pnl_cny NUMERIC(18,2),
+  asof_date DATE,
+  system_pnl_snapshot_cny NUMERIC(18,2),
+  note TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT sa_account_anchors_single_row CHECK (id = 1)
+);
+"""
+
+_DB_FACTORY = None      # 由 app 启动时注入；None = 纯文件后端（离线测试）
+
+
+def configure_db(conn_factory) -> None:
+    """注入生产 DB 连接工厂（无参、返回 psycopg2 连接）。不注入即保持文件后端。"""
+    global _DB_FACTORY
+    _DB_FACTORY = conn_factory
+
+
+def db_enabled(path=None) -> bool:
+    """显式传 path 一律走文件；未传 path 且已注入工厂才走 DB。"""
+    return path is None and _DB_FACTORY is not None
+
+
+def _db_load() -> dict:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT cash_cny, reference_pnl_cny, asof_date, "
+                    "system_pnl_snapshot_cny, note, updated_at "
+                    "FROM sa_account_anchors WHERE id = 1")
+        row = cur.fetchone()
+    if not row:
+        return empty()
+    out = empty()
+    out["cash_cny"] = None if row[0] is None else float(row[0])
+    out["reference_pnl_cny"] = None if row[1] is None else float(row[1])
+    out["asof_date"] = str(row[2])[:10] if row[2] else None
+    out["system_pnl_snapshot_cny"] = None if row[3] is None else float(row[3])
+    out["note"] = str(row[4] or "")
+    out["updated_at"] = row[5].isoformat(timespec="seconds") if row[5] else None
+    return out
+
+
+def _db_save(data: dict) -> None:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sa_account_anchors "
+            " (id, cash_cny, reference_pnl_cny, asof_date, system_pnl_snapshot_cny, note) "
+            " VALUES (1, %s, %s, %s, %s, %s) "
+            " ON CONFLICT (id) DO UPDATE SET "
+            " cash_cny=EXCLUDED.cash_cny, reference_pnl_cny=EXCLUDED.reference_pnl_cny,"
+            " asof_date=EXCLUDED.asof_date,"
+            " system_pnl_snapshot_cny=EXCLUDED.system_pnl_snapshot_cny,"
+            " note=EXCLUDED.note, updated_at=now()",
+            (data.get("cash_cny"), data.get("reference_pnl_cny"),
+             data.get("asof_date"), data.get("system_pnl_snapshot_cny"),
+             data.get("note") or ""))
+
+
+def migrate_file_to_db(path=None) -> tuple[int, int]:
+    """把侧车锚点导入 DB（**只在库为空时**，防用户清空后复活）。返回 (新增, 已存在)。"""
+    if _DB_FACTORY is None:
+        return (0, 0)
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM sa_account_anchors")
+        existing = int(cur.fetchone()[0])
+    if existing:
+        return (0, existing)
+    src = load_store(Path(path) if path else DEFAULT_STORE)
+    if src.get("error") or (src.get("cash_cny") is None and src.get("reference_pnl_cny") is None):
+        return (0, 0)
+    _db_save(src)
+    return (1, 0)
+
+
 def empty() -> dict:
     return {"version": STORE_VERSION, "cash_cny": None,
             "reference_pnl_cny": None, "note": "", "updated_at": None,
@@ -65,6 +149,8 @@ def empty() -> dict:
 
 
 def load_store(path=None) -> dict:
+    if db_enabled(path):
+        return _db_load()          # DB 故障直接抛，绝不静默当「未录入」
     p = Path(path) if path else DEFAULT_STORE
     if not p.exists():
         return empty()
@@ -131,6 +217,9 @@ def save(cash_cny, reference_pnl_cny, note: str = "", asof_date: str | None = No
                  "asof_date": d or None,
                  "system_pnl_snapshot_cny": snap if (cash is not None or ref is not None) else None,
                  "updated_at": datetime.now().isoformat(timespec="seconds")})
+    if db_enabled(path):
+        _db_save(data)
+        return data
     with _LOCK:
         _write(data, path)
     return data
@@ -138,8 +227,19 @@ def save(cash_cny, reference_pnl_cny, note: str = "", asof_date: str | None = No
 
 def status(path=None) -> dict:
     p = Path(path) if path else DEFAULT_STORE
+    if db_enabled(path):
+        try:
+            d = _db_load()
+            return {"backend": "postgres", "table": "sa_account_anchors",
+                    "file": str(p), "exists": p.exists(),
+                    "set": d.get("cash_cny") is not None or d.get("reference_pnl_cny") is not None,
+                    "error": None}
+        except Exception as exc:       # noqa: BLE001
+            return {"backend": "postgres", "table": "sa_account_anchors",
+                    "file": str(p), "exists": p.exists(), "set": False,
+                    "error": f"锚点库读取失败: {exc}"}
     d = load_store(path)
-    return {"file": str(p), "exists": p.exists(),
+    return {"backend": "file", "file": str(p), "exists": p.exists(),
             "set": d.get("cash_cny") is not None or d.get("reference_pnl_cny") is not None,
             "error": d.get("error")}
 

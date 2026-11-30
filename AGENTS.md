@@ -4,6 +4,48 @@
 
 ---
 
+### 🗄 侧车落库：持仓锚点 / 银证转账 / 锚定配置 → 101 PostgreSQL（2026-11-30，用户要求）
+
+用户原话「含你的资金流水/持仓锚点/锚定配置 这些应该落101数据库，改造一下项目」。
+照 **trade_snapshot 双后端模板**（2026-11-23 先例）改造三处侧车，**文件后端保留**为
+历史备份 + 离线测试隔离。
+
+| 模块 | 表 | 结构要点 |
+|---|---|---|
+| `account_anchors.py` | `sa_account_anchors` | 单行 id=1 + CHECK 约束；cash/ref/asof/snapshot 四列 |
+| `broker_cash.py` | `sa_broker_cash_flows` | 每笔一行；`flow_date` 用**无时区 TIMESTAMP**（服务器 Etc/UTC，timestamptz 会把 14:30 当 UTC 解释 ±8h 漂移）；(flow_date) 索引 |
+| `watch_anchor.py` | `sa_watch_anchor_targets` / `sa_watch_anchor_bindings` | 每实体一行 + **payload JSONB**（与快照同思路），规整逻辑复用 `_loose_*`；(target_id) 索引 |
+
+**统一模式（三模块一致，勿各写一套）**：`DDL` 常量 → `configure_db(get_conn)` 注入 →
+`db_enabled(path)`（**显式传 path 一律走文件**——既有离线测试零改动）→ 读 `load_store`
+分流、写在各 CRUD 末尾分支（`_db_upsert_*` vs `_write`）→ `migrate_file_to_db()`
+**只在库空时导入**（防删除后复活）→ `status()` 带 `backend` 字段。
+
+**app.py 接线**：init_db 的 DDL 拼接循环追加三个 `_mod.DDL`（逐个 try 容错）；启动
+`_BOOTSTRAP` 后对三个模块 `configure_db(get_conn)` + `migrate_file_to_db()`，**任一失败
+`configure_db(None)` 回退文件后端不阻断启动**（与快照一致）。
+
+**真机验证**：重启迁移 `[持仓锚点] 1 / [银证转账] 61 / [锚定配置] 3`；三方对账
+**DB = 侧车 = API 逐字一致**（锚点 cash 21003.13 / ref −541800 / asof 2026-11-14 /
+snap −621859.83；流水 61 笔 2025-01-16~2026-11-13；targets 1 + bindings 2、computed 2）；
+二次重启 `新增 0 跳过 1/61/3`（幂等、不回灌）；写路径实测：PUT 锚点原值 → DB
+`updated_at` 变新而**侧车 mtime 不变**（写真走 DB）、POST 流水 → DB 62 → DELETE 回 61
+（自检行零残留）。
+
+**测试**：新增 `watch_sidecar_db_test.py` **54/54**（FakeCur 模拟 psycopg2：三模块
+分流/upsert/级联/迁移防复活/ensure_defaults 幂等/显式 path 走文件 + app 接线断言）；
+回归 account_anchors 70/70、broker_cash 83/83、watch_anchor 230/230、daily_pnl 88/88、
+trade_snapshot 133/133、daily_assets 84/84、watch_fluct 122/122、两块 render 全过。
+
+**坑**：① 🔴 流水 `DELETE` 端点是 **query 参数** `DELETE /api/cash-flows?id=`，不是
+路径 `/{id}`——按 REST 直觉写成路径会 404（自检时撞到，测试行差点残留，已按正确
+端点删除并核对 61 笔/零残留）；② 长 heredoc 在 Git Bash 被截断（补丁脚本写文件执行
+才可靠）；③ render test 抽取段**包含真实 perfNodes 定义**（函数声明覆盖注入参数），
+colspan 断言要从 `app.perfNodes().length` 取运行时值，硬编码列数必假失败；
+④ 侧车文件**保留未改名**（备份随时可查，DB 为准）。
+
+---
+
 ### 💰 自选「破净」列：PB<1 判定（2026-11-30，用户「自选多家一列是否破净」，data_service 1.0.14）
 
 | 组件 | 要点 |

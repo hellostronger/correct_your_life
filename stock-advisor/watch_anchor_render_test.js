@@ -172,20 +172,25 @@ async function confirmDlg(msg, opt) { return confirmResult; }
 const toastOk = m => toasts.push(['ok', m]);
 const toastErr = m => toasts.push(['err', m]);
 
+// 2026-11-30：ancDetailShell 的 colspan 随政策节点数动态（28 + perfNodes().length）。
+// ⚠️ 抽取段里包含真实 perfNodes 定义（函数声明会覆盖注入参数），所以断言时从
+// app 里取运行时的节点数，不硬编码列数。
 const factory = new Function(
   '$', 'document', 'esc', 'cls', 'signed', 'fmt', 'fmtPx', 'api', 'jsonPost',
   'jsonDelete_', 'formDlg', 'confirmDlg', 'toastOk', 'toastErr',
   code + '\n;return { ancDetailShell, ancBoxHtml, ancPaint, loadWatchAnchor, ancToggle,'
-      + ' ancUnbind, anchorBindDlg, anchorTargetsDlg, _ancOpen,'
+      + ' ancUnbind, anchorBindDlg, anchorTargetsDlg, _ancOpen, perfNodes,'
       + ' get _anchorData(){return _anchorData}, set _anchorData(v){_anchorData=v} };');
 const app = factory($, document, esc, cls, signed, fmt, fmtPx, api, jsonPost,
   jsonDelete_, formDlg, confirmDlg, toastOk, toastErr);
 
 (async () => {
-  // ---- 1) 展开子行模板：colspan 与主表 19 列一致、带 data-anc ----
+  // ---- 1) 展开子行模板：colspan 随列数动态、带 data-anc ----
   const shell = app.ancDetailShell('02513');
   assert(shell.includes('class="anc-detail"') && shell.includes('data-anc="02513"'), '子行带 data-anc');
-  assert(shell.includes('colspan="19"'), '子行 colspan=19（与自选表列数一致）');
+  const nNodes = app.perfNodes().length;      // stub 无 localStorage → 默认节点列表
+  assert(shell.includes(`colspan="${28 + nNodes}"`),
+    `子行 colspan=${28 + nNodes}（28 固定列 + ${nNodes} 默认政策节点，随列表动态）`);
   assert(shell.includes('data-anc-box="02513"') && shell.includes('加载中'), '占位块 + 加载中文案');
 
   // ---- 2) 未绑定引导 ----

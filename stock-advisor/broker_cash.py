@@ -64,9 +64,104 @@ def is_hk(currency: str) -> bool:
     return str(currency).upper() == "HKD"
 
 
+# ---------------- 存储：DB 后端（生产） / 文件后端（离线、备份） ----------------
+# 2026-11-30 用户要求「资金流水落 101 数据库」。每笔一行；date 存**无时区
+# TIMESTAMP**（纯 wall clock，读写逐字一致——服务器是 Etc/UTC，timestamptz
+# 会把 14:30 当 UTC 解释导致 ±8 小时漂移）。
+# DDL 由 app.init_db 拼接执行（幂等）。
+
+DDL = """
+-- 银证转账流水落库（2026-11-30）：每笔一行
+CREATE TABLE IF NOT EXISTS sa_broker_cash_flows (
+  id TEXT PRIMARY KEY,
+  flow_date TIMESTAMP NOT NULL,
+  side TEXT NOT NULL,
+  amount NUMERIC(18,2) NOT NULL,
+  currency TEXT NOT NULL,
+  account TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS sa_broker_cash_flows_date_idx
+  ON sa_broker_cash_flows (flow_date);
+"""
+
+_DB_FACTORY = None      # 由 app 启动时注入；None = 纯文件后端（离线测试）
+
+
+def configure_db(conn_factory) -> None:
+    """注入生产 DB 连接工厂（无参、返回 psycopg2 连接）。不注入即保持文件后端。"""
+    global _DB_FACTORY
+    _DB_FACTORY = conn_factory
+
+
+def db_enabled(path=None) -> bool:
+    """显式传 path 一律走文件；未传 path 且已注入工厂才走 DB。"""
+    return path is None and _DB_FACTORY is not None
+
+
+def _row_to_flow(r) -> dict:
+    """DB 行 → 与侧车逐字一致的 flow dict（date 字符串、amount 两位小数）。"""
+    d = r[1]
+    return {"id": r[0], "date": d.strftime("%Y-%m-%d %H:%M:%S") if hasattr(d, "strftime") else str(d),
+            "side": r[2], "amount": float(r[3]), "currency": r[4],
+            "account": r[5] or "", "note": r[6] or "",
+            "created_at": r[7].isoformat(timespec="seconds") if r[7] else None,
+            **({"updated_at": r[8].isoformat(timespec="seconds")} if r[8] else {})}
+
+
+_FLOW_COLS = ("id, flow_date, side, amount, currency, account, note, created_at, updated_at")
+
+
+def _db_rows() -> list[dict]:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(f"SELECT {_FLOW_COLS} FROM sa_broker_cash_flows")
+        return [_row_to_flow(r) for r in cur.fetchall()]
+
+
+def _db_upsert_flow(flow: dict) -> None:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sa_broker_cash_flows "
+            " (id, flow_date, side, amount, currency, account, note, updated_at) "
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+            " ON CONFLICT (id) DO UPDATE SET "
+            " flow_date=EXCLUDED.flow_date, side=EXCLUDED.side, amount=EXCLUDED.amount,"
+            " currency=EXCLUDED.currency, account=EXCLUDED.account, note=EXCLUDED.note,"
+            " updated_at=EXCLUDED.updated_at",
+            (flow["id"], flow.get("date"), flow.get("side"), flow.get("amount"),
+             flow.get("currency"), flow.get("account") or "", flow.get("note") or "",
+             flow.get("updated_at")))
+
+
+def migrate_file_to_db(path=None) -> tuple[int, int]:
+    """把侧车流水导入 DB（**只在库为空时**，防删除后复活）。返回 (新增, 已存在)。"""
+    if _DB_FACTORY is None:
+        return (0, 0)
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM sa_broker_cash_flows")
+        existing = int(cur.fetchone()[0])
+    if existing:
+        return (0, existing)
+    flows = [f for f in _load_file(Path(path) if path else DEFAULT_STORE).get("flows", [])
+             if isinstance(f, dict) and f.get("id")]
+    added = 0
+    for f in flows:
+        _db_upsert_flow(f)
+        added += 1
+    return (added, 0)
+
+
 def load_store(path=None) -> dict:
-    """读侧车；不存在/损坏都返回空库，损坏时带 error（不静默当成功）。"""
-    p = Path(path) if path else DEFAULT_STORE
+    """生产（已注入 DB）读库；显式 path 或未注入时读文件。DB 故障直接抛。"""
+    if db_enabled(path):
+        return {"version": STORE_VERSION, "flows": _db_rows(), "backend": "postgres"}
+    return _load_file(Path(path) if path else DEFAULT_STORE)
+
+
+def _load_file(p: Path) -> dict:
+    """读文件后端；不存在/损坏都返回空库，损坏时带 error（不静默当成功）。"""
     empty = {"version": STORE_VERSION, "flows": []}
     if not p.exists():
         return empty
@@ -103,8 +198,19 @@ def list_flows(path=None, start: str | None = None, end: str | None = None) -> l
 
 def store_status(path=None) -> dict:
     p = Path(path) if path else DEFAULT_STORE
+    if db_enabled(path):
+        try:
+            with _DB_FACTORY() as conn, conn.cursor() as cur:
+                cur.execute("SELECT count(*) FROM sa_broker_cash_flows")
+                n = int(cur.fetchone()[0])
+            return {"backend": "postgres", "table": "sa_broker_cash_flows",
+                    "file": str(p), "exists": p.exists(), "count": n, "error": None}
+        except Exception as exc:       # noqa: BLE001
+            return {"backend": "postgres", "table": "sa_broker_cash_flows",
+                    "file": str(p), "exists": p.exists(), "count": 0,
+                    "error": f"转账库读取失败: {exc}"}
     data = load_store(path)
-    return {"file": str(p), "exists": p.exists(),
+    return {"backend": "file", "file": str(p), "exists": p.exists(),
             "count": len(data.get("flows", [])), "error": data.get("error")}
 
 
@@ -163,6 +269,9 @@ def add_flow(date: str, side: str, amount, currency: str,
     norm = _norm_flow_fields(date, side, amount, currency, note, account)
     flow = {"id": uuid.uuid4().hex[:12], **norm,
             "created_at": datetime.now().isoformat(timespec="seconds")}
+    if db_enabled(path):
+        _db_upsert_flow(flow)
+        return flow
     with _LOCK:
         data = load_store(path)
         data.setdefault("flows", []).append(flow)
@@ -193,11 +302,18 @@ def update_flow(flow_id: str, changes: dict, path=None) -> dict | None:
                                  merged["currency"], merged["note"], merged["account"])
         hit.update(norm)
         hit["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        if db_enabled(path):
+            _db_upsert_flow(hit)
+            return dict(hit)
         _write_store(data, path)
         return dict(hit)
 
 
 def delete_flow(flow_id: str, path=None) -> bool:
+    if db_enabled(path):
+        with _DB_FACTORY() as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM sa_broker_cash_flows WHERE id = %s", (flow_id,))
+            return cur.rowcount > 0
     with _LOCK:
         data = load_store(path)
         before = len(data.get("flows", []))
@@ -242,7 +358,12 @@ def migrate_note_times(path=None) -> dict:
             f["date"] = f"{d} {hh:02d}:{m.group(2)}:{m.group(3) or '00'}"
             changed += 1
         if changed:
-            _write_store(data, path)
+            if db_enabled(path):
+                for f in data.get("flows", []):
+                    if isinstance(f, dict) and f.get("id"):
+                        _db_upsert_flow(f)
+            else:
+                _write_store(data, path)
         return {"changed": changed, "already_ts": skipped,
                 "no_time_in_note": kept, "total": len(data.get("flows", []))}
 

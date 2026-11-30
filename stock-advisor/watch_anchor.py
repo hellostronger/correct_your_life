@@ -136,8 +136,124 @@ def _prefill_store() -> dict:
                  "updated_at": now}]}
 
 
+# ---------------- 存储：DB 后端（生产） / 文件后端（离线、备份） ----------------
+# 2026-11-30 用户要求「锚定配置落 101 数据库」。每个实体一行 + payload JSONB
+# （与 trade_snapshot 同款思路）：DB 可按 id/code 增删查，规整逻辑完全复用
+# _loose_*（读侧宽容，老数据不炸）。DDL 由 app.init_db 拼接执行（幂等）。
+# 读走 load_store（自动分流），写只在末尾分支 _write / _db_upsert_*。
+
+DDL = """
+-- 锚定对标配置落库（2026-11-30）：目标 + 绑定各一行/实体
+CREATE TABLE IF NOT EXISTS sa_watch_anchor_targets (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  ticker TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sa_watch_anchor_bindings (
+  code TEXT PRIMARY KEY,
+  target_id TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sa_watch_anchor_bindings_target_idx
+  ON sa_watch_anchor_bindings (target_id);
+"""
+
+_DB_FACTORY = None      # 由 app 启动时注入；None = 纯文件后端（离线测试）
+
+
+def configure_db(conn_factory) -> None:
+    """注入生产 DB 连接工厂（无参、返回 psycopg2 连接）。不注入即保持文件后端。"""
+    global _DB_FACTORY
+    _DB_FACTORY = conn_factory
+
+
+def db_enabled(path=None) -> bool:
+    """显式传 path 一律走文件；未传 path 且已注入工厂才走 DB。"""
+    return path is None and _DB_FACTORY is not None
+
+
+def _payload(v):
+    return dict(v) if isinstance(v, dict) else json.loads(v)
+
+
+def _db_load() -> dict:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT payload FROM sa_watch_anchor_targets")
+        targets = [_loose_target(_payload(r[0])) for r in cur.fetchall()]
+        cur.execute("SELECT payload FROM sa_watch_anchor_bindings")
+        bindings = [_loose_binding(_payload(r[0])) for r in cur.fetchall()]
+    out = empty()
+    out["targets"] = targets
+    out["bindings"] = bindings
+    return out
+
+
+def _db_upsert_target(item: dict) -> None:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sa_watch_anchor_targets (id, name, ticker, payload) "
+            " VALUES (%s, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
+            " name=EXCLUDED.name, ticker=EXCLUDED.ticker,"
+            " payload=EXCLUDED.payload, updated_at=now()",
+            (item["id"], item.get("name") or "", item.get("ticker") or "",
+             json.dumps(item, ensure_ascii=False)))
+
+
+def _db_upsert_binding(item: dict) -> None:
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO sa_watch_anchor_bindings (code, target_id, payload) "
+            " VALUES (%s, %s, %s) ON CONFLICT (code) DO UPDATE SET "
+            " target_id=EXCLUDED.target_id, payload=EXCLUDED.payload, updated_at=now()",
+            (item["code"], item.get("target_id") or "",
+             json.dumps(item, ensure_ascii=False)))
+
+
+def migrate_file_to_db(path=None) -> tuple[int, int]:
+    """把侧车配置导入 DB（**只在两表都为空时**，防删除后复活）。返回 (新增, 已存在)。"""
+    if _DB_FACTORY is None:
+        return (0, 0)
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM sa_watch_anchor_targets")
+        nt = int(cur.fetchone()[0])
+        cur.execute("SELECT count(*) FROM sa_watch_anchor_bindings")
+        nb = int(cur.fetchone()[0])
+    if nt or nb:
+        return (0, nt + nb)
+    src = load_store(Path(path) if path else DEFAULT_STORE)
+    if src.get("error"):
+        return (0, 0)
+    added = 0
+    for item in src.get("targets") or []:
+        if item.get("id"):
+            _db_upsert_target(item)
+            added += 1
+    for item in src.get("bindings") or []:
+        if item.get("code"):
+            _db_upsert_binding(item)
+            added += 1
+    return (added, 0)
+
+
 def ensure_defaults(path=None) -> bool:
     """首次使用时写入预填种子（文件已存在则不动，幂等）。返回是否新建。"""
+    if db_enabled(path):
+        with _DB_FACTORY() as conn, conn.cursor() as cur:
+            cur.execute("SELECT count(*) FROM sa_watch_anchor_targets")
+            nt = int(cur.fetchone()[0])
+            cur.execute("SELECT count(*) FROM sa_watch_anchor_bindings")
+            nb = int(cur.fetchone()[0])
+        if nt or nb:
+            return False
+        seed = _prefill_store()
+        for item in seed["targets"]:
+            _db_upsert_target(item)
+        for item in seed["bindings"]:
+            _db_upsert_binding(item)
+        return True
     p = Path(path) if path else DEFAULT_STORE
     if p.exists():
         return False
@@ -151,6 +267,8 @@ def ensure_defaults(path=None) -> bool:
 # ---------------- 侧车读写 ----------------
 
 def load_store(path=None) -> dict:
+    if db_enabled(path):
+        return _db_load()          # DB 故障直接抛，绝不静默当空配置
     p = Path(path) if path else DEFAULT_STORE
     if not p.exists():
         return empty()
@@ -179,6 +297,8 @@ def _write(data: dict, path=None) -> None:
 
 def _load_writable(path=None) -> dict:
     """写入前先读：文件损坏时拒绝写入（静默覆盖会销毁用户手填的财务数据）。"""
+    if db_enabled(path):
+        return load_store(path)     # DB 无「文件损坏」分支
     store = load_store(path)
     if store.get("error"):
         raise ValueError(store["error"] + "；未执行写入，请先修复该文件")
@@ -388,7 +508,10 @@ def save_target(tid="", name="", ticker="", currency="USD", mcap_manual=None,
         rows.append(item)
         store["targets"] = rows
         store["updated_at"] = item["updated_at"]
-        _write(store, path)
+        if db_enabled(path):
+            _db_upsert_target(item)
+        else:
+            _write(store, path)
     return item
 
 
@@ -404,7 +527,13 @@ def delete_target(tid: str, path=None) -> dict:
         unbound = [b["code"] for b in store["bindings"] if b.get("target_id") == tid]
         store["bindings"] = [b for b in store["bindings"] if b.get("target_id") != tid]
         store["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _write(store, path)
+        if db_enabled(path):
+            with _DB_FACTORY() as conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM sa_watch_anchor_bindings WHERE target_id = %s",
+                            (tid,))
+                cur.execute("DELETE FROM sa_watch_anchor_targets WHERE id = %s", (tid,))
+        else:
+            _write(store, path)
     return {"ok": True, "removed": tid, "unbound": unbound}
 
 
@@ -465,7 +594,10 @@ def save_binding(code, target_id, arr=None, arr_ccy="CNY", profit=None,
         rows.append(item)
         store["bindings"] = rows
         store["updated_at"] = item["updated_at"]
-        _write(store, path)
+        if db_enabled(path):
+            _db_upsert_binding(item)
+        else:
+            _write(store, path)
     return item
 
 
@@ -480,14 +612,28 @@ def delete_binding(code: str, path=None) -> dict:
         if len(store["bindings"]) == before:
             raise ValueError(f"{c} 没有锚定绑定")
         store["updated_at"] = datetime.now().isoformat(timespec="seconds")
-        _write(store, path)
+        if db_enabled(path):
+            with _DB_FACTORY() as conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM sa_watch_anchor_bindings WHERE code = %s", (c,))
+        else:
+            _write(store, path)
     return {"ok": True, "removed": c}
 
 
 def status(path=None) -> dict:
     p = Path(path) if path else DEFAULT_STORE
+    if db_enabled(path):
+        try:
+            d = _db_load()
+            return {"backend": "postgres", "file": str(p), "exists": p.exists(),
+                    "targets": len(d.get("targets") or []),
+                    "bindings": len(d.get("bindings") or []), "error": None}
+        except Exception as exc:       # noqa: BLE001
+            return {"backend": "postgres", "file": str(p), "exists": p.exists(),
+                    "targets": 0, "bindings": 0,
+                    "error": f"锚定配置库读取失败: {exc}"}
     d = load_store(path)
-    return {"file": str(p), "exists": p.exists(),
+    return {"backend": "file", "file": str(p), "exists": p.exists(),
             "targets": len(d.get("targets") or []),
             "bindings": len(d.get("bindings") or []),
             "error": d.get("error")}

@@ -775,6 +775,16 @@ def init_db():
         ddl += trade_snapshot.DDL
     except Exception as exc:
         print(f"[init_db] 快照落库 DDL 跳过: {exc}", flush=True)
+    # 侧车落库（2026-11-30 用户要求「资金流水/持仓锚点/锚定配置落 101 数据库」）：
+    # sa_account_anchors(单行) + sa_broker_cash_flows(每笔) +
+    # sa_watch_anchor_targets/bindings；各模块自带 DDL（幂等）。
+    for _mod_name, _mod in (("持仓锚点", account_anchors),
+                            ("银证转账", broker_cash),
+                            ("锚定配置", watch_anchor)):
+        try:
+            ddl += _mod.DDL
+        except Exception as exc:
+            print(f"[init_db] {_mod_name}落库 DDL 跳过: {exc}", flush=True)
     last_exc: Exception | None = None
     _conn_fail = 0  # 连接级失败计数（跨语句累计；连接级熔断判定见下方循环）
     # 旧版 sa_strategies 是「按股票建行」的，列结构与现在完全不同，
@@ -13522,6 +13532,22 @@ if _BOOTSTRAP:
     except Exception as exc:
         trade_snapshot.configure_db(None)
         print(f"[snapshot] 落库初始化失败，保持文件后端: {exc}", flush=True)
+
+# 侧车落库（2026-11-30 用户要求「资金流水/持仓锚点/锚定配置落 101 数据库」）：
+# 与快照同款——DDL 建好后注入 DB 工厂，侧车只在库空时导入（只插不覆盖，
+# 避免用户删除后又被侧车「复活」）；DB 不可用则退回文件后端，不阻断启动。
+if _BOOTSTRAP:
+    for _mod_name, _mod, _tbl in (
+            ("持仓锚点", account_anchors, "sa_account_anchors"),
+            ("银证转账", broker_cash, "sa_broker_cash_flows"),
+            ("锚定配置", watch_anchor, "sa_watch_anchor_targets/bindings")):
+        try:
+            _mod.configure_db(get_conn)
+            _a, _b = _mod.migrate_file_to_db()
+            print(f"[{_mod_name}] 存储=postgres/{_tbl} 迁移新增 {_a} 跳过 {_b}", flush=True)
+        except Exception as exc:
+            _mod.configure_db(None)
+            print(f"[{_mod_name}] 落库初始化失败，保持文件后端: {exc}", flush=True)
 
 # 币圈白名单/行情表（幂等 DDL + 8 只种子合约，ON CONFLICT DO NOTHING）
 if _BOOTSTRAP:
