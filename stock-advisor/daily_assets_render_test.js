@@ -22,7 +22,9 @@ function $(id) {
   if (!els[id]) els[id] = {
     textContent: '', innerHTML: '', value: '', clientWidth: 900,
     parentElement: { clientWidth: 900 }, style: {},
-    getContext: () => ctx, classList: { toggle() {}, add() {}, remove() {} }
+    getContext: () => ctx, classList: { toggle() {}, add() {}, remove() {} },
+    addEventListener() {}, removeEventListener() {},
+    getBoundingClientRect: () => ({ left: 0, width: 900 })
   };
   return els[id];
 }

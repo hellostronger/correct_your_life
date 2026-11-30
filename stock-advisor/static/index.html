@@ -819,12 +819,32 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <div class="row" style="justify-content:flex-end;gap:8px;align-items:center;margin-bottom:6px;flex-wrap:wrap">
         <span class="muted" style="font-size:11.5px">🧭 锚定对标：点行内 🧭 展开估值对比（ARR/P-ARR/P-E，以锚定目标为标准算应涨跌）</span>
         <button class="btn sm" onclick="anchorTargetsDlg()">🧭 锚定目标</button>
+        <span class="muted" style="font-size:11.5px;margin-left:8px">涨幅基准日</span>
+        <input id="perf-d1" type="date" style="width:130px" onchange="perfParamsChanged()" title="「今年以来」列的基准日（默认当年 1 月 1 日 = 较上年末收盘）">
+        <button class="btn sm" onclick="perfNodesDlg()" title="编辑政策节点对比列（924行情/关税冲击/降两融…），每行「名称|日期」">⚡ 政策日</button>
+        <span class="muted" style="font-size:11.5px;margin-left:8px">定投</span>
+        <select id="perf-freq" style="width:86px" onchange="perfParamsChanged()" title="定投频率：每周/每月取第一个交易日收盘价买入">
+          <option value="daily">每交易日</option>
+          <option value="weekly">每周</option>
+          <option value="monthly">每月</option>
+        </select>
+        <input id="perf-dca" type="number" min="1" step="1" style="width:64px" onchange="perfParamsChanged()" title="每次定投股数（默认 100）">
       </div>
       <div class="table-scroll watch-scroll">
       <table>
         <thead><tr>
           <th style="width:26px"><input type="checkbox" id="wf-sel-all" onchange="wfToggleAll(this.checked)" title="全选（区间波动对比）"></th>
           <th>代码</th><th>名称</th><th>现价</th><th>涨跌幅</th>
+          <th id="perf-th-d1" title="现价较基准日收盘的涨跌幅（基准日见上方输入框，默认当年年初）">今年以来</th>
+          <!-- 政策节点对比列（924/关税/降两融…）由 perfSyncHead() 按 _perfNodes 动态注入在此处 -->
+          <th title="现价较一年前同日收盘的涨跌幅（52周涨幅）；上市不足一年显示 —">股价同比</th>
+          <th title="现价距今年内最高价（前复权）的差距，负数=回撤幅度">距今年高点</th>
+          <th title="自基准日1（=「今年以来」列的基准日，可设置）起按所选频率（每交易日/每周/每月第一个交易日）收盘定投，每次股数见上方输入框；未计佣金。悬停看次数/股数/投入/现值">定投收益</th>
+          <th title="按 PE TTM 符号判定：TTM 净利>0 = 盈利，<0 = 亏损；缺数据显示 —">盈利</th>
+          <th title="滚动 12 个月每股股息 ÷ 现价（东财分红明细，A股/港股有源；美股暂无免费源显示 —）；未计税">股息率</th>
+          <th title="市盈率 TTM（腾讯 f39，负值=亏损）；美股/指数无数据显示 —">PE(TTM)</th>
+          <th title="最新报告期营收/归母净利的同比与环比：A股为单季度口径（东财F10 DJD），港股为累计口径；悬停看明细">增长</th>
+          <th title="市净率 PB（股价/每股净资产）：PB<1 = 破净（股价低于净资产）；PB<0 = 负净资产（资不抵债）。A股=腾讯f46，港股=东财F10 PB_TTM">破净</th>
           <th title="5日均线（前复权收盘）">MA5</th><th title="10日均线">MA10</th>
           <th title="20日均线">MA20</th><th title="30日均线">MA30</th><th title="60日均线">MA60</th>
           <th>今开</th><th>最高</th><th>最低</th><th>成交额</th><th>总市值</th><th>量能</th><th>行情时间</th><th>备注 / 搜索词</th><th></th>
@@ -1206,19 +1226,31 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <div class="row" style="justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
         <b style="font-size:13px">每日总资产（折人民币）</b>
         <div class="row" style="gap:6px;align-items:center">
+          <button class="btn sm" id="da-tab-month" onclick="setDaView('month')">📅 月视图</button>
+          <button class="btn sm" id="da-tab-intraday" onclick="setDaView('intraday')">⏱ 日内</button>
           <input id="da-month" type="month" style="width:150px" onchange="loadDailyAssets()">
-          <button class="btn sm" onclick="loadDailyAssets()">刷新</button>
+          <input id="ia-date" type="date" style="width:150px;display:none" onchange="loadIntradayAssets()">
+          <button class="btn sm" onclick="daReload()">刷新</button>
         </div>
       </div>
       <div id="da-summary" class="muted" style="margin:6px 0 2px">加载中…</div>
       <canvas id="daily-assets-cv" class="chart" height="240"
               aria-label="每日账户真实总资产折线图"></canvas>
+      <canvas id="intraday-assets-cv" class="chart" height="240" style="display:none"
+              aria-label="日内总资产变化折线图"></canvas>
       <div id="da-notes" class="muted" style="font-size:11.5px;margin-top:4px"></div>
-      <div class="tbl-scroll" style="max-height:240px;margin-top:8px">
+      <div class="tbl-scroll" id="da-month-tbl" style="max-height:240px;margin-top:8px">
         <table class="hold-table">
           <thead><tr><th>日期</th><th>持仓市值(¥)</th><th>真实现金(¥)</th>
             <th>总资产(¥)</th><th>日变化(¥)</th></tr></thead>
           <tbody id="da-body"></tbody>
+        </table>
+      </div>
+      <div class="tbl-scroll" id="da-intraday-tbl" style="display:none;max-height:240px;margin-top:8px">
+        <table class="hold-table">
+          <thead><tr><th>时间</th><th>持仓市值(¥)</th><th>真实现金(¥)</th>
+            <th>总资产(¥)</th><th>较昨收(¥)</th></tr></thead>
+          <tbody id="ia-body"></tbody>
         </table>
       </div>
     </div>
@@ -8714,6 +8746,16 @@ async function loadWatch() {
         <td>${i.code}</td><td>${q.name || i.name || ''}</td>
         <td class="${cls(q.price)}">${fmtPx(q.price)}</td>
         <td class="${cls(q.change_pct)}">${typeof q.change_pct === 'number' ? signed(q.change_pct) + '%' : '—'}</td>
+        <td class="perf-cell" data-k="chg1"><span class="muted">…</span></td>
+        ${perfNodes().map((n, i) => `<td class="perf-cell perf-node-cell" data-ni="${i}"><span class="muted">…</span></td>`).join('')}
+        <td class="perf-cell" data-k="yoy"><span class="muted">…</span></td>
+        <td class="perf-cell" data-k="gap"><span class="muted">…</span></td>
+        <td class="perf-cell" data-k="dca_ret"><span class="muted">…</span></td>
+        <td class="fund-cell" data-k="profit"><span class="muted">…</span></td>
+        <td class="fund-cell" data-k="div"><span class="muted">…</span></td>
+        <td class="fund-cell" data-k="pe"><span class="muted">…</span></td>
+        <td class="fund-cell" data-k="growth"><span class="muted">…</span></td>
+        <td class="fund-cell" data-k="pb"><span class="muted">…</span></td>
         <td class="ma-cell" data-n="5"><span class="muted">…</span></td>
         <td class="ma-cell" data-n="10"><span class="muted">…</span></td>
         <td class="ma-cell" data-n="20"><span class="muted">…</span></td>
@@ -8737,6 +8779,8 @@ async function loadWatch() {
     loadMarketVolume();  // 量能与行情并行取，回来后回填 .vol-cell
     loadWatchMA();       // 均线列异步回填（_da_kline 30 分钟缓存，第二次秒回）
     loadWatchAnchor();   // 锚定对标：按钮徽标 + 展开行内容异步回填
+    loadWatchPerf();     // 区间涨幅三列异步回填（深历史日K 30 分钟缓存）
+    loadWatchFundamental();  // 基本面三列异步回填（盈利/股息率/PE）
   } catch (e) { toastErr('加载自选失败: ' + e.message); }
 }
 
@@ -8775,7 +8819,8 @@ const _ancOpen = new Set();
 let _anchorData = null;
 
 function ancDetailShell(code) {
-  return `<tr class="anc-detail" data-anc="${code}"><td colspan="19">
+  // 列数动态：28 固定列（含增长/破净/股价同比） + 政策节点数（chg2 固定列已泛化为节点列表）
+  return `<tr class="anc-detail" data-anc="${code}"><td colspan="${28 + perfNodes().length}">
     <div class="anc-box" data-anc-box="${code}"><span class="muted">锚定对标加载中…</span></div></td></tr>`;
 }
 const ancMul = v => (typeof v === 'number' ? v.toFixed(2) + 'x' : '—');
@@ -9090,6 +9135,200 @@ async function anchorTargetsDlg() {
     toastOk('锚定目标已保存');
     _anchorData = null; await loadWatchAnchor();
   } catch (e) { toastErr('保存失败: ' + e.message); }
+}
+// ---- 自选表区间涨幅列（2026-11-28）：今年以来 / 政策节点对比 / 距今年最高点 / 定投 ----
+// 2026-11-29 用户要求：924 是政策性救市节点，把重要政策日加入对比 →
+// 「基准日2」泛化为**可编辑的政策节点列表**（⚡ 政策日弹窗，localStorage 持久化）。
+// 节点列与定投频率/股数均可设置；基准价=≤基准日收盘（周末回看）；
+// 区间最高=基准日起最高价（前复权 f54）；现价优先实时 quote。异步回填，同均线列模式。
+const PERF_NODES_DEFAULT = [
+  { label: '924行情', date: '2024-09-24' },       // 降准降息+互换便利+回购增持再贷款组合拳
+  { label: '25关税冲击', date: '2025-04-07' },     // 对等关税落地首个交易日
+  { label: '25日内瓦缓和', date: '2025-05-12' },   // 中美日内瓦联合声明
+  { label: '26降两融', date: '2026-01-19' },       // 融资保证金 100%→80% 实施日
+  { label: '26政治局4月', date: '2026-04-28' },    // 政治局会议（政策边际变化）
+  { label: '26政治局7月', date: '2026-07-30' },    // Q2 增速跌出目标，加大逆周期调节
+  { label: '26稳市组合', date: '2026-11-23' },     // 两融完善+降费一揽子（11-22 发布后首个交易日）
+];
+function perfNodes() {
+  try {
+    const raw = localStorage.getItem('perf-nodes');
+    if (!raw) return PERF_NODES_DEFAULT;
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr) || !arr.length) return PERF_NODES_DEFAULT;
+    return arr.slice(0, 10).map(n => ({ label: String(n.label || '').slice(0, 12), date: String(n.date || '') }));
+  } catch (e) { return PERF_NODES_DEFAULT; }
+}
+function perfD1() { return localStorage.getItem('perf-d1') || `${new Date().getFullYear()}-01-01`; }
+function perfFreq() { return localStorage.getItem('perf-freq') || 'daily'; }
+function perfDca() { return parseInt(localStorage.getItem('perf-dca') || '100', 10) || 100; }
+function perfSyncHead() {
+  // 政策节点列表变化 → 同步 thead（插在「今年以来」th 之后），并刷新镜像表头
+  const d1th = $('perf-th-d1');
+  if (!d1th) return;
+  d1th.parentElement.querySelectorAll('.perf-node-th').forEach(th => th.remove());
+  const nodes = perfNodes();
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const th = document.createElement('th');
+    th.className = 'perf-node-th';
+    th.title = `现价较 ${nodes[i].date} 收盘的涨跌幅（政策节点，⚡ 政策日 可编辑）`;
+    th.textContent = nodes[i].label || `节点${i + 1}`;
+    d1th.insertAdjacentElement('afterend', th);
+  }
+  if (typeof syncWatchMirror === 'function') syncWatchMirror();   // 镜像表头同步列数
+}
+function perfInitDates() {
+  const a = $('perf-d1'), fq = $('perf-freq'), dn = $('perf-dca');
+  if (a) a.value = perfD1();
+  if (fq) fq.value = perfFreq();
+  if (dn) dn.value = perfDca();
+  perfSyncHead();
+}
+function perfParamsChanged() {
+  const a = $('perf-d1'), fq = $('perf-freq'), dn = $('perf-dca');
+  if (a) localStorage.setItem('perf-d1', a.value || '');
+  if (fq) localStorage.setItem('perf-freq', fq.value || 'daily');
+  if (dn) localStorage.setItem('perf-dca', String(parseInt(dn.value, 10) > 0 ? parseInt(dn.value, 10) : 100));
+  document.querySelectorAll('.perf-cell').forEach(td => { td.innerHTML = '<span class="muted">…</span>'; td.title = ''; });
+  perfInitDates();
+  loadWatchPerf();
+}
+async function perfNodesDlg() {
+  const cur = perfNodes();
+  const vals = await formDlg('⚡ 政策节点对比列', [
+    { key: 'lines', label: '每行「名称|日期」', type: 'textarea',
+      value: cur.map(n => `${n.label}|${n.date}`).join('\n'),
+      hint: '示例：924行情|2024-09-24（政策救市组合拳）、25关税冲击|2025-04-07、26降两融|2026-01-19。最多 10 个，清空恢复默认' },
+  ], { wide: true });
+  if (!vals) return;
+  const nodes = [];
+  for (const line of (vals.lines || '').split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    const m = s.split('|');
+    if (m.length < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(m[1].trim())) {
+      toastErr(`格式不对：${s}（应为 名称|YYYY-MM-DD）`);
+      return;
+    }
+    nodes.push({ label: m[0].trim().slice(0, 12), date: m[1].trim() });
+  }
+  if (nodes.length > 10) { toastErr('政策节点最多 10 个'); return; }
+  if (!nodes.length) {
+    localStorage.removeItem('perf-nodes');
+  } else {
+    localStorage.setItem('perf-nodes', JSON.stringify(nodes));
+  }
+  perfInitDates();
+  loadWatch();      // 行模板的节点占位格数量随列表变化 → 全表重渲染（低频操作）
+}
+function perfTip(k, p) {
+  if (!p) return '';
+  if (k === 'yoy') {
+    return p.yoy_date ? `一年前 ${p.yoy_date} 收盘 ${fmt(p.yoy_px)}，现价较其 ${signed(p.yoy)}%` : '';
+  }
+  if (k === 'gap') {
+    return p.high != null ? `年内最高 ${fmt(p.high)}（${p.high_date || ''}），现价距其 ${signed(p.gap)}%` : '';
+  }
+  if (k === 'dca_ret') {
+    if (p.dca_ret == null) return '';
+    const ccy = p.currency ? ' ' + p.currency : '';
+    const cad = p.dca_freq === 'weekly' ? '每周第一个交易日'
+      : (p.dca_freq === 'monthly' ? '每月第一个交易日' : '每个交易日');
+    return `自 ${p.dca_start || p.chg1_date || ''} 起按${cad}收盘定投 ${fmt(p.dca_per)} 股：${p.dca_days} 次，累计 ${fmt(p.dca_shares)} 股，` +
+      `投入 ${fmt(p.dca_cost)}${ccy} → 现值 ${fmt(p.dca_value)}${ccy}，收益率 ${signed(p.dca_ret)}%（未计佣金）`;
+  }
+  if (k.startsWith && k.startsWith('node:')) {
+    const i = +k.slice(5), n = (p.nodes || [])[i];
+    if (!n) return '';
+    return n.base_date ? `${n.label}：基准 ${n.base_date} 收盘 ${fmt(n.base_px)}，现价较其 ${signed(n.chg)}%` : `${n.label}：无基准数据`;
+  }
+  return '';
+}
+async function loadWatchPerf() {
+  perfInitDates();
+  try {
+    const q = await api('/api/watchlist-perf?d1=' + encodeURIComponent(perfD1()) +
+      '&nodes=' + encodeURIComponent(JSON.stringify(perfNodes())) +
+      '&freq=' + encodeURIComponent(perfFreq()) + '&dca=' + perfDca());
+    const perf = (q && q.perf) || {};
+    document.querySelectorAll('#watch-body tr[data-code]').forEach(tr => {
+      const p = perf[tr.dataset.code];
+      tr.querySelectorAll('.perf-cell:not(.perf-node-cell)').forEach(td => {
+        const k = td.dataset.k;
+        const v = p ? p[k] : null;
+        if (v == null) { td.innerHTML = '<span class="muted">—</span>'; td.title = ''; return; }
+        if (k === 'gap' && p.high != null) {
+          // 百分比下方挂具体最高价与日期（用户要求；年已隐含在列名「今年」里，日期只显月-日）
+          td.innerHTML = `<span class="${cls(v)}">${signed(v)}%</span>` +
+            `<div class="faint" style="font-size:10.5px;line-height:1.25;margin-top:1px">${fmt(p.high)}<br>${(p.high_date || '').slice(5)}</div>`;
+        } else {
+          td.innerHTML = `<span class="${cls(v)}">${signed(v)}%</span>`;
+        }
+        td.title = perfTip(k, p);
+      });
+      // 政策节点列（data-ni 索引 → p.nodes[i]）
+      tr.querySelectorAll('.perf-node-cell').forEach(td => {
+        const i = +td.dataset.ni, n = p ? (p.nodes || [])[i] : null;
+        if (!n || n.chg == null) { td.innerHTML = '<span class="muted">—</span>'; td.title = ''; return; }
+        td.innerHTML = `<span class="${cls(n.chg)}">${signed(n.chg)}%</span>`;
+        td.title = perfTip('node:' + i, p);
+      });
+    });
+  } catch (e) { /* 涨幅列失败不影响主表展示（列留 …） */ }
+}
+// ---- 自选股基本面列（2026-11-28）：盈利 / 股息率 / PE(TTM)，异步回填 ----
+// PE=行情 f39（腾讯 TTM）；盈利=PE 符号；股息率=东财分红明细滚动12月 DPS÷现价
+// （A股/港股有源，美股明确 — 不编造）。数据源 /api/watchlist-fundamental。
+async function loadWatchFundamental() {
+  try {
+    const q = await api('/api/watchlist-fundamental');
+    const fund = (q && q.fund) || {};
+    document.querySelectorAll('#watch-body tr[data-code]').forEach(tr => {
+      const f = fund[tr.dataset.code];
+      tr.querySelectorAll('.fund-cell').forEach(td => {
+        const k = td.dataset.k;
+        // growth 列没有同名端点字段：有任一同比即视为有数据（防判空门短路）
+        const v = f ? (k === 'div' ? f.div_yield
+          : (k === 'growth' ? (f.rev_yoy != null ? f.rev_yoy : f.np_yoy) : f[k])) : null;
+        if (v == null) { td.innerHTML = '<span class="muted">—</span>'; td.title = f?.note || ''; return; }
+        if (k === 'profit') {
+          td.innerHTML = `<span class="${f.profit_ok ? 'up' : 'down'}">${f.profit_ok ? '✓盈利' : '✗亏损'}</span>`;
+          td.title = f.ttm_profit != null
+            ? `TTM 归母净利 ${fmt(f.ttm_profit)} ${f.ttm_ccy || ''}（${f.report_date || ''} 期）→ ${f.profit_ok ? '盈利' : '亏损'}`
+            : `PE TTM ${f.pe} ${f.profit_ok ? '> 0 → 盈利' : '< 0 → 亏损'}`;
+        } else if (k === 'pb') {
+          const pb = f.pb;
+          if (f.negative_equity) {
+            td.innerHTML = '<span class="down" title="净资产为负（资不抵债）">负净资产</span>';
+            td.title = `PB ${fmt(pb)} < 0：净资产为负，资不抵债（不是普通破净）`;
+          } else if (f.below_bv) {
+            // 破净本身不带方向色（不是涨跌），加粗+徽标样式提示即可
+            td.innerHTML = `<b>${fmt(pb)}</b> <span class="badge" style="background:#fff4e5;color:#b45309">破净</span>`;
+            td.title = `PB ${fmt(pb)} < 1：股价低于每股净资产（破净）`;
+          } else {
+            td.innerHTML = `<span class="muted">${fmt(pb)}</span>`;
+            td.title = `PB ${fmt(pb)} ≥ 1：未破净`;
+          }
+        } else if (k === 'growth') {
+          const ry = f.rev_yoy, ny = f.np_yoy;
+          if (ry == null && ny == null) { td.innerHTML = '<span class="muted">—</span>'; td.title = f.note || ''; return; }
+          const qk = f.cumulative ? '累计口径' : '单季口径';
+          td.innerHTML = `<div>营收 <span class="${cls(ry)}">${ry == null ? '—' : signed(ry) + '%'}</span></div>` +
+            `<div>净利 <span class="${cls(ny)}">${ny == null ? '—' : signed(ny) + '%'}</span></div>`;
+          td.title = `${f.report_date || ''} ${f.report_type || ''}（${qk}，东财F10）：` +
+            `营收同比 ${ry == null ? '—' : signed(ry) + '%'} / 环比 ${f.rev_qoq == null ? '—' : signed(f.rev_qoq) + '%'}；` +
+            `归母净利同比 ${ny == null ? '—' : signed(ny) + '%'} / 环比 ${f.np_qoq == null ? '—' : signed(f.np_qoq) + '%'}`;
+        } else if (k === 'div') {
+          td.innerHTML = `<span>${fmt(v)}%</span>`;
+          td.title = `滚动12个月每股股息 ${fmt(f.dps_ttm)}${f.currency ? ' ' + f.currency : ''}` +
+            (f.last_ex_date ? `（末次除权 ${f.last_ex_date}）` : '') + ' ÷ 现价；未计税';
+        } else {
+          td.innerHTML = `<span class="${v < 0 ? 'down' : ''}">${fmt(v)}</span>`;
+          td.title = v < 0 ? 'PE 为负 = TTM 亏损' : '市盈率 TTM';
+        }
+      });
+    });
+  } catch (e) { /* 基本面列失败不影响主表展示（列留 …） */ }
 }
 // 自选股灌进 datalist：记一笔/新增持仓时直接下拉选，免手敲代码
 function fillWatchlistDatalist(items) {
@@ -9590,6 +9829,69 @@ function daCurMonth() {
   return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0');
 }
 
+// ---- 折线悬浮：十字线 + 数值气泡（2026-11-28）。月视图/日内两张图共用，
+// 各 canvas 在重绘时把数据与坐标闭包挂到 el._daHover/el._daTip，绑定一次。 ----
+function _daNum(v) {
+  return (Number(v) || 0).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+}
+function _daHoverLeave(ev) {
+  const el = ev.currentTarget || ev.target;
+  if (el._daHover && el._daHover.redraw) el._daHover.redraw();
+}
+function _daHoverMove(ev) {
+  const el = ev.currentTarget || ev.target;
+  const st = el._daHover;
+  if (!st || !st.vals || !st.vals.length) return;
+  const rect = el.getBoundingClientRect();
+  const mx = ev.clientX - rect.left;
+  const M = st.meta, iw = M.W - M.padL - M.padR, n = st.vals.length;
+  let i = Math.round((mx - M.padL) / (iw || 1) * (n - 1));
+  if (!isFinite(i) || i < 0 || i >= n || mx < M.padL - 8 || mx > M.W - M.padR + 8) {
+    st.redraw(); return;
+  }
+  st.redraw();                       // 重画干净底图，再叠十字线与气泡
+  const ctx = el.getContext('2d');
+  const css = getComputedStyle(document.documentElement);
+  const accent = css.getPropertyValue('--accent').trim() || '#2f62f4';
+  const text = css.getPropertyValue('--text').trim() || '#131a26';
+  const card = css.getPropertyValue('--card').trim() || '#fff';
+  const up = css.getPropertyValue('--up').trim() || '#d92d2d';
+  const down = css.getPropertyValue('--down').trim() || '#0f9d58';
+  const x = M.X(i), y = M.Y(st.vals[i]);
+  ctx.save();
+  ctx.strokeStyle = text; ctx.globalAlpha = 0.35; ctx.setLineDash([3, 3]);
+  ctx.beginPath(); ctx.moveTo(x, M.padT); ctx.lineTo(x, M.H - M.padB); ctx.stroke();
+  ctx.setLineDash([]); ctx.globalAlpha = 1;
+  ctx.fillStyle = accent; ctx.beginPath();
+  ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = card; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.stroke();
+  const lines = (el._daTip && el._daTip(i)) || [];
+  if (lines.length) {
+    ctx.font = '11px system-ui, sans-serif';
+    let w = 0;
+    lines.forEach(([l, v]) => {
+      w = Math.max(w, ctx.measureText(String(l)).width + ctx.measureText(String(v)).width);
+    });
+    const bw = Math.ceil(w) + 20, bh = lines.length * 15 + 9;
+    let bx = x + 12;
+    if (bx + bw > M.W - 4) bx = x - bw - 12;
+    const by = Math.min(Math.max(y - bh / 2, M.padT + 2), M.H - M.padB - bh - 2);
+    ctx.globalAlpha = 0.96; ctx.fillStyle = card;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.globalAlpha = 1; ctx.strokeStyle = accent; ctx.lineWidth = 1;
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+    lines.forEach(([l, v, c], k) => {
+      ctx.fillStyle = text; ctx.fillText(String(l), bx + 9, by + 6 + k * 15);
+      ctx.fillStyle = c || text;
+      ctx.fillText(String(v), bx + 9 + ctx.measureText(String(l)).width + 6,
+                   by + 6 + k * 15);
+    });
+  }
+  ctx.restore();
+}
+
 async function loadDailyAssets() {
   const mEl = $('da-month');
   if (mEl && !mEl.value) mEl.value = daCurMonth();
@@ -9611,6 +9913,7 @@ function drawDailyAssetsCurve(rows, peakDate) {
   const grid = css.getPropertyValue('--border').trim() || '#e3e7ee';
   const text = css.getPropertyValue('--text-3').trim() || '#8b95a7';
   const up = css.getPropertyValue('--up').trim() || '#d92d2d';
+  const down = css.getPropertyValue('--down').trim() || '#0f9d58';
   const dpr = window.devicePixelRatio || 1;
   const W = Math.max(320, el.clientWidth || el.parentElement.clientWidth || 900);
   const H = 240;
@@ -9656,6 +9959,24 @@ function drawDailyAssetsCurve(rows, peakDate) {
     ctx.fillText('峰值 ' + (vals[pi] / 10000).toFixed(2) + '万',
                  X(pi) + (right ? -8 : 8), Y(vals[pi]) - 6);
   }
+  // 悬浮钩子：数据随每次重绘刷新；绑定一次（2026-11-28）
+  el._daHover = { rows, vals, peakDate,
+    meta: { padL, padR, padT, padB, W, H, X, Y },
+    redraw: () => drawDailyAssetsCurve(rows, peakDate) };
+  el._daTip = (i) => {
+    const r = rows[i] || {}, chg = r.day_change_cny;
+    return [['日期', r.date],
+            ['总资产', '¥' + _daNum(r.total_cny)],
+            ['持仓市值', '¥' + _daNum(r.holdings_mv_cny)],
+            ['真实现金', '¥' + _daNum(r.cash_cny)],
+            ['日变化', chg == null ? '—' : signed(chg),
+             chg == null ? null : (chg >= 0 ? up : down)]];
+  };
+  if (!el._daHoverBound) {
+    el._daHoverBound = true;
+    el.addEventListener('mousemove', _daHoverMove);
+    el.addEventListener('mouseleave', _daHoverLeave);
+  }
 }
 
 function renderDailyAssets(q) {
@@ -9676,7 +9997,8 @@ function renderDailyAssets(q) {
   $('da-body').innerHTML = rows.slice().reverse().map(r => {
     const isPeak = r.date === peak.date;
     return `<tr${isPeak ? ' style="background:var(--accent-soft)"' : ''}>`
-      + `<td>${esc(r.date)}${isPeak ? ' <b>峰值</b>' : ''}</td>`
+      + `<td style="cursor:pointer" title="查看该日日内总资产变化"`
+      + ` onclick="setDaView('intraday','${esc(r.date)}')">${esc(r.date)}${isPeak ? ' <b>峰值</b>' : ''}</td>`
       + `<td>${num(r.holdings_mv_cny)}</td><td>${num(r.cash_cny)}</td>`
       + `<td><b>${num(r.total_cny)}</b></td>`
       + `<td class="${cls(r.day_change_cny)}">${r.day_change_cny == null ? '—' : signed(r.day_change_cny)}</td>`
@@ -9687,6 +10009,184 @@ function renderDailyAssets(q) {
   if (chk.diff_cny != null) extra += `今日与账户真实总资产差 ¥${num(chk.diff_cny)}；`;
   if ((q.negative_cash_days || []).length) extra += `${q.negative_cash_days.length} 天回溯现金为负（见下方说明）；`;
   $('da-notes').textContent = extra + (q.notes || []).join('；');
+}
+
+// ---- 日内总资产变化（2026-11-28）：同一卡片双视图。今天=分时1分钟（A+HK），
+// 历史=5分钟K（A股新浪、港股东财直连 best-effort）。盘中成交按时刻精确分段。
+let _daView = 'month';
+let _iaTimer = null;
+
+function iaToday() {
+  const d = new Date();
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')
+       + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function setDaView(v, date) {
+  _daView = (v === 'intraday') ? 'intraday' : 'month';
+  const m = _daView === 'month';
+  $('da-month').style.display = m ? '' : 'none';
+  $('ia-date').style.display = m ? 'none' : '';
+  $('daily-assets-cv').style.display = m ? '' : 'none';
+  $('intraday-assets-cv').style.display = m ? 'none' : '';
+  $('da-month-tbl').style.display = m ? '' : 'none';
+  $('da-intraday-tbl').style.display = m ? 'none' : '';
+  const on = 'background:var(--accent);color:#fff';
+  $('da-tab-month').style.cssText = m ? on : '';
+  $('da-tab-intraday').style.cssText = m ? '' : on;
+  if (_iaTimer) { clearInterval(_iaTimer); _iaTimer = null; }
+  if (m) {
+    loadDailyAssets();
+  } else {
+    if (date) $('ia-date').value = date;
+    loadIntradayAssets();
+    _iaTimer = setInterval(() => {
+      if ($('tab-holdings') && $('tab-holdings').style.display === 'none') return;
+      loadIntradayAssets();
+    }, 60000);
+  }
+}
+
+function daReload() {
+  if (_daView === 'month') loadDailyAssets(); else loadIntradayAssets();
+}
+
+async function loadIntradayAssets(date) {
+  const dEl = $('ia-date');
+  if (date) dEl.value = date;
+  if (dEl && !dEl.value) dEl.value = iaToday();
+  const d = (dEl && dEl.value) || iaToday();
+  $('da-summary').textContent = '日内计算中…（历史日期首次需取分钟K并落库，约数秒）';
+  try {
+    const q = await api('/api/intraday-assets?date=' + encodeURIComponent(d));
+    renderIntradayAssets(q);
+  } catch (e) {
+    $('da-summary').textContent = '日内加载失败：' + (e.message || e);
+  }
+}
+
+function renderIntradayAssets(q) {
+  const box = $('da-summary');
+  const num = v => (Number(v) || 0).toLocaleString('zh-CN', {maximumFractionDigits: 2});
+  if (!q || !q.ready) {
+    box.textContent = '日内暂无数据：' + ((q && q.error) || '该日期没有分时/分钟价格');
+    $('ia-body').innerHTML = '';
+    drawIntradayCurve([], null, null);
+    $('da-notes').textContent = (q && (q.notes || []).join('；')) || '';
+    return;
+  }
+  const pts = q.points || [];
+  const last = pts.length ? pts[pts.length - 1] : null;
+  let head = `${esc(q.date)} 日内（${esc(q.source || '')}，${pts.length} 点）`
+    + `　较昨收 <b class="${cls(q.change_vs_prev_close_cny)}">`
+    + `${q.change_vs_prev_close_cny == null ? '—' : signed(q.change_vs_prev_close_cny)}</b>`
+    + `　较开盘 <b class="${cls(q.change_vs_open_cny)}">${signed(q.change_vs_open_cny)}</b>`
+    + `　日内高 ¥${num((q.peak || {}).total_cny)} / 低 ¥${num((q.lowest || {}).total_cny)}`;
+  if (q.is_today && last) head += `　最新 ${esc(last.t)}`
+    + (q.stale_min != null ? `（${q.stale_min} 分钟前）` : '');
+  box.innerHTML = head;
+  drawIntradayCurve(pts, q.prev_close_total_cny,
+                    q.change_vs_prev_close_cny != null ? last : null);
+  // 表格：最多 40 行，从最新往回采样
+  const step = Math.max(1, Math.ceil(pts.length / 40));
+  const rows = [];
+  for (let i = pts.length - 1; i >= 0; i -= step) rows.push(pts[i]);
+  $('ia-body').innerHTML = rows.map(p => {
+    const chg = (q.prev_close_total_cny == null || p.total_cny == null)
+      ? null : p.total_cny - q.prev_close_total_cny;
+    return `<tr><td>${esc(p.t)}</td><td>${num(p.mv_cny)}</td>`
+      + `<td>${num(p.cash_cny)}</td><td><b>${num(p.total_cny)}</b></td>`
+      + `<td class="${cls(chg)}">${chg == null ? '—' : signed(chg)}</td></tr>`;
+  }).join('');
+  let extra = `汇率 ${q.fx}（${esc(q.fx_source || '')}）；费用未计入；`;
+  if ((q.missing_codes || []).length) extra += `缺价票剔除：${esc(q.missing_codes.join('、'))}；`;
+  $('da-notes').textContent = extra + (q.notes || []).join('；');
+}
+
+function drawIntradayCurve(points, prevClose, lastPt) {
+  const el = $('intraday-assets-cv');
+  if (!el) return;
+  const css = getComputedStyle(document.documentElement);
+  const accent = css.getPropertyValue('--accent').trim() || '#2f62f4';
+  const grid = css.getPropertyValue('--border').trim() || '#e3e7ee';
+  const text = css.getPropertyValue('--text-3').trim() || '#8b95a7';
+  const up = css.getPropertyValue('--up').trim() || '#d92d2d';
+  const down = css.getPropertyValue('--down').trim() || '#1a9e5c';
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(320, el.clientWidth || el.parentElement.clientWidth || 900);
+  const H = 240;
+  el.width = Math.round(W * dpr); el.height = Math.round(H * dpr);
+  el.style.height = H + 'px';
+  const ctx = el.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  if (!points || !points.length) return;
+  const padL = 62, padR = 16, padT = 14, padB = 26;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const vals = points.map(p => Number(p.total_cny) || 0);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (prevClose != null && isFinite(prevClose)) {
+    lo = Math.min(lo, prevClose); hi = Math.max(hi, prevClose);
+  }
+  const m = (hi - lo) * 0.08 || Math.max(1, hi * 0.01);
+  const yLo = lo - m, yHi = hi + m;
+  const X = i => padL + (points.length < 2 ? iw / 2 : (i / (points.length - 1)) * iw);
+  const Y = v => padT + ih - ((v - yLo) / (yHi - yLo)) * ih;
+  ctx.font = '10px system-ui, sans-serif'; ctx.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const v = yLo + (yHi - yLo) * i / 4, y = Y(v);
+    ctx.strokeStyle = grid; ctx.beginPath();
+    ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = text; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+    ctx.fillText((v / 10000).toFixed(1) + '万', padL - 6, y);
+  }
+  if (prevClose != null && isFinite(prevClose) && prevClose >= yLo && prevClose <= yHi) {
+    ctx.setLineDash([4, 3]); ctx.strokeStyle = text; ctx.beginPath();
+    ctx.moveTo(padL, Y(prevClose)); ctx.lineTo(W - padR, Y(prevClose)); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = text; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+    ctx.fillText('昨收 ' + (prevClose / 10000).toFixed(2) + '万', padL + 4, Y(prevClose) - 3);
+  }
+  ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0]));
+  vals.forEach((v, i) => ctx.lineTo(X(i), Y(v)));
+  ctx.lineTo(X(vals.length - 1), padT + ih); ctx.lineTo(X(0), padT + ih); ctx.closePath();
+  ctx.globalAlpha = 0.10; ctx.fillStyle = accent; ctx.fill(); ctx.globalAlpha = 1;
+  ctx.strokeStyle = accent; ctx.lineWidth = 2; ctx.beginPath();
+  vals.forEach((v, i) => { const x = X(i), y = Y(v); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+  ctx.stroke();
+  ctx.fillStyle = text; ctx.textBaseline = 'top'; ctx.textAlign = 'center';
+  const step = Math.max(1, Math.ceil(points.length / 6));
+  points.forEach((p, i) => {
+    if (i % step === 0 || i === points.length - 1) ctx.fillText(p.t.slice(0, 5), X(i), H - padB + 6);
+  });
+  // 末点涨跌点：较昨收 红=涨 绿=跌（A股口径）
+  if (lastPt) {
+    const chg = lastPt.total_cny - prevClose;
+    ctx.fillStyle = (prevClose == null) ? accent
+      : (chg >= 0 ? up : down);
+    ctx.beginPath();
+    ctx.arc(X(vals.length - 1), Y(vals[vals.length - 1]), 4, 0, Math.PI * 2); ctx.fill();
+  }
+  // 悬浮钩子：数据随每次重绘刷新；绑定一次（2026-11-28）
+  el._daHover = { points, vals,
+    meta: { padL, padR, padT, padB, W, H, X, Y },
+    redraw: () => drawIntradayCurve(points, prevClose, lastPt) };
+  el._daTip = (i) => {
+    const p = points[i] || {};
+    const chg = (prevClose == null || p.total_cny == null)
+      ? null : p.total_cny - prevClose;
+    return [['时间', p.t],
+            ['总资产', '¥' + _daNum(p.total_cny)],
+            ['持仓市值', '¥' + _daNum(p.mv_cny)],
+            ['真实现金', '¥' + _daNum(p.cash_cny)],
+            ['较昨收', chg == null ? '—' : signed(chg),
+             chg == null ? null : (chg >= 0 ? up : down)]];
+  };
+  if (!el._daHoverBound) {
+    el._daHoverBound = true;
+    el.addEventListener('mousemove', _daHoverMove);
+    el.addEventListener('mouseleave', _daHoverLeave);
+  }
 }
 
 // ---- 盈亏日历（2026-11-22）：每日投资盈亏 = 总资产日变动 − 区间净出入金 ----

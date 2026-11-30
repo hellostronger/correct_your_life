@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime as _dt, timedelta
 
 import trade_snapshot
 
@@ -115,6 +116,144 @@ def ma_last(closes, n: int):
     return round(sum(float(c) for c in closes[-n:]) / n, 4)
 
 
+def perf_row(klines, d1: str, nodes=None, price=None, freq: str = "daily",
+             dca: int = 100) -> dict:
+    """自选表区间涨幅列：今年以来(d1) / 政策节点对比(nodes) / 距 d1 以来最高点 / 定投。
+
+    klines: /kline 的 "date[,close[,high]]" 行（f51,f53,f54，2 字段兼容旧口径）。
+    nodes: [{"label","date"}] 政策节点对比列（924行情/关税冲击/降两融…，
+           **2026-11-29 用户要求**：924 是政策性救市节点，把重大政策日都加进对比；
+           旧 d2 单基准 = nodes 单元素的特殊情形）。节点上限 10。
+    口径（勿改）：
+    - 基准价 = ≤ 基准日的最后一根**收盘**（周末/节假日自然回看，复用
+      trade_snapshot.parse_close_on；d1=年初即「较上年末收盘」的 YTD 惯例）；
+    - 区间最高 = date ≥ d1 的最高价（有 f54 用盘中最高，缺 f54 退收盘；
+      前复权口径，与涨幅同源）；
+    - 定投：自 d1 起，**daily=每个交易日 / weekly=每周第一个交易日 /
+      monthly=每月第一个交易日** 按收盘价买 `dca` 股；
+      收益率 = 现价 / 定投日均价 − 1（等价 (现值−投入)/投入），未计佣金；
+    - 现价优先用实时 quote，缺了退最后一根收盘，绝不编造；
+    - 数据不足（新股早于基准日上市 / 无K线）→ 对应项 None，诚实显示 —。
+    基准日/节点日非法 / freq 非法 / dca 非正整数 → ValueError（端点层已校验，兜底防脏）。
+    """
+    for v, name in [(d1, "基准日1")] + [
+            (nd.get("date"), f"节点[{nd.get('label')}]") for nd in (nodes or [])]:
+        s = str(v or "")
+        if not DATE_RE.fullmatch(s):
+            raise ValueError(f"{name}格式应为 YYYY-MM-DD：{v}")
+        try:
+            _dt.strptime(s, "%Y-%m-%d")
+        except ValueError:
+            raise ValueError(f"{name}不是真实日历日期：{v}")
+    if len(nodes or []) > 10:
+        raise ValueError("政策节点最多 10 个")
+    if freq not in ("daily", "weekly", "monthly"):
+        raise ValueError(f"定投频率只支持 daily/weekly/monthly：{freq}")
+    try:
+        per = int(dca)
+    except (TypeError, ValueError):
+        raise ValueError(f"定投每次股数应为正整数：{dca}")
+    if per <= 0 or per > 100000:
+        raise ValueError("定投每次股数应在 1~100000")
+    rows: list[tuple[str, float, float | None]] = []
+    for k in klines or []:
+        parts = str(k).split(",")
+        if len(parts) < 2:
+            continue
+        d = parts[0][:10]
+        try:
+            c = float(parts[1])
+        except ValueError:
+            continue
+        if len(d) != 10 or c <= 0:
+            continue
+        h = None
+        if len(parts) > 2:
+            try:
+                hv = float(parts[2])
+                h = hv if hv > 0 else None
+            except ValueError:
+                h = None
+        rows.append((d, c, h))
+    rows.sort(key=lambda x: x[0])
+    if not rows:
+        return {"ok": False, "reason": "无K线数据",
+                "chg1": None, "chg2": None, "gap": None}
+    now_px = price if (isinstance(price, (int, float)) and price > 0) else rows[-1][1]
+    out: dict = {"ok": True}
+
+    def base(dstr: str):
+        cand = [r for r in rows if r[0] <= dstr]
+        return cand[-1] if cand else None
+
+    b1 = base(d1)
+    out["chg1"] = round((now_px / b1[1] - 1) * 100, 2) if b1 else None
+    out["chg1_date"] = b1[0] if b1 else None
+    out["chg1_px"] = round(b1[1], 4) if b1 else None
+    # 政策节点对比列：每节点独立算「现价较该日收盘涨跌」（口径同 chg1）
+    out["nodes"] = []
+    for nd in (nodes or []):
+        b = base(str(nd.get("date") or ""))
+        out["nodes"].append({
+            "label": str(nd.get("label") or "")[:12],
+            "date": str(nd.get("date") or ""),
+            "chg": round((now_px / b[1] - 1) * 100, 2) if b else None,
+            "base_date": b[0] if b else None,
+            "base_px": round(b[1], 4) if b else None,
+        })
+    # 股价同比（2026-11-29 用户要求）：现价较「最后一根K线日期 − 365 天」的收盘。
+    # 基准日自然回看（≤date 末根）；历史不足一年（新股）→ None 不编造。
+    try:
+        yoy_target = (_dt.strptime(rows[-1][0], "%Y-%m-%d") - timedelta(days=365)).strftime("%Y-%m-%d")
+    except ValueError:
+        yoy_target = None
+    yb = base(yoy_target) if yoy_target else None
+    out["yoy"] = round((now_px / yb[1] - 1) * 100, 2) if yb else None
+    out["yoy_date"] = yb[0] if yb else None
+    out["yoy_px"] = round(yb[1], 4) if yb else None
+
+    win = [r for r in rows if r[0] >= d1]
+    if win:
+        hi = max(win, key=lambda r: (r[2] if r[2] is not None else r[1]))
+        hv = hi[2] if hi[2] is not None else hi[1]
+        out["high"] = round(hv, 4)
+        out["high_date"] = hi[0]
+        out["gap"] = round((now_px / hv - 1) * 100, 2)
+        # 定投采样（2026-11-28 用户要求频率/股数可自定义）：金额为该票计价货币
+        # （前复权价 × 股数），未计佣金（系统一贯口径）。
+        if freq == "daily":
+            picks = win
+        elif freq == "weekly":
+            picks, last_key = [], None
+            for r in win:
+                key = _dt.strptime(r[0], "%Y-%m-%d").isocalendar()[:2]
+                if key != last_key:
+                    picks.append(r)
+                    last_key = key
+        else:   # monthly
+            picks, last_key = [], None
+            for r in win:
+                key = r[0][:7]
+                if key != last_key:
+                    picks.append(r)
+                    last_key = key
+        total = sum(r[1] for r in picks)
+        n = len(picks)
+        out["dca_days"] = n                 # 定投次数
+        out["dca_start"] = picks[0][0]      # 实际起始 = 窗内第一个定投日
+        out["dca_per"] = per
+        out["dca_freq"] = freq
+        out["dca_shares"] = n * per
+        out["dca_cost"] = round(total * per, 2)
+        out["dca_value"] = round(now_px * n * per, 2)
+        out["dca_ret"] = round((now_px / (total / n) - 1) * 100, 2)
+    else:
+        out["high"] = out["high_date"] = out["gap"] = None
+        out["dca_days"] = out["dca_shares"] = out["dca_start"] = None
+        out["dca_cost"] = out["dca_value"] = out["dca_ret"] = None
+    return out
+
+
 def build_comparison(deps: dict, date: str, codes, today: str | None = None) -> dict:
     """区间波动对比主入口。date=YYYY-MM-DD 基准日；codes 已去重的列表。"""
     today = today or date
@@ -125,7 +264,7 @@ def build_comparison(deps: dict, date: str, codes, today: str | None = None) -> 
            "values": {}, "total_codes": len(all_codes), "capped": capped}
     if not DATE_RE.fullmatch(date or ""):
         return {**bad, "error": "date 格式应为 YYYY-MM-DD"}
-    from datetime import datetime as _dt
+    from datetime import datetime as _dt, timedelta
     try:
         _dt.strptime(date, "%Y-%m-%d")
     except ValueError:

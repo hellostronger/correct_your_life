@@ -87,10 +87,12 @@ import account_anchors
 import advice_followup
 import daily_assets
 import daily_pnl
+import intraday_assets
 import pnl_attribution
 import liquidation_sim
 import watch_fluct
 import watch_anchor
+import watch_fundamental
 import kline_candle
 import wechat_mp
 import web_chat
@@ -1017,12 +1019,17 @@ app.include_router(project_api.router)
 
 
 def _market_of(code: str) -> str:
-    """按代码形态判市场：6 位=A股，5 位=港股。"""
+    """按代码形态判市场：6 位=A股，5 位=港股，us 前缀=美股/美股指数。"""
+    if re.fullmatch(r"us[A-Z.\-]{1,6}", code):
+        return "us"
     return "hk" if re.fullmatch(r"\d{5}", code) else "a"
 
 
 def _tx_symbol(code: str) -> str:
-    """腾讯接口的证券符号：沪 sh / 深 sz / 港 hk，按代码形态与首位判断。"""
+    """腾讯接口的证券符号：沪 sh / 深 sz / 港 hk，按代码形态与首位判断；
+    美股/美股指数（us 前缀字母码）本身就是腾讯符号，原样透传。"""
+    if re.fullmatch(r"us[A-Z.\-]{1,6}", code):
+        return code
     if re.fullmatch(r"\d{5}", code):        # 港股 5 位
         return f"hk{code}"
     if code.startswith(("6", "9", "5")):    # A股沪市
@@ -1522,6 +1529,52 @@ def remove_watchlist(code: str):
         if cur.rowcount == 0:
             raise HTTPException(404, f"{code} 不在自选列表中")
     return {"ok": True, "removed": code}
+
+
+@app.get("/api/watchlist-fundamental")
+def watchlist_fundamental_view():
+    """自选全部代码的基本面三件套：盈利状态 / 股息率 / PE TTM。
+
+    PE 来自行情 f39（腾讯 TTM，港股由 data_service 回填）；盈利状态 = PE 符号
+    （TTM 净利>0 即盈利）；股息率 = 东财分红明细的滚动 12 个月 DPS ÷ 现价
+    （仅A股有源，港股/美股明确 note 不编造）。美股/美股指数行情列正常，
+    无 PE/分红 → 诚实 —。
+    """
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code FROM sa_watchlist")
+            codes = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    out: dict = {}
+    notes: list = []
+    if not codes:
+        return {"ok": True, "fund": out, "notes": notes}
+    quotes = fetch_quotes(codes)
+    div_codes = [c for c in codes if re.fullmatch(r"\d{5,6}", c)]   # A股+港股
+    dps_map: dict = {}
+    if div_codes:
+        try:
+            payload = _svc_get("/dividend", {"codes": ",".join(div_codes)}, timeout=45)
+            dps_map = payload.get("dividends") or {}
+        except Exception as exc:            # noqa: BLE001
+            notes.append(f"分红源失败（股息率列将显示 —）: {exc}")
+    for c in codes:
+        q = quotes.get(c) or {}
+        if q.get("error") and not q.get("name"):
+            out[c] = {"pe": None, "profit": None, "profit_ok": None,
+                      "div_yield": None, "dps_ttm": None,
+                      "note": f"行情失败({q.get('error')})"}
+            continue
+        dps_info = dps_map.get(c)
+        if dps_info is None and not re.fullmatch(r"\d{5,6}", c):
+            # 美股：不是「没分红」，是分红源没接——tooltip 里必须写明原因
+            dps_info = {"note": "美股分红源暂未接入"}
+        row = watch_fundamental.fundamental_row(q, dps_info)
+        row["currency"] = q.get("currency")
+        out[c] = row
+    return {"ok": True, "fund": out, "notes": notes}
 
 
 # ---------------- 自选股「锚定对标」（🧭，2026-11-23） ----------------
@@ -2212,6 +2265,146 @@ def daily_assets_get(month: str = "", check: int = 1):
     return {"ok": True, **out}
 
 
+# ---- 日内总资产曲线（2026-11-28）：某交易日盘中的总资产变化 ----
+# 口径与日级逐字一致（持仓×分钟价 + 真实现金），盘中成交按 sa_trades 时刻
+# 精确分段（无时刻老成交归 09:30）。价格源：今天=101 分时 1 分钟（A+HK）；
+# 历史=5 分钟K（A 股新浪经101，港股东财直连 best-effort，缺价票点名剔除）。
+
+def _intraday_minute_prices(codes: list[str], date: str, today: str,
+                            klt: int) -> dict[str, list[tuple]]:
+    """并发取分钟价序列。今天走分时（1 分钟，A+HK）；历史走分钟K落库表。"""
+    from concurrent.futures import ThreadPoolExecutor
+    out: dict[str, list[tuple]] = {}
+    if not codes:
+        return out
+    is_today = (date == today)
+
+    def _one(code: str) -> tuple[str, list[tuple]]:
+        try:
+            if is_today:
+                res = market_data.fetch_tx_trends(code)
+                pts = [(str(p.get("t") or ""), float(p.get("price") or 0))
+                       for p in (res.get("points") or [])]
+                return code, pts
+            src = "local" if _market_of(code) == "hk" else "remote"
+            conn = get_conn()
+            try:
+                res = kline_candle.build_candle(
+                    {"fetch": _fetch_minute_kline, "names": _stock_names},
+                    code, klt, date, today=today, conn=conn, src=src)
+                conn.commit()
+            finally:
+                conn.close()
+            if not res.get("ok"):
+                return code, []
+            return code, [(str(b.get("t") or ""), float(b.get("c") or 0))
+                          for b in (res.get("bars") or [])]
+        except Exception as exc:                      # noqa: BLE001
+            print("[intraday-assets] %s 分钟价取数失败（剔除）：%s"
+                  % (code, str(exc)[:90]), flush=True)
+            return code, []
+
+    with ThreadPoolExecutor(max_workers=min(8, len(codes))) as pool:
+        for fut, code in ((pool.submit(_one, c), c) for c in codes):
+            try:
+                _, pts = fut.result(timeout=180)      # _one 返回 (code, pts)
+                out[code] = pts
+            except Exception:                         # noqa: BLE001
+                out[code] = []
+    return out
+
+
+@app.get("/api/intraday-assets")
+def intraday_assets_get(date: str = "", klt: int = 5):
+    """某交易日的日内总资产变化（折人民币）。date=YYYY-MM-DD，默认今天。
+
+    口径与 /api/daily-assets 逐字对齐：total(t)=Σ持仓(t)×价(t)×fx+真实现金(t)，
+    持仓/现金按当日成交时刻精确分段。价格：今天=分时（1 分钟，A+HK）；
+    历史=5 分钟K（A 股新浪、港股东财直连 best-effort）。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    d = (date or "").strip() or today
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+        raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+    try:
+        import datetime as _dt
+        _dt.date.fromisoformat(d)      # 2026-13-01 过正则过不了这里
+    except ValueError:
+        raise HTTPException(400, "date 不是真实日历日：%s" % d)
+    if d > today:
+        raise HTTPException(400, "date 不能晚于今天")
+    klt = int(klt or 5)
+    if klt not in kline_candle.KLT_MINUTE:
+        raise HTTPException(400, "klt 只支持 5/15/30/60")
+
+    fx, fx_source = _ts_fx()
+    full_trades = _query_trades(end="2100-01-01")
+    # 日级行：当日现金（锚点口径）+ 上一交易日 total（较昨收基线）
+    deps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "load_anchors": account_anchors.load_store,
+        "query_trades": lambda end: full_trades,
+        "list_flows": broker_cash.list_flows,
+        "kline": _da_kline,
+    }
+    try:
+        series = daily_assets.build_series(deps, month=d[:7], today=today)
+    except Exception as exc:
+        raise HTTPException(500, "日级曲线计算失败：%s" % str(exc)[:120])
+    if not series.get("ready"):
+        return {"ok": True, "ready": False,
+                "error": series.get("error") or "日级曲线不可用",
+                "date": d, "notes": list(series.get("notes") or [])}
+    rows = series.get("rows") or []
+    idx = next((i for i, r in enumerate(rows) if str(r["date"])[:10] == d), None)
+    if idx is None:
+        return {"ok": True, "ready": False, "date": d,
+                "error": "该日期不在日级曲线里（非交易日或早于首笔流水）",
+                "notes": ["日级曲线存在 %s~%s 共 %d 个交易日"
+                          % (rows[0]["date"][:10], rows[-1]["date"][:10], len(rows))
+                          if rows else "日级曲线为空"]}
+    day_row, prev_row = rows[idx], (rows[idx - 1] if idx > 0 else None)
+
+    # 当日收盘持仓 + 当日成交（带时刻）
+    close_pos = daily_assets._daily_positions(full_trades, [d]).get(d, {})
+    trades_on_day = []
+    for t in full_trades:
+        if str(t.get("trade_date") or "")[:10] != d:
+            continue
+        trades_on_day.append({
+            "code": t.get("code"), "side": t.get("side"),
+            "price": t.get("price"), "shares": t.get("shares"),
+            "hhmm": str(t.get("trade_date") or "")[11:16],
+            "is_hk": intraday_assets.is_hk_code(t.get("code")),
+        })
+    held = sorted(set(close_pos) | {t["code"] for t in trades_on_day
+                                    if t.get("code")})
+    prices = _intraday_minute_prices(held, d, today, klt)
+    is_today = (d == today)
+    deps2 = {
+        "trades_on_day": lambda: trades_on_day,
+        "close_positions": lambda: close_pos,
+        "close_cash_cny": lambda: float(day_row.get("cash_cny") or 0.0),
+        "prev_close_total_cny": lambda: (float(prev_row["total_cny"])
+                                         if prev_row else None),
+        "minute_prices": lambda code: prices.get(code) or [],
+        "fx": lambda: fx,
+        "now_hhmm": (lambda: datetime.now().strftime("%H:%M")) if is_today else None,
+    }
+    out = intraday_assets.build_intraday(deps2, d)
+    out["fx"] = fx
+    out["fx_source"] = fx_source
+    out["source"] = ("分时（1 分钟，经101）" if is_today
+                     else "分钟K（%d 分钟）" % klt)
+    out["klt"] = None if is_today else klt
+    out["day_cash_cny"] = day_row.get("cash_cny")
+    out["day_total_cny"] = day_row.get("total_cny")
+    out["prev_close_date"] = (str(prev_row["date"])[:10] if prev_row else None)
+    out["is_today"] = is_today
+    return {"ok": True, **out}
+
+
 # ---- 盈亏日历（2026-11-22）：每日/每月投资盈亏，落库 + 写入触发重算 ----
 # 口径（用户裁决）：day_pnl = 总资产日变动 − 区间净出入金（入金不算盈利）。
 # 历史月走落库 fast path；当前月实时算、闭盘行落库；交易/流水/锚点的 9 个
@@ -2414,6 +2607,96 @@ def watchlist_ma():
         ma_out[c] = {f"ma{n}": watch_fluct.ma_last(closes, n)
                      for n in (5, 10, 20, 30, 60)}
     return {"ok": True, "ma": ma_out}
+
+
+# ---- 自选表区间涨幅列（2026-11-28）：今年以来 / 2024-09-24以来 / 距今年最高点 ----
+# 基准日可设置（前端 localStorage 持久化，随请求传参）。2024-09-24 距今 ~2 年，
+# 250 根的 _da_kline 不够回看，这里按基准日动态加深取数（date,close,high 一次拿齐），
+# 缓存键含 days（改基准日→换深度→自动重拉），TTL 与 _da_kline 同 30 分钟。
+
+_DA_KLINE_DEEP_CACHE: dict = {}          # (code, days) -> (ts, lines)
+
+
+def _da_kline_full(code: str, days: int = 630) -> list[str]:
+    """深历史日K "date,close,high"（f51,f53,f54）。新股只有上市以来的根数
+    （基准日早于上市 → perf_row 给 None 不编造）；港股走同一 101 /kline 链路。"""
+    days = max(260, min(int(days), 2000))
+    now = time.time()
+    key = (code, days)
+    with _DA_KLINE_LOCK:
+        hit = _DA_KLINE_DEEP_CACHE.get(key)
+        if hit and now - hit[0] < _DA_KLINE_TTL:
+            return hit[1]
+    lines = _em_kline_fields(_tx_symbol(code), days, "f51,f53,f54")
+    with _DA_KLINE_LOCK:
+        _DA_KLINE_DEEP_CACHE[key] = (now, lines)
+    return lines
+
+
+@app.get("/api/watchlist-perf")
+def watchlist_perf(d1: str = "", nodes: str = "", freq: str = "daily", dca: int = 100):
+    """自选全部代码的区间涨幅：现价较 d1 基准收盘涨跌 + 政策节点对比 + 距高点 + 定投。
+
+    d1 默认当年 1 月 1 日（= 较上年末收盘的 YTD 惯例）；nodes = JSON 数组
+    [{"label","date"}]，924 行情/关税冲击/降两融等政策节点（2026-11-29 用户要求
+    「924 是政策性救市节点，把重要政策日加入对比」），≤6 个，默认仅 924。
+    freq = daily/weekly/monthly（每周/每月取第一个交易日收盘），dca = 每次定投股数。
+    K 线深度按更早的基准日动态计算（日历日×0.75+40 根）。
+    """
+    d1 = (d1 or "").strip() or f"{datetime.now().year}-01-01"
+    try:
+        datetime.strptime(d1, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(400, f"基准日1格式或日历日期不对：{d1}")
+    try:
+        node_list = json.loads(nodes) if (nodes or "").strip() else []
+        if not isinstance(node_list, list):
+            raise ValueError("应为 JSON 数组")
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, f"nodes 参数不对：{exc}")
+    node_list = [{"label": str(nd.get("label") or "")[:12],
+                  "date": str(nd.get("date") or "").strip()}
+                 for nd in node_list if isinstance(nd, dict)][:10]
+    if not node_list:
+        node_list = [{"label": "924以来", "date": "2024-09-24"}]
+    for nd in node_list:
+        try:
+            datetime.strptime(nd["date"], "%Y-%m-%d")
+        except ValueError:
+            raise HTTPException(400, f"节点[{nd['label']}]格式或日历日期不对：{nd['date']}")
+    freq = (freq or "daily").strip().lower()
+    if freq not in ("daily", "weekly", "monthly"):
+        raise HTTPException(400, f"定投频率只支持 daily/weekly/monthly：{freq}")
+    if not (1 <= int(dca) <= 100000):
+        raise HTTPException(400, f"定投每次股数应在 1~100000：{dca}")
+    today = datetime.now().strftime("%Y-%m-%d")
+    earliest = min([d1] + [nd["date"] for nd in node_list])
+    span = (datetime.strptime(today, "%Y-%m-%d")
+            - datetime.strptime(earliest, "%Y-%m-%d")).days
+    days = max(270, min(int(span * 0.75) + 40, 2000))
+    conn = get_conn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code FROM sa_watchlist")
+            codes = [r[0] for r in cur.fetchall()]
+    finally:
+        conn.close()
+    perf: dict = {}
+    failed: list = []
+    if codes:
+        kmap = watch_fluct.fetch_klines(lambda c: _da_kline_full(c, days), codes)
+        quotes = fetch_quotes(codes)
+        for c in codes:
+            rows = kmap.get(c) or []
+            if not rows:
+                failed.append(c)
+                continue
+            price = (quotes.get(c) or {}).get("price")
+            row = watch_fluct.perf_row(rows, d1, node_list, price, freq=freq, dca=int(dca))
+            row["currency"] = (quotes.get(c) or {}).get("currency")   # 定投投入/现值的币种
+            perf[c] = row
+    return {"ok": True, "d1": d1, "nodes": node_list, "days": days, "freq": freq, "dca": int(dca),
+            "perf": perf, "failed": failed}
 
 
 # ---- 分钟级蜡烛K线（2026-11-23）：具体股票 × 具体日期，落库 ----
@@ -12984,13 +13267,17 @@ def index():
 
 
 def _normalize_code(code: str) -> str:
-    """A股：6 位数字；港股：4-5 位数字（统一补齐成 5 位，如 700 -> 00700）。"""
+    """A股：6 位数字；港股：4-5 位数字（统一补齐成 5 位，如 700 -> 00700）；
+    美股/美股指数：us + 字母代码（如 usAAPL / usIXIC / usINX / usDJI）。"""
     code = (code or "").strip()
     if re.fullmatch(r"\d{6}", code):
         return code
     if re.fullmatch(r"\d{4,5}", code):
         return code.zfill(5)
-    raise HTTPException(400, "股票代码格式：A股 6 位数字（600519）；港股 4-5 位数字（00700 或 700）")
+    if re.fullmatch(r"us[A-Za-z.\-]{1,6}", code):
+        return "us" + code[2:].upper()
+    raise HTTPException(400, "股票代码格式：A股 6 位数字（600519）；港股 4-5 位数字（00700 或 700）；"
+                             "美股/指数 us+代码（usAAPL / usIXIC）")
 
 
 # ---------------------------------------------------------------------------
