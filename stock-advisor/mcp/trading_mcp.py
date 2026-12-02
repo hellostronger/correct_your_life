@@ -7,6 +7,7 @@
                     纯计算，不联网。**输出是参考不是指令**。
   - stock_positions GET {SA_BASE}/api/holdings   真实持仓（代码/名称/股数/成本/现价/盈亏）
   - stock_watchlist GET {SA_BASE}/api/watchlist?with_quotes=1  自选+行情
+  - market_quotes GET {SA_BASE}/api/quotes?codes=  实时行情（个股 + 大盘指数）
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 运行：venv python（mcp 包在 nanobot venv 里），由 nanobot serve 以 stdio 拉起：
@@ -22,7 +23,11 @@ from mcp.server.fastmcp import FastMCP
 
 SA_BASE = "http://127.0.0.1:8686"
 _TIMEOUT = 8
-_MAX_CHARS = 6000  # 塞进 LLM 上下文的截断上限，防大持仓表拖垮对话
+# 2026-11-29：模型换成 MiniMax-M3.1-Flash（百万上下文），原来的 6000 字符
+# 上限把「自选 54 行 + 行情」截掉大半，**美股指数行恰好在尾部被砍**——agent
+# 因此误判"拿不到实时行情"并让用户截图。放宽到 40 万字符（≈10 万 token，
+# 百万上下文的 1/5 以内），真截断时仍显式标注（不静默丢）。
+_MAX_CHARS = 400000
 
 # position_sizer.py 与本文件同目录（vendor 自 claude-trading-skills，纯标准库）
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -103,6 +108,25 @@ def stock_positions() -> str:
 
 
 @mcp.tool()
+def market_quotes(codes: str = "") -> str:
+    """实时行情快照（A股/港股/美股个股 + 主要大盘指数）。
+
+    codes 逗号分隔：A股6位(600519)、港股4-5位(02513)、美股 usXXX(usAAPL)；
+    **不传 codes 时只返回大盘指数**：纳斯达克 / 标普500 / 道琼斯 / 纳斯达克100 /
+    上证 / 深证 / 创业板 / 恒生 / 恒生科技。
+
+    回答「美股行情怎么样」「明天A股大概怎么走」「某只票现在多少钱/涨多少」
+    这类问题时**先调这个工具拿实时数据**，不要让用户截图或说拿不到行情。
+    字段：代码 / 名称 / 现价 / 涨跌幅% / 更新时间。
+    """
+    try:
+        data = _get(f"/api/quotes?codes={codes.strip()}")
+    except Exception as exc:               # noqa: BLE001
+        return f"行情查询失败：{type(exc).__name__}: {exc}"
+    return _cap(data)
+
+
+@mcp.tool()
 def stock_watchlist() -> str:
     """查询自选股列表与实时行情（只读），含现价/涨跌幅。用于取现价给 position_size。"""
     try:
@@ -157,7 +181,7 @@ def _news_items(rows: list, limit: int) -> str:
                     "source": n.get("source"), "media": n.get("media"),
                     "publish_time": str(n.get("publish_time") or "")[:16],
                     "sentiment": n.get("sentiment") or ""})
-    return _cap(out, 5000)
+    return _cap(out)
 
 
 @mcp.tool()
@@ -200,7 +224,7 @@ def mp_articles(q: str = "", limit: int = 8) -> str:
                     "account": a.get("author") or a.get("account"),
                     "publish_time": str(a.get("publish_time") or "")[:16],
                     "digest": (a.get("summary") or a.get("digest") or "")[:150]})
-    return _cap(out, 5000)
+    return _cap(out)
 
 
 @mcp.tool()
@@ -212,7 +236,7 @@ def t_log(days: int = 1) -> str:
         data = _get(f"/api/t/log?days={days}")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
-    return _cap(data, 5000)
+    return _cap(data)
 
 
 @mcp.tool()
@@ -223,7 +247,7 @@ def account_summary() -> str:
         data = _get("/api/account-anchors")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
-    return _cap(data, 3000)
+    return _cap(data)
 
 
 @mcp.tool()
@@ -237,7 +261,7 @@ def trade_summary() -> str:
     # 胜率总览 + 最近 3 笔，防止全量 trades 撑爆上下文
     slim = {k: v for k, v in (data or {}).items() if k != "trades"}
     slim["recent_trades"] = (data.get("trades") or [])[:3]
-    return _cap(slim, 3500)
+    return _cap(slim)
 
 
 @mcp.tool()
@@ -254,7 +278,7 @@ def paper_status() -> str:
             data["anchor"] = anchor
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
-    return _cap(data, 2500)
+    return _cap(data)
 
 
 if __name__ == "__main__":

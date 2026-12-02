@@ -1474,6 +1474,49 @@ def _split_keywords(raw: str) -> list[str]:
 
 # ---------------- 自选股 CRUD ----------------
 
+# 常用大盘指数（腾讯符号 → 中文名）。2026-11-29 加：对话 agent 问「美股行情
+# 怎么样、明天 A 股怎么走」时没有行情工具可用，只能让用户截图——自选里虽有
+# usIXIC/usINX/usDJI 三行，但 MCP 的 stock_watchlist 全量返回会被字符上限
+# 截断（美股指数恰在尾部被砍掉），故单独提供一个**紧凑**的行情端点。
+INDEX_SYMBOLS = {
+    "usIXIC": "纳斯达克", "usINX": "标普500", "usDJI": "道琼斯",
+    "usNDX": "纳斯达克100", "sh000001": "上证指数", "sz399001": "深证成指",
+    "sz399006": "创业板指", "hkHSI": "恒生指数", "hkHSTECH": "恒生科技指数",
+}
+
+
+@app.get("/api/quotes")
+def quotes_view(codes: str = "", with_indices: bool = True):
+    """紧凑实时行情：指定代码 + 常用大盘指数。
+
+    codes 支持 A股6位 / 港股4-5位 / 美股 usXXX（自动转腾讯符号）；
+    with_indices=True 时附纳指/标普/道指/纳指100/上证/深证/创业板/恒生/恒生科技。
+    字段精简（代码/名称/现价/涨跌幅/更新时间），适合喂给对话 agent（省 token）。
+    """
+    want = [c.strip() for c in (codes or "").split(",") if c.strip()][:60]
+    syms = {c: _tx_symbol(c) for c in want}
+    idx = dict(INDEX_SYMBOLS) if with_indices else {}
+    all_syms = list(dict.fromkeys(list(syms.values()) + list(idx.keys())))
+    quotes = {}
+    if all_syms:
+        try:
+            payload = _svc_get("/quote", {"symbols": ",".join(all_syms)}, timeout=30)
+            quotes = payload.get("quotes") or {}
+        except Exception as exc:            # noqa: BLE001
+            print(f"[quotes] 行情拉取失败: {exc}", flush=True)
+
+    def row(code, sym, fallback_name=""):
+        q = quotes.get(sym) or {}
+        return {"code": code, "name": q.get("name") or fallback_name or code,
+                "price": q.get("price"), "change_pct": q.get("change_pct"),
+                "market": q.get("market"), "currency": q.get("currency"),
+                "updated_at": q.get("updated_at"), "error": q.get("error")}
+
+    return {"ok": True,
+            "quotes": [row(c, s) for c, s in syms.items()],
+            "indices": [row(s, s, n) for s, n in idx.items()]}
+
+
 @app.get("/api/watchlist")
 def list_watchlist(with_quotes: bool = True):
     with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
