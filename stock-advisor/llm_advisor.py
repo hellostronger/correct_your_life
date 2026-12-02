@@ -35,6 +35,10 @@ DEFAULT_LLM_CONF = {
     "enabled": False,
     "api_key": "",
     "base_url": "",        # 留空 = Anthropic 官方端点；代理/网关在此填
+    # 协议：anthropic（默认，走 Anthropic SDK /v1/messages）| openai
+    # （走 OpenAI 兼容 /v1/chat/completions——MiniMax 官方 api.minimax.cn 是这种，
+    #  2026-12-02 直连 MiniMax 时必须显式指定，否则 Anthropic SDK 打过去 404）
+    "protocol": "anthropic",
     "model": "",           # 留空 = 沿用 config.yaml；两处都没有则调用时报错
     "auto_advice": False,  # 盘后里程碑推送后自动补一条 AI 建议（每日至多一次）
     # 全局输出长度上限（2026-10-11 加）。以前是各调用点各自写死
@@ -45,7 +49,10 @@ DEFAULT_LLM_CONF = {
     # 为什么统一取 8000：**max_tokens 是上限不是消耗**，成本按实际输出 token 计。
     # 调大不会让短输出（交易员 JSON 只有 250 字）变长变贵，只让本来就该写完的长文
     # 写完。各调用点仍可显式传值覆盖（日报续写就翻倍重试），但不再各写各的常量。
-    "max_tokens": 8000,
+    # 2026-12-02：模型换成 MiniMax-M3.1-Flash（百万上下文），输出上限探测到
+    # >=256K 不报错。默认拉到 128K：日报/建议都用不完，且过大上限在部分网关
+    # 会被拒（探测 262144 也通过，确有需要再往上调）。
+    "max_tokens": 131072,
     # 客户端超时（2026-10-13 加）。原来**写死 120 秒**，而网关在高峰会退化到
     # 单次 46~360 秒 —— 实测当日 glm-5.3-flash 46.4s、nemotron-ultra 52.2s、
     # gpt-oss-20b 148.6s、kimi-k3 361s 直接超时，于是模拟盘决策成片报
@@ -123,6 +130,9 @@ def _render_llm_block(conf: dict) -> str:
         f"  enabled: {str(bool(conf.get('enabled'))).lower()}",
         f"  api_key: {q(conf.get('api_key', ''))}",
         f"  base_url: {q(conf.get('base_url', ''))}",
+        # protocol 也要跟着整块替换走（否则网页保存一次配置就把协议打回 anthropic，
+        # MiniMax 直连会突然 404 —— 症状是「刚配好能用，改一次设置就坏」）
+        f"  protocol: {q(conf.get('protocol') or 'anthropic')}",
         # 不用 `or DEFAULT_LLM_CONF['model']` 兜底：DEFAULT 已是空串，
         # 兜底只会把「配置缺失」伪装成「模型名是某个具体值」，报错时看不出真因。
         # 空就写空，下次调用会在 client 构造前明确报错。
@@ -131,7 +141,7 @@ def _render_llm_block(conf: dict) -> str:
         # 下面这行**必须**跟着 _render_llm_block 一起加：这个函数是 llm 段的
         # **整块替换**模板，少写一行就会把用户在网页上填的 max_tokens 抹掉，
         # 而 GET 回来的还是默认值 —— 症状是「我改了没生效，重启后又变回去」。
-        f"  max_tokens: {int(conf.get('max_tokens') or 8000)}",
+        f"  max_tokens: {int(conf.get('max_tokens') or 131072)}",
         f"  timeout: {int(conf.get('timeout') or 420)}",
         # tiers 同理：整块替换会把档位配置整段抹掉（2026-11-05 修）。
         "  tiers:",
@@ -191,7 +201,7 @@ def ask(system: str, user: str, conf: dict | None = None,
             max_tokens = int(conf.get("max_tokens") or 0)
         except (TypeError, ValueError):
             max_tokens = 0
-        max_tokens = max_tokens or 8000
+        max_tokens = max_tokens or 131072
     if not conf["api_key"]:
         raise RuntimeError("未配置 Anthropic API key（config.yaml llm.api_key "
                            "或环境变量 ANTHROPIC_API_KEY）")
@@ -211,6 +221,8 @@ def ask(system: str, user: str, conf: dict | None = None,
                      "max_retries": 2}
     if conf.get("base_url"):
         client_kwargs["base_url"] = conf["base_url"]
+    if str(conf.get("protocol") or "anthropic").strip().lower() == "openai":
+        return _ask_openai(conf, system, user, max_tokens)
     try:
         from anthropic import Anthropic
     except ImportError as exc:
@@ -252,6 +264,49 @@ def ask(system: str, user: str, conf: dict | None = None,
                 "max_tokens=200 的短任务上全部返回空内容；调大 max_tokens 即可。"
                 if msg.stop_reason == "max_tokens" else ""))
         )
+    return text
+
+
+def _ask_openai(conf: dict, system: str, user: str, max_tokens: int) -> str:
+    """OpenAI 兼容协议调用（/v1/chat/completions）。
+
+    2026-12-02：MiniMax 官方 https://api.minimax.cn/v1 是 OpenAI 兼容端点，
+    Anthropic SDK 打过去不通，所以走这条分支。响应形状：
+    {"choices":[{"message":{"content":"..."},"finish_reason":"stop"}]}
+    """
+    base = (conf.get("base_url") or "").strip().rstrip("/")
+    if not base:
+        raise RuntimeError("OpenAI 兼容协议必须配置 base_url（如 https://api.minimax.cn/v1）")
+    url = base + ("/chat/completions" if base.endswith("/v1") else "/v1/chat/completions")
+    headers = {"Authorization": f"Bearer {conf['api_key']}",
+               "Content-Type": "application/json"}
+    body = {"model": conf["model"],
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+            "max_tokens": max_tokens}
+    try:
+        timeout = float(conf.get("timeout") or 0) or 420.0
+    except (TypeError, ValueError):
+        timeout = 420.0
+    try:
+        import requests
+        resp = requests.post(url, headers=headers, json=body, timeout=timeout)
+    except Exception as exc:
+        raise RuntimeError(f"OpenAI 兼容接口请求失败: {type(exc).__name__}: {exc}") from exc
+    if resp.status_code >= 400:
+        raise RuntimeError(f"OpenAI 兼容接口 {resp.status_code}: {resp.text[:400]}")
+    try:
+        data = resp.json()
+        choice = (data.get("choices") or [{}])[0]
+        text = str((choice.get("message") or {}).get("content") or "").strip()
+        finish = choice.get("finish_reason")
+    except Exception as exc:
+        raise RuntimeError(f"OpenAI 兼容接口返回解析失败: {exc}") from exc
+    if not text:
+        raise RuntimeError(
+            f"OpenAI 兼容接口返回空内容（finish_reason={finish}）。"
+            + ("⚠ 推理模型可能把 max_tokens 花在思考上，调大 max_tokens 即可。"
+               if finish == "length" else ""))
     return text
 
 
