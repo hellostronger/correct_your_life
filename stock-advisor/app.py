@@ -13737,7 +13737,23 @@ _start_daemon(_market_volume_loop, "sa_market_volume")
 
 # 模拟交易线程（交易日盘中每 interval_minutes 判断一轮 / 16:10 结算复盘；
 # paper.enabled=false 轮内跳过）
-_start_daemon(_paper_loop, "sa_paper")
+# ---- 实例角色（2026-12-05）：replica = 只读调试实例 ----
+# 与主力实例共用同一个 PG 库时，replica 不发通知、不跑模拟盘、不失效落库，
+# 避免双份推送与落库互踩；网页/API 全可用（本机随便调，101 继续常驻推送）。
+_INSTANCE_ROLE = str((_conf_section("instance") or {}).get("role") or "primary").strip().lower()
+_IS_REPLICA = (_INSTANCE_ROLE == "replica")
+if _IS_REPLICA:
+    import notifier as _notifier_mod
+    import daily_pnl as _daily_pnl_mod
+    _notifier_mod.SUPPRESS = True
+    _daily_pnl_mod.INHIBIT = True
+    print("[instance] role=replica（只读调试实例）：通知已抑制、模拟盘不跑、"
+          "落库不失效", flush=True)
+else:
+    print(f"[instance] role={_INSTANCE_ROLE}", flush=True)
+
+if not _IS_REPLICA:
+    _start_daemon(_paper_loop, "sa_paper")
 _start_daemon(_paper_strategy_loop, "sa_paper_strategy")
 
 # 实盘做T建议线程（2026-10-11）。**只给建议、只读不写、不下单**，

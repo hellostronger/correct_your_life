@@ -704,6 +704,12 @@ def event_enabled(event: str, conf: dict | None = None) -> bool:
     return bool(resolve_channels(event, conf))
 
 
+# 2026-12-05：replica 只读实例抑制一切外发（推送是双跑最明显的副作用——
+# 两个实例同时跑，盘前简报/盘后复盘/止盈信号会各推一份）。app 启动时按
+# config.yaml instance.role=replica 置 True。
+SUPPRESS = False
+
+
 def notify(title: str, content: str = "", conf: dict | None = None,
            channels: list[str] | None = None, event: str | None = None) -> dict:
     """发一条通知。
@@ -714,6 +720,10 @@ def notify(title: str, content: str = "", conf: dict | None = None,
     各渠道独立成败，互不影响；没有可用渠道时 sent=False，reason 说明是
     「渠道总开关没开」还是「该事件的渠道都被关了」—— 排查时这两种要分得清。
     """
+    if SUPPRESS:
+        # replica 实例：只读不外发（reason 写清楚，别让用户以为是渠道没开）
+        return {"sent": False, "reason": "replica 只读实例不发送通知",
+                "title": title}
     conf = conf or load_notify_conf()
     enabled = resolve_channels(event, conf, channels)
     if not enabled:

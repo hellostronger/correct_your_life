@@ -401,6 +401,15 @@ def _fmt_quote_time(raw: str):
             return "%s-%s-%s %s" % (y, m, dd, t)
         except ValueError:
             return None
+    # 2026-12-04 12:44:19 —— 美股走这一种（原逻辑不认它 → 美股行情
+    # updated_at 恒为 None，对话 agent 会说「这批数据没带更新时间」）
+    if "-" in raw and ":" in raw:
+        d, _, t = raw.partition(" ")
+        try:
+            y, m, dd = d.split("-")
+            return "%s-%s-%s %s" % (y, m, dd, t.strip())
+        except ValueError:
+            return None
     return None
 
 

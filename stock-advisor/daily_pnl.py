@@ -211,11 +211,18 @@ def load_all_rows(conn) -> list[dict]:
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+# 2026-12-05：replica 只读实例不失效落库（否则它会把主力实例刚算好的
+# daily_pnl 落库删掉，两边反复互踩）。app 启动时按 instance.role=replica 置 True。
+INHIBIT = False
+
+
 def invalidate(get_conn) -> None:
     """落库全量失效 —— 交易/流水/锚点任一写入成功后调用（9 个端点）。
 
     失败只打日志：重算缓存挂了不能把主写入也拖炸；下次访问发现表空会自动重算。
     """
+    if INHIBIT:
+        return
     try:
         conn = get_conn()
         try:
