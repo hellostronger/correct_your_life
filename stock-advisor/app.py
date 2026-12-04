@@ -793,6 +793,13 @@ def init_db():
         _drop_legacy_strategies()
     except Exception as exc:
         print(f"[init_db] 旧策略表迁移跳过: {exc}", flush=True)
+    if _IS_REPLICA:
+        # 只读调试实例不碰 schema：与主力实例同时启动时，ALTER TABLE 的
+        # ACCESS EXCLUSIVE 锁会互相等死（且被强杀的实例会留下 idle in
+        # transaction 持锁，把整库堵死 → 已启动的实例表现为「端口在监听但
+        # 所有请求超时」）。schema 由 primary 建，replica 只读。
+        print("[init_db] replica 实例：跳过 DDL（schema 由 primary 负责）", flush=True)
+        return
     for stmt in [s.strip() for s in ddl.split(";") if s.strip()]:
         # 逐行剥掉注释，不管注释在段首还是段中。
         # 2026-09-29 修：原来只在 `stmt.startswith("--")` 时才剥，而 ddl 是用
@@ -13557,6 +13564,12 @@ def _start_daemon(target, name: str, args=()) -> bool:
     return True
 
 
+# ---- 实例角色（2026-12-05）：replica = 只读调试实例 ----
+# 必须在 init_db 之前判定：replica 不跑 DDL（见 init_db 里的说明），
+# 否则与 primary 同时启动会互抢 ALTER TABLE 的 ACCESS EXCLUSIVE 锁 → 全卡死。
+_INSTANCE_ROLE = str((_conf_section("instance") or {}).get("role") or "primary").strip().lower()
+_IS_REPLICA = (_INSTANCE_ROLE == "replica")
+
 # 全局单连接复用不需要：每请求短连接即可（本地工具规模）
 _BOOTSTRAP = _bootstrap_once()
 if _BOOTSTRAP:
@@ -13737,11 +13750,7 @@ _start_daemon(_market_volume_loop, "sa_market_volume")
 
 # 模拟交易线程（交易日盘中每 interval_minutes 判断一轮 / 16:10 结算复盘；
 # paper.enabled=false 轮内跳过）
-# ---- 实例角色（2026-12-05）：replica = 只读调试实例 ----
-# 与主力实例共用同一个 PG 库时，replica 不发通知、不跑模拟盘、不失效落库，
-# 避免双份推送与落库互踩；网页/API 全可用（本机随便调，101 继续常驻推送）。
-_INSTANCE_ROLE = str((_conf_section("instance") or {}).get("role") or "primary").strip().lower()
-_IS_REPLICA = (_INSTANCE_ROLE == "replica")
+# replica 的其余副作用（通知抑制 / 模拟盘不跑 / 落库不失效）在下面接线。
 if _IS_REPLICA:
     import notifier as _notifier_mod
     import daily_pnl as _daily_pnl_mod
