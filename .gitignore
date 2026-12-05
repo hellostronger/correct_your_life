@@ -66,3 +66,7 @@ stock-advisor/wa_primary_test.json
 stock-advisor/_sep_attribution.json
 # AI 本地计划文件（工具产物，非项目代码）
 .zcode/
+
+# 一次性诊断脚本的输出文件（.py 本体入库，输出不入库）
+stock-advisor/*.out
+stock-advisor/*.err
