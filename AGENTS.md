@@ -61,6 +61,15 @@ padding 补偿 + 行重绘重算 + N=2 + 静态接线）；既有 7 份前端渲
 5. 健康检查：镜像自带 `curl 127.0.0.1:8080/health`（8080 是**数据服务**端口，本容器应用在 8686）→ 永远 unhealthy；重建时用 `--health-cmd='curl -fsS http://127.0.0.1:8686/'` 覆盖。
 6. 验收（外部真请求）：`GET http://101.43.25.101:18686/` → 200 / 880886 bytes / data-frozen×6 / 上游 intraday 特性仍在；`/api/watchlist?with_quotes=false` 200；`/api/holdings` 200；无头 Chrome `--dump-dom` 线上实测 `--fz0:0.00px --fz1:31.00px --fz2:89.05px` 且表体 `<td class="fzc fzc-1">600519</td>`。
 7. 收尾：删掉回滚容器（镜像 1.0.0 留着），磁盘回到 1013M；本地也重启了 8686（拉取后本地后端代码变新）。
+**2026-12-08 第二次部署（代码追平 + 修 agent 掉线）**：
+1. 🔴 **镜像里的代码可能远落后于仓库**：`stock-advisor:1.0.0` 是 12-03 从**当时**的 `/opt/build/stock-advisor` 构建的，1.0.1 只叠加了 `static/index.html` —— 也就是说线上 Python 代码停在 **11-30**，12-06 的微信修复根本没进容器（grep `_looks_like_upstream_error wx_chat.py` = 0）。**别假设镜像=仓库**，每次部署先 diff：导出镜像代码 `cid=$(docker create <img>) && docker cp $cid:/opt/stock-advisor /opt/build/img_x && docker rm $cid`，再与仓库 HEAD 比 sha256。
+2. 🔴 **镜像里的 nanobot 是 0.1.3（没有 serve 子命令）**，而容器 CMD 写的是 `nanobot serve --port 8900` → 启动即 `No such command serve` → **agent(8900) 一直起不来** → 微信对话只能退回无工具的单轮 LLM（用户侧表现就是「机器人不会查数据」）。此前 agent 活着是因为有人**在容器可写层里**手工升级过 nanobot，12-08 11:04 重建容器时那层被丢掉了。
+3. `/opt/build/nanobot` 那份源码是**残缺副本**（缺 `hatch_build.py`）→ `pip install /opt/nanobot` 直接失败。完整 0.4.1 源码要从本地 nanobot 仓库 `git archive` 打包上传。
+4. nanobot 0.4.1 打包要 Bun 构建 WebUI，而容器里下不动 Bun → 必须 `NANOBOT_SKIP_WEBUI_BUILD=1`（只跑 OpenAI 兼容 API + MCP，不需要 WebUI）。
+5. 叠加构建配方（磁盘只剩 ~600M，禁止全量重建）：`FROM stock-advisor:1.0.2` + `COPY nanobot/ /opt/nanobot/` + `RUN /opt/nanobot-venv/bin/pip install --no-cache-dir -i https://mirrors.cloud.tencent.com/pypi/simple/ /opt/nanobot && chown -R svc:svc /opt/nanobot` → `stock-advisor:1.0.3`（装完 nanobot-ai 0.4.1，serve 子命令在位）。
+6. **`config.yaml` 绝不能用仓库版覆盖**（仓库里是 .gitignore 的本地开发版：`instance.role: replica`）。101 生产版在 `/opt/build/stock-advisor/config.yaml`（`role: primary` + 生产 llm key），构建上下文同步时只覆盖代码文件，别动它。
+7. 验收（含 agent）：`/v1/models` 有响应 + 真调一次带工具的问法（「我微信里一共持仓多少只股票？」→ 27s 答「31 只（A股/港股 25 + ETF 6）」）+ 日志里 `CallToolRequest` ≥1 → 说明 MCP 工具真能调数据，而不是只会闲聊。
+8. 收尾：把 `/opt/build/stock-advisor`（代码）与 `/opt/build/nanobot`（完整 0.4.1）同步成新版本 —— 否则**下次全量构建会把线上代码回退**；删回滚容器，镜像 1.0.1/1.0.2 留着可回滚。
 
 
 ### 🗄 侧车落库：持仓锚点 / 银证转账 / 锚定配置 → 101 PostgreSQL（2026-11-30，用户要求）
