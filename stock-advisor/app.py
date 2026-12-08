@@ -11340,9 +11340,14 @@ def _wx_deps() -> dict:
 
 @app.get("/api/notify/wx/inbound")
 def notify_wx_inbound_status():
-    """入站轮询状态：有没有在跑、最近收到什么、上次回什么。"""
+    """入站轮询状态：有没有在跑、最近收到什么、上次回什么。
+
+    `session` = 出站会话健康度（notifier.wx_session_status）：推送一直
+    `prepare failed` 时这里能直接看到「断了多久、怎么恢复」，不用翻日志。
+    """
     return {"inbound": wx_inbound.get_status(), "chat": wx_chat.get_status(),
             "commands": wx_commands.get_status(),
+            "session": notifier.wx_session_status(),
             "supported": sorted(set(wx_commands.ALIASES.values()))}
 
 
@@ -13809,7 +13814,17 @@ _start_daemon(_inst_loop, "sa_inst")
 # 微信入站长轮询线程（wx_inbound.py + wx_chat.py）。
 # 它同时负责**给 iLink token 保活** —— 没有持续的长轮询，token 几小时内就会失效，
 # 所以即使把 wx_chat.enabled 关掉，这个线程也不能停。
-_start_daemon(wx_chat.run_forever, "sa_wx_inbound", args=(_wx_deps(),))
+#
+# 🔴 只有 primary 才轮询（2026-12-06）：两个实例拿同一个 bot_token（凭据在云库
+# sa_wx_ilink 共享）同时长轮询，会抢同一条 getupdates 队列、交替推进同一个游标 ——
+# 表现就是「微信机器人自动断开 / 消息时有时无」，而且 replica 还会自己回一遍
+# 造成重复回复（replica 只抑制了 notifier，wx_inbound.send_text 是直连 iLink 的）。
+# replica 的网页与 API 仍全部可用，只是不碰微信通道。
+if not _IS_REPLICA:
+    _start_daemon(wx_chat.run_forever, "sa_wx_inbound", args=(_wx_deps(),))
+else:
+    print("[instance] replica：不启动微信入站长轮询（避免与 primary 抢 iLink 会话）",
+          flush=True)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8686)

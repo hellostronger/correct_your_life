@@ -159,6 +159,64 @@ AGENT_STYLE = """\
 _state_lock = threading.Lock()
 _state = {"last_reply": None, "last_error": None, "replies": 0, "skipped": 0}
 
+# ---- 上游报错的识别（2026-12-06）----
+# nanobot 在上游失败时**仍回 HTTP 200**，把错误串当 assistant 内容返回：
+# api/server.py 的 finish_reason 恒为 "stop"，只有 usage 能反映"模型没跑起来"。
+# 这种串绝不能发给微信用户 —— 当失败处理，交给调用方走既有回退。
+#
+# 12-06 实测形态：额度耗尽时 nanobot 直接回 runner._ARREARAGE_ERROR_MESSAGE
+# （"The AI provider rejected the request because the API key is out of quota…"），
+# usage 全 0，且**不以 "Error:" 开头** —— 旧判据（只认 "Error:" 开头）漏了它，
+# 英文报错被当成回答发到了微信，用户看到的"无法对话"就是这条。
+_UPSTREAM_ERR_PHRASES = (
+    "the ai provider rejected the request",
+    "out of quota", "in arrears", "insufficient_quota", "insufficient credits",
+    "exceeded your current quota", "credit balance too low", "payment required",
+    "rate limit", "rate_limit", "too many requests",
+    "sorry, i encountered an error calling the ai model",
+    "assistant reply unavailable due to model error",
+    "new_api_error", "system_cpu_overloaded", "overloaded",
+    "error calling llm", "api_error",
+    "invalid_api_key", "authentication_error", "unauthorized",
+)
+
+# 给用户看的兜底文案。**不带任何内部报错原文** —— 微信里出现
+# 「RateLimitError: 429 …」这种串，用户只会以为机器人坏了。
+QUOTA_REPLY = "（AI 额度用完了，我现在没法回答。等额度恢复后再问我一次。）"
+FALLBACK_REPLY = "（我这会儿想不出来，你的问题我收到了，稍后再问我一次。）"
+
+
+def _looks_like_upstream_error(out: str, total_tokens: int) -> bool:
+    """agent 返回的内容是不是「上游报错被当成回答」。
+
+    三条判据（任一命中即判失败）：
+      1. "Error:" 开头 —— 10-31 / 11-05 实测的网关错误包装形态；
+      2. 命中上游错误特征词（大小写不敏感）—— 12-06 实测的额度耗尽形态；
+      3. usage 全 0 —— nanobot 只发布供应商返回的 usage（runner.py:928
+         「never estimated zeros」），真实生成至少要算 prompt tokens；
+         全 0 = 模型根本没跑起来。
+    误判代价 = 退回单轮 LLM（本来就更弱），远小于把英文报错发给用户。
+    """
+    if not out:
+        return True
+    if out.startswith("Error:"):
+        return True
+    low = out.lower()
+    if any(p in low for p in _UPSTREAM_ERR_PHRASES):
+        return True
+    return total_tokens == 0
+
+
+def _is_quota_error(text: str) -> bool:
+    """报错文本是不是"额度/欠费"类（决定给用户看哪句兜底文案）。"""
+    low = (text or "").lower()
+    return any(p in low for p in (
+        "out of quota", "in arrears", "insufficient_quota", "insufficient credits",
+        "exceeded your current quota", "credit balance too low", "payment required",
+        "token plan", "用量上限", "额度", "rate_limit_error", "ratelimiterror",
+        "429",
+    ))
+
 # 模型名缓存。nanobot 的 /v1/chat/completions 只接受**它自己配的那一个**名字，
 # 传别的直接 400，所以名字必须先问到（问一次够用，300 秒内不重复问）。
 _agent_model_cache = {"ts": 0.0, "model": ""}
@@ -345,20 +403,8 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
             _state["last_error"] = "agent 返回空内容"
         print("[wx-chat] agent 返回空内容", flush=True)
         return None
-    # nanobot 在上游网关失败时仍回 HTTP 200，把错误串当 assistant 内容
-    # （anthropic_provider._handle_error 会把网关 payload 原样包成
-    #  "Error: {payload}" 当模型内容返回，finish_reason="error"）。
-    # 那种字符串绝不能发给微信用户 —— 当失败处理，交给调用方走既有回退。
-    # 判据两条：10-31 实测形态（"Error:" 开头 + usage 全 0）；
-    # 11-05 实测形态（"Error:" 开头 + 网关错误 payload 特征，此时 usage
-    # 可能非 0 —— prompt tokens 已被计费）。特征词取自网关(new-api)与
-    # nanobot 自身的错误包装，真回答以此为开头的概率可忽略。
-    _upstream_err_markers = ("new_api_error", "system_cpu_overloaded",
-                             "overloaded", "Error calling LLM",
-                             "api_error")
-    if out.startswith("Error:") and (
-            total_tokens == 0
-            or any(m in out for m in _upstream_err_markers)):
+    # 上游报错被当成回答 → 当失败处理（判据见 _looks_like_upstream_error）。
+    if _looks_like_upstream_error(out, total_tokens):
         msg = f"agent 上游报错: {out[:200]}"
         with _state_lock:
             _state["last_error"] = msg
@@ -425,7 +471,9 @@ def build_reply(deps, user_id: str, text: str) -> str | None:
         with _state_lock:
             _state["last_error"] = f"{type(exc).__name__}: {exc}"
         print(f"[wx-chat] LLM 失败: {exc}", flush=True)
-        return f"（我这会儿想不出来：{str(exc)[:120]}）\n\n你的消息我收到了，稍后再问我一次。"
+        # 报错原文只进日志/状态，**不进回复**（2026-12-06）：原来把 str(exc) 截断
+        # 塞给用户，微信里出现的是「RateLimitError: 429 …」这种内部串。
+        return QUOTA_REPLY if _is_quota_error(str(exc)) else FALLBACK_REPLY
     return str(out)[:int(conf.get("max_reply_chars") or 1200)]
 
 

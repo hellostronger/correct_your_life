@@ -521,6 +521,84 @@ def record_inbound_context(user_id: str, context_token: str) -> None:
         pass
 
 
+# ---------------- 出站会话状态（2026-12-06） ----------------
+# `sendmessage ret=-2 prepare failed` = 服务端认为这个 bot 没有活跃会话。
+# 实测（12-04 ~ 12-05 两天日志）：只有用户在微信里给 bot 发过消息之后才有一段
+# 时间窗口能推送，窗口过了又全失败；单独调 notifystart 声明在线**救不回来**
+# （12-05 14:36 notifystart ret=0 → 14:38 测试推送仍 prepare failed）。
+#
+# 所以这里不做无限重试（那只会把同一条失败刷满日志），只做两件事：
+#   1. 失败时自动补一次 notifystart 再重试一次 —— 覆盖「进程重启后没声明在线」
+#      这类真能自愈的情况，代价是一次廉价请求；
+#   2. 把「会话断了、从什么时候开始、怎么恢复」记进状态并限频打提示，
+#      页面/接口（/api/notify/wx/inbound 的 session 段）能直接看到。
+_WX_HEAL_MIN_INTERVAL_S = 600       # 自动补 notifystart 的最小间隔
+_WX_HINT_MIN_INTERVAL_S = 1800      # 「需要你发条消息」提示的最小间隔
+_wx_session = {
+    "last_ok_at": 0.0,
+    "prepare_failed_since": 0.0,
+    "last_prepare_failed_at": 0.0,
+    "prepare_failed_count": 0,
+    "last_heal_at": 0.0,
+    "heal_attempts": 0,
+    "last_hint_at": 0.0,
+}
+
+
+def _fmt_ts(ts: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ""
+
+
+def wx_session_status() -> dict:
+    """出站会话健康度。`session_expired=True` = 推送正在被服务端拒绝。"""
+    s = dict(_wx_session)
+    now = time.time()
+    since = s["prepare_failed_since"]
+    return {
+        "session_expired": bool(since),
+        "expired_for_s": int(now - since) if since else 0,
+        "prepare_failed_since": _fmt_ts(since),
+        "last_prepare_failed_at": _fmt_ts(s["last_prepare_failed_at"]),
+        "prepare_failed_count": s["prepare_failed_count"],
+        "last_ok_at": _fmt_ts(s["last_ok_at"]),
+        "heal_attempts": s["heal_attempts"],
+        "last_heal_at": _fmt_ts(s["last_heal_at"]),
+        "recover": ("在微信里给 bot 发一条任意消息即可恢复推送（服务端要求绑定后有交互）。"
+                    if since else ""),
+    }
+
+
+def _wx_note_ok() -> None:
+    _wx_session.update(last_ok_at=time.time(), prepare_failed_since=0.0)
+
+
+def _wx_note_prepare_failed() -> None:
+    now = time.time()
+    if not _wx_session["prepare_failed_since"]:
+        _wx_session["prepare_failed_since"] = now
+    _wx_session["last_prepare_failed_at"] = now
+    _wx_session["prepare_failed_count"] += 1
+
+
+def _wx_try_heal(creds: dict) -> bool:
+    """prepare failed 后补一次 notifystart（限频）。返回是否**发起了**自愈。
+
+    返回 False = 距上次自愈太近，这次不重试（避免每条推送都打一次 notifystart）。
+    """
+    now = time.time()
+    if now - _wx_session["last_heal_at"] < _WX_HEAL_MIN_INTERVAL_S:
+        return False
+    _wx_session["last_heal_at"] = now
+    _wx_session["heal_attempts"] += 1
+    try:
+        s = ensure_session(creds)
+    except Exception as exc:                      # noqa: BLE001
+        print(f"[wx] 会话自愈 notifystart 异常: {type(exc).__name__}: {exc}", flush=True)
+        return True
+    print(f"[wx] 会话自愈 notifystart ret={s.get('ret')} ok={s.get('ok')}", flush=True)
+    return True
+
+
 def _wx_log(title: str, out: dict) -> None:
     """send_wx 的**单一日志出口**：一次调用恰好一条，成功/失败格式统一（F3）。
 
@@ -534,6 +612,12 @@ def _wx_log(title: str, out: dict) -> None:
     else:
         print(f"[wx] 推送失败「{(title or '')[:40]}」: "
               f"{out.get('error') or '未知错误'}", flush=True)
+        if "prepare failed" in (out.get("error") or ""):
+            now = time.time()
+            if now - _wx_session["last_hint_at"] >= _WX_HINT_MIN_INTERVAL_S:
+                _wx_session["last_hint_at"] = now
+                print("[wx] 出站会话已断（prepare failed）：自动 notifystart 救不回来，"
+                      "需要你在微信里给 bot 发一条任意消息才能恢复推送。", flush=True)
 
 
 def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
@@ -568,14 +652,29 @@ def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
     text = f"{title}\n\n{content}" if content else title
     results, ok_any = [], False
     for uid in recips:
-        try:
-            ilink_client.send_message(
-                creds["bot_token"], creds.get("baseurl") or ilink_client.BASE_URL,
-                uid, text, context_token=_context_token_for(uid))
+        err = ""
+        for attempt in (1, 2):
+            try:
+                ilink_client.send_message(
+                    creds["bot_token"], creds.get("baseurl") or ilink_client.BASE_URL,
+                    uid, text, context_token=_context_token_for(uid))
+                err = ""
+                break
+            except Exception as exc:                  # noqa: BLE001
+                err = f"{type(exc).__name__}: {exc}"
+                # 第一次失败且是「没活跃会话」→ 补一次 notifystart 再试一次。
+                # 限频：两次自愈间隔 < _WX_HEAL_MIN_INTERVAL_S 时不重试。
+                if attempt == 1 and "prepare failed" in err and _wx_try_heal(creds):
+                    continue
+                break
+        if not err:
             results.append({"uid": uid, "ok": True})
             ok_any = True
-        except Exception as exc:
-            results.append({"uid": uid, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            _wx_note_ok()
+        else:
+            if "prepare failed" in err:
+                _wx_note_prepare_failed()
+            results.append({"uid": uid, "ok": False, "error": err})
     out = {"ok": ok_any, "channel": "wx", "results": results}
     if not ok_any:
         first = next((r["error"] for r in results if r.get("error")), "未知错误")
@@ -584,9 +683,9 @@ def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
         # 「这个 bot 客户端没有活跃会话」—— 绝大多数情况是没调 notifystart
         # （服务重启后没人重新声明在线），而不是消息内容有问题。
         if "prepare failed" in first:
-            out["hint"] = ("iLink 返回 prepare failed：该 bot 当前没有活跃会话。"
-                           "点「重建会话」重新声明在线即可；仍失败则需在微信里"
-                           "给 bot 发一条消息（微信侧要求绑定后至少有一次交互）。")
+            out["hint"] = ("iLink 返回 prepare failed：该 bot 当前没有活跃会话（已自动补一次 "
+                           "notifystart）。服务端要求绑定后有交互才能出站 —— "
+                           "在微信里给 bot 发一条任意消息即可恢复推送。")
         elif fallback:
             out["hint"] = ("收件人是绑定者兜底（没收到过入站消息）。"
                            "在微信里给 bot 发一条后会记下 context_token，更稳。")
