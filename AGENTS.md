@@ -4,6 +4,56 @@
 
 ---
 
+### ❄️ 表格横向滚动冻结「代码/名称」列（2026-12-08，用户「左右滚动的时候，代码 名称 这两个要冻结展示」）
+
+**需求**：自选股表 19 列、持仓表 14 列，横向滚动时「代码/名称」必须留在左侧可见（纯前端改造）。
+
+**实现**（只改 `static/index.html`，无后端/DB 改动）：
+- 用法：目标 `<table>` 加 `data-frozen="N"`（N=从左往右冻结列数）。当前：自选股表 N=3
+  （勾选框+代码+名称）、持仓表/清仓模拟/月度归因/区间波动 N=2（代码+名称）。
+- `setupFrozenTable()`：给表头与每行前 N 个单元格打 `.fzc / .fzc-j`；**colspan>1 的合并单元格跳过**
+  （自选表锚定展开子行是 `<td colspan="19">`，整行展开不能冻）。
+- 每列 `left` 偏移 = 前面各列**实际渲染宽度**之和，写成表元素上的 CSS 变量 `--fz0..--fzN-1`
+  （写在表元素上，各表互不干扰）。列宽会随名称/均线/行情变 → `MutationObserver`（行重绘）
+  + `ResizeObserver`（布局/标签页显隐变化）实时重算，**不写死像素**。
+- 层级：表体冻结格**不加** z-index（sticky+z-index:auto 已能盖住普通流单元格，但要让位给全局
+  `th{z-index:1}`，否则纵向滚动时冻结格会盖住表头）；表头冻结格 `z-index:2`。
+- `.watch-scroll` 改为 `margin-left:0; padding-left:0`：sticky 原点必须与表格内容原点重合，
+  否则横向滚动起点会跳 4px（原来靠 `.table-scroll` 的 -4/+4 负边距内缩技巧）。
+- 镜像表头 `#wf-head-mirror`：克隆的 th 是 `position:static` → 冻结格改 `position:relative;left:0`，
+  再单独 `translateX(scrollLeft)` 抵消镜像表整体 `-scrollLeft` 位移；`--fz*` 变量要从源表复制
+  （镜像表不在源表子树里，不会继承 CSS 变量）。
+
+**验证**：`frozen_cols_render_test.js` **12/12**（主脚本语法自检 + 打类 + 跳合并格 + 偏移计算 +
+padding 补偿 + 行重绘重算 + N=2 + 静态接线）；既有 7 份前端渲染测试全过。真机（内置浏览器）：
+自选表横向滚 142.7px 后代码列 left 144→144、名称 202→202 不动，现价 341.8→199.1 正常左移；
+镜像表头逐列与真实表头对齐 ≤0.6px；持仓表滚 300px 后代码 113→113、名称 190.9→190.8 不动；
+切走再切回标签页偏移自动重算（0/0/0 → 0/31/89.05）；竖向滚动时表头不被冻结格遮挡。
+
+**坑**：① 表体冻结格若也加 z-index，会盖住 sticky 表头（表头是 z-index:1，冻结格得让位）；
+② 冻结列容器的 `padding-left` 必须为 0，否则 sticky 原点与内容原点错位、滚动起点跳 4px；
+③ 镜像表头在源表子树之外，CSS 变量不会继承，必须显式复制；④ 标签页隐藏时表格宽度为 0，偏移会被
+算成 0，靠 ResizeObserver 在重新显示时重算。
+
+### 📦 101 部署：stock-advisor 容器（2026-12-08 用户「修改后101服务器部署更新代码后的服务」）
+
+**101 上的形态**（不是 git 部署，别用 git pull 的思路）：
+- 应用代码是**平铺拷贝** `/opt/build/stock-advisor/`（无 .git）+ 镜像 `stock-advisor:1.0.0`
+  （1.82GB，构建配方 `/opt/build/Dockerfile`：COPY stock-advisor/ → /opt/stock-advisor/）。
+- 容器 `stock-advisor`：`docker run` 起的（**没有 compose**，labels 为空），端口 18686→8686，
+  挂载 `/opt/stock-advisor-data`→`/opt/stock-advisor/data`、`/opt/sa.env`→`/opt/.env`(ro)，
+  USER=svc，重启策略 unless-stopped。
+- ⚠️ 镜像里的 HEALTHCHECK 写的是 `curl 127.0.0.1:8080/health`——8080 是**数据服务**的端口，
+  本容器里应用在 8686 → 容器永远 unhealthy。重建时用 `--health-cmd` 覆盖成 `curl -fsS
+  http://127.0.0.1:8686/`（应用没有 /health 路由，根路径返回首页最便宜）。
+- ⚠️ `/opt/build/stock-advisor/app.py` 比 origin/main **多**一段服务端增强（对话 agent 的
+  紧凑指数行情端点 INDEX_SYMBOLS，2026-11-29 加）→ 部署时**只叠加 static/index.html**，
+  不要用仓库版本覆盖 app.py，否则抹掉线上增强。
+- 磁盘常年紧张（2026-12-08 实测 100% 满、仅剩 157M）→ **只做叠层构建**
+  （`FROM stock-advisor:1.0.0` + COPY 一个文件，新层几百 KB），不要全量重建；
+  必要时先 `docker builder prune -f`（2026-12-08 实测可释放 ~721MB build cache）。
+
+
 ### 🗄 侧车落库：持仓锚点 / 银证转账 / 锚定配置 → 101 PostgreSQL（2026-11-30，用户要求）
 
 用户原话「含你的资金流水/持仓锚点/锚定配置 这些应该落101数据库，改造一下项目」。

@@ -140,7 +140,8 @@
      「视口 − 吸顶导航条实际高度」（--watch-max 由 syncWatchMaxH() 在
      load/resize 时写入）：表格撑满导航条以下的视口时，页面再怎么滚表头
      都不会被导航条盖住；窗口尺寸变化自适应。 */
-  .watch-scroll { overflow: auto; max-height: var(--watch-max, 62vh); }
+  .watch-scroll { overflow: auto; max-height: var(--watch-max, 62vh);
+                  margin-left: 0; padding-left: 0; }
   /* 镜像表头：容器顶边被吸顶导航条盖住时，把表头以 fixed 呈现在导航条正下方
      （容器内 sticky 的表头此时会被导航条挡住）。列宽/横向位移/全选框全同步。 */
   #wf-head-mirror { position: fixed; z-index: 39; overflow: hidden;
@@ -148,6 +149,24 @@
                     box-shadow: 0 2px 8px rgba(0,0,0,.18); display: none; }
   #wf-head-mirror table { margin: 0; }
   #wf-head-mirror th { position: static; }
+  /* ---------- 冻结列（2026-12-08 用户要求：左右横向滚动时「代码/名称」冻结在左侧）----------
+     实现：position:sticky + left 偏移。left 不写死像素——JS（setupFrozenTable）按实际
+     渲染列宽把偏移写成表元素上的 CSS 变量 --fz0/--fz1/--fz2，各表互不干扰。
+     容器 padding-left 必须为 0（.watch-scroll 已显式归零），否则 sticky 原点与表格
+     内容原点错开，横向滚动起点会跳几个像素。
+     层级：表体冻结格**不加** z-index——sticky + z-index:auto 已能盖住普通流单元格，
+     但要让位给全局 th 的 z-index:1，否则纵向滚动时冻结格会盖住表头；
+     表头冻结格 z-index:2，压住同排的非冻结 th（否则右边的表头会盖住左边的冻结列）。 */
+  .fzc { position: sticky; background: var(--card); }
+  .fzc-0 { left: var(--fz0, 0px); }
+  .fzc-1 { left: var(--fz1, 0px); }
+  .fzc-2 { left: var(--fz2, 0px); }
+  .fzc-3 { left: var(--fz3, 0px); }
+  .fzc-last { box-shadow: 1px 0 0 var(--border); }
+  thead th.fzc { z-index: 2; }
+  /* 镜像表头里的冻结列：克隆出来的 th 是 position:static（见上），改成 relative 才能
+     让 z-index 生效；left 归零——镜像靠 translateX 与真实表头对位（见 syncWatchMirror）。 */
+  #wf-head-mirror th.fzc { position: relative; left: 0; z-index: 2; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border);
            font-size: 13px; white-space: nowrap; }
@@ -831,7 +850,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
         <input id="perf-dca" type="number" min="1" step="1" style="width:64px" onchange="perfParamsChanged()" title="每次定投股数（默认 100）">
       </div>
       <div class="table-scroll watch-scroll">
-      <table>
+      <table data-frozen="3">
         <thead><tr>
           <th style="width:26px"><input type="checkbox" id="wf-sel-all" onchange="wfToggleAll(this.checked)" title="全选（区间波动对比）"></th>
           <th>代码</th><th>名称</th><th>现价</th><th>涨跌幅</th>
@@ -873,7 +892,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <canvas id="wf-cv" class="chart" height="260" aria-label="归一化波动对比曲线（基准=100）"></canvas>
       <div id="wf-legend" class="row" style="gap:10px;flex-wrap:wrap;margin-top:6px;font-size:11.5px"></div>
       <div class="tbl-scroll" style="max-height:280px;margin-top:8px">
-        <table class="tbl">
+        <table class="tbl" data-frozen="2">
           <thead><tr><th>代码</th><th>名称</th><th>现价</th><th>涨跌幅</th><th>基准价(日)</th>
             <th>区间最高(日)</th><th>区间最低(日)</th></tr></thead>
           <tbody id="wf-body"></tbody>
@@ -1286,7 +1305,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
         <button class="btn sm" onclick="openCostCalc('')" title="按拟买价与股数，预估加仓后摊薄成本">🧮 加仓试算</button>
       </div>
       <div class="tbl-scroll">
-      <table class="hold-table">
+      <table class="hold-table" data-frozen="2">
         <thead><tr>
           <th>代码</th><th>名称</th><th>持股</th><th>摊薄成本</th><th>现价(¥)</th>
           <th>市值(¥)</th><th>浮动盈亏(¥)</th><th>已实现盈亏(¥)</th><th>累计总盈亏(¥)</th>
@@ -1315,7 +1334,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       </div>
       <div id="liq-summary" class="muted" style="margin:8px 0 2px">选一个日期，看那天收盘清仓的累计盈亏</div>
       <div class="tbl-scroll">
-        <table class="hold-table" id="liq-table">
+        <table class="hold-table" id="liq-table" data-frozen="2">
           <thead><tr>
             <th>代码</th><th>名称</th>
             <th class="wrap" title="所选日收盘时的持股（之后卖了也不影响这一列）">清仓日持股</th>
@@ -1580,7 +1599,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       </div>
       <div id="attr-summary" class="muted" style="margin:8px 0 2px">加载中…</div>
       <div class="tbl-scroll">
-        <table class="hold-table" id="attr-table">
+        <table class="hold-table" id="attr-table" data-frozen="2">
           <thead><tr>
             <th>代码</th><th>名称</th><th>期初股数</th><th>期末股数</th>
             <th class="wrap" title="上月末最后一个交易日收盘（前复权）">期初价</th>
@@ -9442,6 +9461,19 @@ function _applyWatchMirror() {
     if (dstThs[i]) { dstThs[i].style.width = th.offsetWidth + 'px'; dstThs[i].style.boxSizing = 'border-box'; }
   });
   t2.style.transform = `translateX(${-wrap.scrollLeft}px)`;
+  // 冻结列（2026-12-08）：镜像表整体跟着横向滚动，但冻结列必须留在左侧不动——
+  // 给镜像里的冻结 th 单独补 translateX(scrollLeft) 抵消整体位移。
+  // --fz* 偏移变量写在源表元素上，镜像表不在它的子树里 → 复制过来。
+  const srcTable = wrap.querySelector('table');
+  if (srcTable && srcTable.style) {
+    for (let i = 0; i < srcTable.style.length; i++) {
+      const pn = srcTable.style[i];
+      if (pn && pn.indexOf('--fz') === 0) t2.style.setProperty(pn, srcTable.style.getPropertyValue(pn));
+    }
+  }
+  dstThs.forEach((th) => {
+    if (th.classList && th.classList.contains('fzc')) th.style.transform = `translateX(${wrap.scrollLeft}px)`;
+  });
 }
 window.addEventListener('scroll', () => syncWatchMirror(), { passive: true });
 window.addEventListener('resize', () => syncWatchMirror());
@@ -15993,6 +16025,75 @@ async function loadNewsFilter() {
       items.map(i => `<option value="${i.code}">${i.code} ${esc(i.name)}</option>`).join('');
   } catch { /* 忽略 */ }
 }
+
+// ---- 冻结列（2026-12-08 用户要求：表格左右横向滚动时「代码/名称」冻结在左侧）----
+// 用法：目标表加 data-frozen="N"（N = 从左往右冻结的列数）。当前：
+//   自选股表 N=3（勾选框 + 代码 + 名称）；持仓/清仓模拟/月度归因/区间波动 N=2（代码 + 名称）。
+// 实现要点：
+//  1) 给表头与每行前 N 个单元格加 .fzc / .fzc-j；colspan>1 的合并单元格跳过
+//     （自选表的锚定展开子行是 <td colspan="19">，整行展开不能冻）。
+//  2) 每列的 left 偏移 = 它前面各列实际渲染宽度之和，写成表元素上的 CSS 变量
+//     --fz0..--fzN-1（写在表元素上，各表互不干扰）。列宽会随名称/均线/行情变化，
+//     所以用 MutationObserver（行重绘）+ ResizeObserver（布局变化）实时重算，不写死像素。
+//  3) 层级：表体冻结格**不加** z-index——sticky + z-index:auto 已能盖住普通流单元格，
+//     但要让位给全局 th 的 z-index:1，否则纵向滚动时冻结格会盖住表头；
+//     表头冻结格 z-index:2，压住同排的非冻结 th。
+//  4) 镜像表头（#wf-head-mirror）里的克隆 th 另行处理，见 syncWatchMirror()。
+function _frozenScrollParent(el) {
+  let p = el.parentElement;
+  while (p) {
+    const ov = getComputedStyle(p).overflowX;
+    if (ov === 'auto' || ov === 'scroll') return p;
+    p = p.parentElement;
+  }
+  return null;
+}
+
+function setupFrozenTable(table) {
+  const n = parseInt(table.dataset.frozen || '0', 10);
+  if (!n || n < 1) return;
+  const wrap = _frozenScrollParent(table);
+  if (!wrap) return;                      // 没有横向滚动容器 → 冻结无意义
+  const apply = () => {
+    // (1) 打类
+    table.querySelectorAll('tr').forEach(tr => {
+      let j = 0;
+      for (const cell of tr.cells) {
+        if (j >= n) break;
+        if (cell.colSpan > 1) break;       // 合并单元格不冻结
+        cell.classList.add('fzc', 'fzc-' + j);
+        if (j === n - 1) cell.classList.add('fzc-last');
+        j++;
+      }
+    });
+    // (2) 算 left 偏移（容器 padding-left 会让 sticky 原点与表格内容原点错开 → 补上）
+    const head = table.querySelector('thead tr');
+    if (!head) return;
+    const pad = parseFloat(getComputedStyle(wrap).paddingLeft) || 0;
+    let acc = 0;
+    for (let j = 0; j < n; j++) {
+      const c = head.cells[j];
+      if (!c) break;
+      table.style.setProperty('--fz' + j, (pad + acc).toFixed(2) + 'px');
+      acc += c.getBoundingClientRect().width;
+    }
+  };
+  apply();
+  const mo = new MutationObserver(() => apply());
+  mo.observe(table, { childList: true, subtree: true });
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(() => apply());
+    ro.observe(table);
+  }
+}
+
+function initFrozenCols() {
+  document.querySelectorAll('[data-frozen]').forEach(el => {
+    const table = el.tagName === 'TABLE' ? el : el.querySelector('table');
+    if (table) setupFrozenTable(table);
+  });
+}
+initFrozenCols();
 
 // ---- 首屏引导 ----
 // 注意 market 是默认激活的页，**不会**经过 switchTab()，所以它的 loader 在
