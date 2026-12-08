@@ -53,6 +53,15 @@ padding 补偿 + 行重绘重算 + N=2 + 静态接线）；既有 7 份前端渲
   （`FROM stock-advisor:1.0.0` + COPY 一个文件，新层几百 KB），不要全量重建；
   必要时先 `docker builder prune -f`（2026-12-08 实测可释放 ~721MB build cache）。
 
+**2026-12-08 实际部署（冻结列上线）**：
+1. 本地先 `git pull --ff-only` 到 origin/main（本地原本落后 7 个提交，而 101 上跑的 index.html 已等于 origin/main —— 拿本地旧版部署会**回退线上前端**）；把冻结列改动重放到新基线再提交（`df96028`）。
+2. 101 上：`docker builder prune -f` 释放 721MB（磁盘 100% → 98%）→ 备份 `static/index.html.bak.20261208_181717` → scp 新文件（sha256 逐字节一致）→ 叠层构建 `stock-advisor:1.0.1`（1 秒）→ 校验镜像内 sha256 一致、镜像 ID 变了（1.0.0 保留可回滚）。
+3. 🔴 **重建容器必须显式覆盖 CMD**：镜像 CMD 是 `... & wait -n`，101 的 /bin/sh 是 dash **不支持 `wait -n`** → 容器起来就 `sh: 1: wait: Illegal option -n` 循环重启 exit 2；旧容器当初就用 `docker run ... sh -c '... & wait'` 覆盖，照抄旧容器 inspect 参数即可。
+4. 🔴 **日志轮转也要照抄**：旧容器 `--log-opt max-size=50m --log-opt max-file=3`，漏了就变成无上限 json-file（磁盘只剩 800M 的机器上是慢性自杀）。
+5. 健康检查：镜像自带 `curl 127.0.0.1:8080/health`（8080 是**数据服务**端口，本容器应用在 8686）→ 永远 unhealthy；重建时用 `--health-cmd='curl -fsS http://127.0.0.1:8686/'` 覆盖。
+6. 验收（外部真请求）：`GET http://101.43.25.101:18686/` → 200 / 880886 bytes / data-frozen×6 / 上游 intraday 特性仍在；`/api/watchlist?with_quotes=false` 200；`/api/holdings` 200；无头 Chrome `--dump-dom` 线上实测 `--fz0:0.00px --fz1:31.00px --fz2:89.05px` 且表体 `<td class="fzc fzc-1">600519</td>`。
+7. 收尾：删掉回滚容器（镜像 1.0.0 留着），磁盘回到 1013M；本地也重启了 8686（拉取后本地后端代码变新）。
+
 
 ### 🗄 侧车落库：持仓锚点 / 银证转账 / 锚定配置 → 101 PostgreSQL（2026-11-30，用户要求）
 
