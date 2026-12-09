@@ -4,6 +4,71 @@
 
 ---
 
+### 🎯 微信 bot「问买什么 / 哪个行业」要用真数据（2026-12-09，用户「问他有无值得买入的股，怎么没用作用，修复一下」）
+
+**症状**：微信问「最近有什么行业值得投资的吗」「有没有值得买入的股」，bot 回
+「板块指数、资金流、机构信号这套工具查不了……只能给线索」——等于没答。
+
+**真因（三层叠加）**：
+1. **MCP 里根本没有选股/行业/评审工具**（原来只有 11 个：持仓/自选/行情/新闻/做T/…），
+   而 app.py 早就有 `/api/sector/*`、`/api/discover/*`、`/api/trade-review`、
+   `/api/inst/*`、`/api/market-temperature` —— **有数据，只是没接出来**。
+2. **`wx_chat.AGENT_STYLE` 白纸黑字写着这些"当前查不了"**，还引用了一个
+   **根本不存在的工具名** `mcp_stock_stock_trade_review`。真实前缀是
+   `mcp_{server}_{tool}` = `mcp_trading_*`（nanobot `agent/tools/mcp.py:714`：
+   `self._name = _sanitize_mcp_tool_name(f"mcp_{server_name}_{tool_def.name}")`）
+   → 模型照着说"查不了"，于是答得很废。
+3. **`stock_watchlist` 工具本来就是坏的**：`_TIMEOUT=8`，而
+   `/api/watchlist?with_quotes=1` 实测稳定 **10.4~10.6s** → **每次都超时**
+   （容器内实测返回 ReadTimeout）。agent 看不到自选行情。
+
+**修法**：
+
+| 文件 | 改动 |
+|---|---|
+| `mcp/trading_mcp.py` | 新增 6 个只读工具（11 → **17**），见下表；`_TIMEOUT` 8 → **20**（`stock_watchlist` 专用 **28**）；新增 `_Budget`（组合端点自己算总时间预算 ≤25s） |
+| `wx_chat.py` | AGENT_STYLE 工具清单/路由硬规则/选股提问硬规则全面改写；买卖评审工具名改成真实的 `mcp_trading_trade_review`；新增「选股/行业类提问」硬规则段；回复长度硬上限 400 → **250 字**；新增 `_is_placeholder_reply` → **换新 session 重试一次** |
+| `~/.nanobot/config.json`（镜像内） | `toolTimeout` 30 → **60**（agent 并发调工具时 app 是**单 worker**，会排队） |
+
+新工具（全部只读、数据只经本机 8686）：
+
+| 工具 | 端点 | 实测 | 回答什么 |
+|---|---|---|---|
+| `sector_rank` | /api/sector/digest+status | 1.6s | 板块轮动排名（主线候选/领涨领跌/评分口径） |
+| `stock_screen` | watchlist-ma+fundamental+quotes+perf | 1.2s | 自选按**客观条件**筛（多头排列/盈利/增长/破净/股息/距高点），返回**指标原值** |
+| `stock_candidates` | /api/discover/candidates+new-listings | 0.1s | 候选池与最近新股（带原文证据） |
+| `trade_review` | /api/trade-review | 1.9s | 拟执行买卖评审（支持/谨慎/劝住/无法评审 + 反对理由 + 改口条件） |
+| `inst_signals` | /api/inst/signals/{code} | 0.1s | 研报评级 + 机构/社保持仓（卖方观点、滞后） |
+| `market_context` | /api/market-temperature+macro | 0.1s | 市场温度（PE 十年分位）+ 主要国债收益率 |
+
+**占位串守卫**：nanobot 跑完工具却没给出最终答案时回
+`"I completed the tool steps but couldn't produce a final answer. Please try again or narrow the task."`
+—— **usage 非 0**，所以 12-06 加的 usage 判据接不住，用户收到的是英文串。
+新增 `_is_placeholder_reply` 认这个串 → **换新 session 重试一次**（额度/网关错误**不**重试，
+重试也是白等）。
+
+**验证**：
+- 离线：`mcp/trading_mcp_test.py` **46/46**、`wx_session_test.py` **59/59**。
+  ⚠ trading_mcp_test 之前**本来就是红的**（注册集漏了 `market_quotes`；`_MAX_CHARS`
+  11-29 从 6000 提到 400000 后截断断言没跟着改）—— 本轮一并修好。
+- 容器内 stdio 握手：**17 个工具**（原 11）。
+- 101 真机 E2E（agent 实调，非模拟）：
+  - 「最近有什么行业值得投资」→ **265 字**：半导体 64.5 / 油气 58.7 / 汽车零部件 49.6
+    + 领跌 + 温度 + 「这是横截面排序不是预测」提示；
+  - 「有没有值得买入的股」→ **443 字**：自选 54 只里筛出 2 只（600519 / 000158）
+    + 另 2 只高股息破净（600036 / 601398）+ 新股不追 + 「要看全部我再列」。
+  - 首轮 E2E 出现"自选列表接口这次超时没取到" → `stock_watchlist` 专用 28s 后消失。
+- 部署：`stock-advisor:1.0.4` → **1.0.5**（叠层，FROM 上一版；磁盘 100% 满，禁止全量重建）。
+  1.0.5 = 1.0.4 + wx_chat.py（长度/选股规则）+ trading_mcp.py（watchlist 28s）+ nanobot 配置（60s）。
+
+**坑**：
+① nanobot 工具名是 `mcp_{server}_{tool}`，AGENT_STYLE 写错名字 = 模型永远调不到；
+② MCP 工具超时比 app 端点慢 → 工具"看起来坏了"其实是超时不够；
+③ app 是**单 worker**，agent 并发调工具会排队 → 组合端点的工具必须自己算预算；
+④ 板块评分 = 当日涨幅(0-40) + 主力资金(0-30) + 涨停家数(0-20) + 5日动量(0-10)，
+   是**横截面排序不是预测**，转述时必须说清，否则等于荐股；
+⑤ `stock_screen` 里"数据缺字段（growth=null）不算命中"，别把缺数据当满足条件。
+
 ### ❄️ 表格横向滚动冻结「代码/名称」列（2026-12-08，用户「左右滚动的时候，代码 名称 这两个要冻结展示」）
 
 **需求**：自选股表 19 列、持仓表 14 列，横向滚动时「代码/名称」必须留在左侧可见（纯前端改造）。

@@ -299,6 +299,85 @@ notifier.ensure_session = _orig_ensure
 ilink_client.send_message = _orig_send
 _reset_session()
 
+
+# ---------------- D. nanobot 占位串与重试（2026-12-09） ----------------
+print("D. 占位串识别与重试")
+
+PLACEHOLDER = ("I completed the tool steps but couldn't produce a final answer. "
+               "Please try again or narrow the task.")
+
+ck(wx_chat._looks_like_upstream_error(PLACEHOLDER, 4321) is True,
+   "nanobot 占位串 + usage 非 0 → 也判失败（旧判据漏过，用户收到英文串）")
+ck(wx_chat._is_placeholder_reply(PLACEHOLDER) is True, "占位串可识别")
+ck(wx_chat._is_placeholder_reply("纳指涨 1.2%。") is False, "正常回答不算占位串")
+ck(wx_chat._is_placeholder_reply(ARREARAGE) is False,
+   "额度报错不算占位串（不浪费一次重试）")
+
+# D2：占位串 → 换 session 重试一次后拿到正常回答
+# （B 段结尾把 _agent_model 还原成了真实探测，这里要重新 stub，否则打不到 agent）
+wx_chat._agent_model = lambda conf: "MiniMax-M3.1-Flash"
+_posts = []
+
+
+def _seq_post(url, json=None, timeout=None, proxies=None, **kw):
+    import requests
+    _posts.append(json)
+    payload = _agent_payload(PLACEHOLDER, 4321) if len(_posts) == 1 else _agent_payload(
+        "今天主线是半导体，自选里站上均线的那几只可以看看。", 4321)
+    return _Resp(status=200, payload=payload)
+
+
+import requests as _rq
+_orig_post2 = _rq.post
+_rq.post = _seq_post
+try:
+    out = wx_chat._agent_call("最近有什么行业值得投资的吗", "wx:u1", _conf)
+finally:
+    _rq.post = _orig_post2
+ck(out == "今天主线是半导体，自选里站上均线的那几只可以看看。",
+   f"占位串 → 重试一次后拿到正常回答，实际 {out!r}")
+ck(len(_posts) == 2, f"确实重试了一次（共 {len(_posts)} 次请求）")
+ck(_posts[0]["session_id"] != _posts[1]["session_id"],
+   "重试换新 session（不让模型看见自己上一轮说过同样的话）")
+
+# D3：额度报错不重试（上游真出不来，重试只是白等）
+_posts2 = []
+
+
+def _quota_post(url, json=None, timeout=None, proxies=None, **kw):
+    _posts2.append(json)
+    return _Resp(status=200, payload=_agent_payload(ARREARAGE, 0))
+
+
+_orig_post3 = _rq.post
+_rq.post = _quota_post
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u1", _conf)
+finally:
+    _rq.post = _orig_post3
+ck(out is None and len(_posts2) == 1,
+   f"额度报错不重试（只 {len(_posts2)} 次请求）")
+
+# ---------------- E. AGENT_STYLE 的选股能力 ----------------
+print("E. AGENT_STYLE 选股能力")
+
+style = wx_chat.AGENT_STYLE
+ck("mcp_stock_stock_trade_review" not in style,
+   "旧的错误工具名（mcp_stock_stock_trade_review）已从风格块移除")
+ck("mcp_trading_trade_review" in style,
+   "买卖评审指向真实工具名 mcp_trading_trade_review")
+for _t in ("sector_rank", "stock_screen", "stock_candidates", "trade_review",
+           "inst_signals", "market_context"):
+    ck(_t in style, f"风格块列出 {_t}")
+ck("**当前查不了**" not in style, "不再宣称板块/机构信号/交易评审查不了")
+ck("查不了" in style, "仍保留'查不到就如实说'的兜底口径")
+ck("不许说" in style, "选股问题明确禁止回答'查不了'")
+ck("不许自己编目标价" in style, "选股问题禁止编目标价/涨跌幅预测")
+ck("选股/行业类提问" in style, "风格块含选股类提问硬规则段")
+ck("整条 ≤200 字" in style, "选股回答有整条字数上限")
+ck("一次只答他问的那件事" in style, "选股回答要求只答被问的那件事")
+ck("超过 250 字" in style, "回复长度硬上限收紧到 250 字")
+
 print()
 if FAILS:
     print(f"{len(FAILS)}/{N} FAILED:")

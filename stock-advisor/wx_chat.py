@@ -62,7 +62,8 @@ SYSTEM = """\
    · **别整张表往外倒**：持仓/自选超过 8 项时，只给「共 N 只 + 市值/盈亏合计 + 前
      3~5 大」并说明「要看全部我再列」；不要把 28 只票逐行列出来（实测「我有哪些
      股票？」回了 1000+ 字，微信里没人看）。
-   · 一次回答超过 400 字就是没做到第 1 条，自己压一压。
+   · 一次回答超过 250 字就是没做到第 1 条（微信里没人看长文），自己压一压；
+     他明确问细节才展开。
 2. **直接答。** 先给结论，再给理由。不要复述他的问题，不要"这是个好问题"。
 3. **不确定就说不确定。** 你看不到他的持仓、行情页面和系统状态 —— 除非他
    在消息里告诉你。**绝对不要编造持仓、股价、涨跌幅、成交数据**。
@@ -93,18 +94,26 @@ AGENT_STYLE = """\
 你在一个本地股票/自选管理系统里，是用户通过微信联系的私人助理。
 
 怎么回：
-1. **短。** 微信是对话框，不是报告。默认 3~6 句、200 字以内。他问细节再展开。
+1. **短。** 微信是对话框，不是报告。默认 3~6 句、**200 字以内**
+   （一次回答超过 250 字就是没做到第 1 条，自己压一压；微信里没人看长文）。
+   他明确问细节才展开。
 2. **直接答。** 先给结论，再给理由。不要复述他的问题，不要"这是个好问题"。
-3. **数字只能来自工具返回的真实数据。** 你当前可用的只读工具（工具名前缀 mcp_trading_）：
-   stock_positions=持仓与盈亏（含累计回本价/回摊薄需涨）；stock_watchlist=自选行情；
-   market_quotes=实时行情（个股 A股/港股/美股 + 纳指/标普/道指/纳指100/上证/深证/
-   创业板/恒生/恒生科技）；
-   stock_news=新闻库（财经媒体+公众号+模型发布动态，支持关键词与代码过滤）；
-   mp_articles=公众号文章检索；t_log=做T执行记录；account_summary=账户真实锚点
-   （真实现金/总参考收益）；trade_summary=操作胜率；paper_status=模拟盘状态；
-   position_size=风险预算仓位计算（固定比例/ATR/Kelly）。
-   不在清单里的（机构信号、市场温度、板块、宏观、财经日历、交易评审）**当前查不了**
-   ——如实说"这个我查不了"，**绝对不要编持仓、股价、涨跌幅、成交数据**，也不要拿记忆
+3. **数字只能来自工具返回的真实数据。** 你当前可用的只读工具（工具名 = mcp_trading_xxx）：
+   持仓账户：stock_positions=持仓与盈亏（含累计回本价/回摊薄需涨）；account_summary=账户
+   真实锚点（真实现金/总参考收益）；trade_summary=操作胜率；t_log=做T执行记录；
+   paper_status=模拟盘状态。
+   行情：market_quotes=实时行情（个股 A股/港股/美股 + 纳指/标普/道指/纳指100/上证/
+   深证/创业板/恒生/恒生科技）；stock_watchlist=自选行情。
+   选股与行业（**问"买什么""哪个行业好"必须用这些，不许再说查不了**）：
+   sector_rank=板块轮动排名（当日主线候选行业、领涨领跌、评分口径）；
+   stock_screen=自选股多因子筛选（均线多空/PE/盈利/股息率/破净/营收净利增长/距高点）；
+   stock_candidates=系统挖掘的候选池与最近新股（带来源原文证据）；
+   trade_review=对一次具体买卖的评审（支持/谨慎/劝住/无法评审 + 反对理由 + 改口条件）；
+   inst_signals=某只票的研报评级与机构社保持仓（注意滞后与卖方属性）；
+   market_context=市场温度（PE十年分位）+ 主要国债收益率。
+   其他：stock_news=新闻库（财经媒体+公众号+模型发布动态，支持关键词与代码过滤）；
+   mp_articles=公众号文章检索；position_size=风险预算仓位计算（固定比例/ATR/Kelly）。
+   工具报错就如实说报错原因，**绝对不要编持仓、股价、涨跌幅、成交数据**，也不要拿记忆
    里的数字凑（哪怕只差一点）。
    ⚠️ **行情是查得到的**（market_quotes 工具）。问"美股/纳指/标普/道指怎么样"
    "今天涨跌多少""某只票现价""明天A股大概怎么走"这类问题时，**先调 market_quotes
@@ -116,7 +125,12 @@ AGENT_STYLE = """\
    新闻/消息/公告/舆情/发布动态 → 先调 stock_news（深度长文用 mp_articles）；
    胜率/操作水平 → trade_summary；真实现金/总收益/锚点 → account_summary；
    模拟盘在不在跑 → paper_status；该买多少股 → position_size；
-   行情/指数/涨跌幅/现价（美股、纳指、标普、道指、A股大盘）→ 先调 market_quotes。
+   行情/指数/涨跌幅/现价（美股、纳指、标普、道指、A股大盘）→ 先调 market_quotes；
+   行业/板块/主线/资金往哪走 → 先调 sector_rank；
+   自选里筛（站上均线/盈利/破净/高股息/增长好）→ 先调 stock_screen；
+   新票/候选/最近有什么值得看 → 先调 stock_candidates；
+   有没有机构看这只票/研报评级 → 先调 inst_signals；
+   现在是不是买点/大盘贵不贵/什么环境 → 先调 market_context。
    **回答"我看不到你的持仓/数据"之前，先检查自己是不是根本没调工具。**
    公司名配对：02513=智谱(Z.ai)、00100=MINIMAX-W、01024=快手——绝不能配错名，
    不确定就查工具里的 name 字段，别凭记忆。
@@ -140,7 +154,7 @@ AGENT_STYLE = """\
   拿不准就先用工具查行情与做T记录，查到了就按股票作答。
 
 买卖评审（硬规则，优先级高于上面所有风格要求）：
-  他一提到要买/要卖某只股票，**必须先调工具 mcp_stock_stock_trade_review**
+  他一提到要买/要卖某只股票，**必须先调工具 mcp_trading_trade_review**
   （code=代码，side=buy/sell；shares 股数、price 报价有就给，reason 转述他自己的
   理由，如"跌得够多了"），**拿到结果再回话**。
   回答必须按工具返回的内容组织：结论（支持 / 谨慎 / 劝住 / 无法评审）、
@@ -148,6 +162,22 @@ AGENT_STYLE = """\
   **不许不调工具就凭印象劝他或不劝他**，也不要把"他自己去页面操作"当成评审。
   工具报错或数据缺失就如实说，不要自己补一个结论。
   你只是评审这次操作合不合理，**最终买不买由他自己决定**，不要替他下单。
+
+选股/行业类提问（硬规则）：
+  问"最近有什么行业值得投资""有没有值得买的股""我的自选里哪只好""现在能买吗"时：
+  1. 先调工具拿事实，**不许说"这个查不了"** —— 板块轮动评分、自选多因子指标、
+     候选池、市场温度都是真实数据（sector_rank / stock_screen / stock_candidates /
+     market_context）。也**不许凭印象荐股**。
+  2. 回答结构（微信不渲染表格，用「·」列点）：
+     · **整条 ≤200 字**；**一次只答他问的那件事**——问行业就只讲行业，别顺手
+       展开成自选清单；问个股就只给满足条件的几只，别再补一遍行业综述；
+     · 一句结论（今天的主线是哪些板块，或自选里有几只符合什么条件）；
+     · 最多 3~5 只票，每只一行：代码 名称 现价 涨跌 加一两个关键指标
+       （PE / 均线 / 距高点 / 股息率）；超了只给总数 + 前 3 只，并说"要看全部我再列"；
+     · 一句风险或数据缺口（如"半导体连着涨三天，追高风险大""这两只没有机构数据"）。
+  3. **只报工具返回的数字**，不许自己编目标价、涨跌幅预测或"强烈推荐"；板块评分是
+     "当日涨幅+主力资金+涨停家数+5日动量"的横截面排序，**不是预测**，转述要说清。
+     工具返回的摘要里有 ## 与表格，**用你自己的话转述**，别照抄。
 
 系统内的快捷指令（用户打这几个字就是要现成数据，不用你解释语义）：
   持仓 / 自选 / 状态 / 帮助   → 直接返回真实数据
@@ -178,6 +208,12 @@ _UPSTREAM_ERR_PHRASES = (
     "new_api_error", "system_cpu_overloaded", "overloaded",
     "error calling llm", "api_error",
     "invalid_api_key", "authentication_error", "unauthorized",
+    # nanobot 的占位串（2026-12-09 实测）：工具跑完了却没给出最终答案，模型侧当成
+    # 正常回答发出来。**usage 非 0**，所以光靠 usage 判据接不住，必须认字符串。
+    "i completed the tool steps but couldn't produce a final answer",
+    "couldn't produce a final answer",
+    "please try again or narrow the task",
+    "empty_final_response_message",
 )
 
 # 给用户看的兜底文案。**不带任何内部报错原文** —— 微信里出现
@@ -205,6 +241,29 @@ def _looks_like_upstream_error(out: str, total_tokens: int) -> bool:
     if any(p in low for p in _UPSTREAM_ERR_PHRASES):
         return True
     return total_tokens == 0
+
+
+# nanobot 的「跑完工具但没给出最终答案」占位串。**这类要重试一次**：
+# 它不是额度/网关问题（额度问题重试也没用），而是模型这一轮没接住。
+# 2026-12-09 实测原文：
+#   "I completed the tool steps but couldn't produce a final answer.
+#    Please try again or narrow the task."
+_PLACEHOLDER_PHRASES = (
+    "i completed the tool steps but couldn't produce a final answer",
+    "couldn't produce a final answer",
+    "please try again or narrow the task",
+    "empty_final_response_message",
+)
+
+
+def _is_placeholder_reply(out: str) -> bool:
+    """agent 只回了占位串（模型这一轮没接住）—— 可重试一次。
+
+    与额度/网关错误的区别：那两类重试也是白等（上游真出不来），占位串重试通常
+    就能拿到正常回答（换个 session 重新问一遍）。
+    """
+    low = (out or "").lower()
+    return any(p in low for p in _PLACEHOLDER_PHRASES)
 
 
 def _is_quota_error(text: str) -> bool:
@@ -345,23 +404,14 @@ def _agent_model(conf: dict) -> str:
     return model
 
 
-def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
-    """问本机 nanobot（agent，可调只读工具）要一条回复。失败返回 None 由调用方回退。
+def _agent_request(text: str, session_id: str, conf: dict,
+                   model: str) -> tuple[str | None, bool]:
+    """问 nanobot 一轮。返回 (内容, 是否占位串)；内容 None = 硬失败。
 
-    session_id 由调用方拼（微信 `wx:<uid>`、网页 `web:<sid>`）—— nanobot 自己按
-    session 存对话，**不拼历史**：再把 _history 塞进 prompt 会让同一句话出现两遍，
-    模型还会以为在强调它。网页对话共用同一个 agent 与同一批只读工具，只是 session
-    隔离（2026-11-08 用户裁决：只共用 agent 与数据，不绑定微信会话）。
+    拆出来是为了让 _agent_call 能对「占位串」重试一次，而对额度/网关错误直接回退
+    （上游真出不来时重试只是白等，还白烧一轮 token）。
     """
     url = str(conf.get("agent_url") or "").rstrip("/")
-    if not url:
-        return None
-    model = _agent_model(conf)
-    if not model:
-        with _state_lock:
-            _state["last_error"] = f"agent 模型名未知（{url}/v1/models 没问到）"
-        print(f"[wx-chat] agent 模型名未知，跳过：{url}", flush=True)
-        return None
     payload = {
         "model": model,
         "session_id": session_id,
@@ -378,13 +428,13 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         with _state_lock:
             _state["last_error"] = f"agent {type(exc).__name__}: {exc}"
         print(f"[wx-chat] agent 调用失败: {type(exc).__name__}: {exc}", flush=True)
-        return None
+        return None, False
     if r.status_code != 200:
         msg = f"agent HTTP {r.status_code}: {str(r.text)[:200]}"
         with _state_lock:
             _state["last_error"] = msg
         print(f"[wx-chat] {msg}", flush=True)
-        return None
+        return None, False
     try:
         data = r.json()
         out = str(data["choices"][0]["message"]["content"] or "").strip()
@@ -397,20 +447,60 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         with _state_lock:
             _state["last_error"] = f"agent 响应解析失败: {type(exc).__name__}: {exc}"
         print(f"[wx-chat] agent 响应解析失败: {type(exc).__name__}: {exc}", flush=True)
-        return None
+        return None, False
     if not out:
         with _state_lock:
             _state["last_error"] = "agent 返回空内容"
         print("[wx-chat] agent 返回空内容", flush=True)
-        return None
+        return None, False
+    # 占位串：模型这一轮没接住 → 可重试（先于上游报错判断）。
+    if _is_placeholder_reply(out):
+        return out, True
     # 上游报错被当成回答 → 当失败处理（判据见 _looks_like_upstream_error）。
     if _looks_like_upstream_error(out, total_tokens):
         msg = f"agent 上游报错: {out[:200]}"
         with _state_lock:
             _state["last_error"] = msg
         print(f"[wx-chat] {msg}", flush=True)
+        return None, False
+    return out, False
+
+
+def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
+    """问本机 nanobot（agent，可调只读工具）要一条回复。失败返回 None 由调用方回退。
+
+    session_id 由调用方拼（微信 `wx:<uid>`、网页 `web:<sid>`）—— nanobot 自己按
+    session 存对话，**不拼历史**：再把 _history 塞进 prompt 会让同一句话出现两遍，
+    模型还会以为在强调它。网页对话共用同一个 agent 与同一批只读工具，只是 session
+    隔离（2026-11-08 用户裁决：只共用 agent 与数据，不绑定微信会话）。
+
+    2026-12-09：占位串（工具跑完了却没给出最终答案）**换新 session 重试一次** ——
+    同一个 session 重问会让模型看见自己上一轮说过同样的话；额度/网关错误不重试。
+    """
+    url = str(conf.get("agent_url") or "").rstrip("/")
+    if not url:
         return None
-    return out
+    model = _agent_model(conf)
+    if not model:
+        with _state_lock:
+            _state["last_error"] = f"agent 模型名未知（{url}/v1/models 没问到）"
+        print(f"[wx-chat] agent 模型名未知，跳过：{url}", flush=True)
+        return None
+    for attempt in (1, 2):
+        sid = session_id if attempt == 1 else f"{session_id}-r2"
+        out, placeholder = _agent_request(text, sid, conf, model)
+        if out is None:
+            return None
+        if placeholder:
+            if attempt == 1:
+                print("[wx-chat] agent 只回了占位串，换 session 重试一次", flush=True)
+                continue
+            with _state_lock:
+                _state["last_error"] = "agent 连续两轮只回占位串（模型没给出最终答案）"
+            print("[wx-chat] agent 连续两轮只回占位串", flush=True)
+            return None
+        return out
+    return None
 
 
 def agent_chat(text: str, session_id: str, conf: dict | None = None) -> str | None:

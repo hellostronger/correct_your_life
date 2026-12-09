@@ -8,7 +8,16 @@
   - stock_positions GET {SA_BASE}/api/holdings   真实持仓（代码/名称/股数/成本/现价/盈亏）
   - stock_watchlist GET {SA_BASE}/api/watchlist?with_quotes=1  自选+行情
   - market_quotes GET {SA_BASE}/api/quotes?codes=  实时行情（个股 + 大盘指数）
+  - sector_rank    GET /api/sector/digest+status       板块轮动排名（主线候选行业）
+  - stock_screen   GET /api/watchlist-ma+fundamental   自选股多因子客观筛选
+  - stock_candidates GET /api/discover/candidates      挖掘候选池 + 新股（带证据）
+  - trade_review   GET /api/trade-review               拟执行买卖的只读评审
+  - inst_signals   GET /api/inst/signals/{code}         研报评级 + 机构/社保持仓
+  - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
+
+⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
+（_Budget），不能让总时长撞上 30s，否则 agent 只看到"工具超时"。
 
 运行：venv python（mcp 包在 nanobot venv 里），由 nanobot serve 以 stdio 拉起：
     tools.mcpServers.trading = {command: <venv>python.exe, args: [本文件]}
@@ -16,13 +25,17 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import requests
 from mcp.server.fastmcp import FastMCP
 
 SA_BASE = "http://127.0.0.1:8686"
-_TIMEOUT = 8
+# 2026-12-09：8 → 20。实测 /api/watchlist?with_quotes=1 在 101 上稳定 10.4~10.6s，
+# 8s 超时会让 stock_watchlist 工具**每次都失败**（agent 因此看不到自选行情）。
+# 上限仍低于 nanobot 的 toolTimeout=30s（~/.nanobot/config.json）。
+_TIMEOUT = 20
 # 2026-11-29：模型换成 MiniMax-M3.1-Flash（百万上下文），原来的 6000 字符
 # 上限把「自选 54 行 + 行情」截掉大半，**美股指数行恰好在尾部被砍**——agent
 # 因此误判"拿不到实时行情"并让用户截图。放宽到 40 万字符（≈10 万 token，
@@ -36,8 +49,8 @@ from position_sizer import SizingParameters, calculate_position, validate_parame
 mcp = FastMCP("trading")
 
 
-def _get(path: str) -> dict | list:
-    r = requests.get(SA_BASE + path, timeout=_TIMEOUT,
+def _get(path: str, timeout: float | None = None) -> dict | list:
+    r = requests.get(SA_BASE + path, timeout=timeout or _TIMEOUT,
                      proxies={"http": None, "https": None})
     r.raise_for_status()
     return r.json()
@@ -130,7 +143,9 @@ def market_quotes(codes: str = "") -> str:
 def stock_watchlist() -> str:
     """查询自选股列表与实时行情（只读），含现价/涨跌幅。用于取现价给 position_size。"""
     try:
-        data = _get("/api/watchlist?with_quotes=1")
+        # 专用 28s：/api/watchlist?with_quotes=1 实测 10.5s（54 行全量行情），
+        # agent 并发调工具时 app（单 worker）会排队，默认 20s 偶尔被截断。
+        data = _get("/api/watchlist?with_quotes=1", timeout=28)
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)
@@ -279,6 +294,310 @@ def paper_status() -> str:
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
     return _cap(data)
+
+
+
+# ---------------- 选股 / 行业 / 评审（全部只读 GET 8686） ----------------
+# 2026-12-09：微信里问「最近有什么行业值得投资」「有没有值得买的股」时，agent
+# 只会说"查不了" —— 因为 MCP 里根本没有这些工具，而 app.py 早就有对应端点
+# （sector / discover / trade-review / inst / market-temperature）。这里把它们接出来。
+#
+# 红线照旧：只读、不下单、不 import app、数据只经 8686。
+
+
+class _Budget:
+    """一次工具调用的总时间预算（秒）—— 多端点组合时防止撞上 toolTimeout=30。"""
+
+    def __init__(self, seconds: float):
+        self.end = time.time() + float(seconds)
+
+    def left(self) -> float:
+        return max(0.5, self.end - time.time())
+
+
+@mcp.tool()
+def sector_rank(hours: int = 24) -> str:
+    """板块轮动排名（只读）：当日主线候选行业 + 领涨/领跌板块 + 快照日期。
+
+    回答「最近有什么行业值得投资」「哪些板块强」「资金往哪走」**必须先调它**。
+    口径：score = 当日涨幅分(0-40) + 主力资金分(0-30) + 板块涨停家数分(0-20) +
+    5日动量分(0-10)，是**当日横截面排序**，**不是未来涨跌预测**。
+    hours=24/48/72（默认 24）：数据是收盘后采集的，盘中可能偏旧。
+    返回：digest 摘要 + 快照日期 + 是否过期 + 评分口径。"""
+    hours = max(1, min(int(hours or 24), 168))
+    try:
+        d = _get("/api/sector/digest?hours=%d" % hours, timeout=20) or {}
+    except Exception as exc:
+        return json.dumps({"error": "板块数据取不到: %s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    out: dict = {"digest": d.get("digest") or ""}
+    try:
+        st = _get("/api/sector/status", timeout=8) or {}
+        health = st.get("health") or {}
+        out["snapshot_date"] = health.get("latest_snap_date")
+        out["stale"] = bool(health.get("stale"))
+        out["stale_days"] = health.get("stale_days")
+    except Exception:
+        out["snapshot_date"] = None
+        out["stale"] = None
+    out["score_formula"] = ("涨幅分0-40 + 主力资金分0-30 + 涨停家数分0-20 + "
+                            "5日动量分0-10（当日横截面排序，不是预测）")
+    out["note"] = "digest 里的 ## 与表格是给模型看的，转述给用户时用自己的话说。"
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
+def stock_candidates(limit: int = 8, days: int = 30) -> str:
+    """系统挖掘出来的候选池 + 最近新股（只读）：每只带来源与原文证据。
+
+    回答「最近有什么票值得看」「有没有新发现的机会」时调它。
+    候选来自系统已抓取的公众号/新闻内容（**不是全网实时荐股**）；
+    score 是按来源数×权重算的**关注度**，**不是上涨概率**。
+    limit=1~30（默认 8）；days=最近 N 天上市（1~90）。"""
+    limit = max(1, min(int(limit or 8), 30))
+    days = max(1, min(int(days or 30), 90))
+    try:
+        rows = _get("/api/discover/candidates?status=new&limit=%d" % limit,
+                    timeout=12) or {}
+    except Exception as exc:
+        return json.dumps({"error": "候选池取不到: %s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    items = []
+    for it in ((rows.get("items") or [])[:limit]):
+        ev = (it.get("evidence") or [{}])[0]
+        items.append({
+            "code": it.get("code"), "name": it.get("name"),
+            "industry": (it.get("industry") or "")[:24],
+            "score": it.get("score"), "n_sources": it.get("n_sources"),
+            "sources": it.get("sources"),
+            "listed_days": it.get("listed_days"), "list_date": it.get("list_date"),
+            "is_new": it.get("is_new"), "is_sub_new": it.get("is_sub_new"),
+            "evidence": {"title": (ev.get("title") or "")[:80],
+                         "source": ev.get("source"),
+                         "snippet": (ev.get("snippet") or "")[:110]},
+        })
+    out: dict = {"items": items, "n": len(items),
+                 "note": ("score=系统关注度（来源数×权重），不是上涨概率；"
+                          "候选来自系统已抓内容，不是实时荐股")}
+    rt = rows.get("runtime") or {}
+    out["last_run"] = rt.get("last_run")
+    if rt.get("last_error"):
+        out["last_error"] = str(rt.get("last_error"))[:120]
+    try:
+        nl = _get("/api/discover/new-listings?days=%d&limit=10" % days,
+                  timeout=8) or {}
+        out["new_listings"] = [
+            {"code": w.get("code"), "name": w.get("name"),
+             "list_date": w.get("list_date"), "listed_days": w.get("listed_days"),
+             "industry": (w.get("industry") or "")[:24]}
+            for w in ((nl.get("items") or [])[:10])
+        ]
+    except Exception:
+        out["new_listings"] = []
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
+def stock_screen(ma_bull: bool = False, profit_ok: bool = False,
+                 growth_positive: bool = False, below_bv: bool = False,
+                 div_yield_min: float = 0.0, limit: int = 8) -> str:
+    """从**自选股**里按客观条件筛（只读）：均线 / 盈利 / 增长 / 破净 / 股息 / 距高点。
+
+    回答「我的自选里有没有值得买的」「哪只站上均线了」这类问题时调它。
+    条件之间是「与」的关系（同时满足）：
+      ma_bull=True        要求 ma5>ma10>ma20>ma60（多头排列）
+      profit_ok=True      要求 TTM 盈利
+      growth_positive=True 要求 营收同比>0 且 归母净利同比>0
+      below_bv=True       要求 PB<1（破净）
+      div_yield_min=3.0   要求股息率 ≥ 3%
+    一个条件都不传 = 返回自选全部的关键指标快照（最多 limit 条）。
+    返回里每个指标都是**原值**（现价/涨跌幅/PE/均线/距高点…），照原值转述，
+    **不要自己编数字，也不要编目标价或涨跌幅预测**。"""
+    limit = max(1, min(int(limit or 8), 60))
+    budget = _Budget(25)
+    gaps: list = []
+
+    names: dict = {}
+    try:
+        wl = _get("/api/watchlist?with_quotes=0", timeout=budget.left()) or []
+        names = {str(w.get("code")): w.get("name") or "" for w in wl}
+    except Exception as exc:
+        gaps.append("自选名单取不到(%s)" % type(exc).__name__)
+
+    try:
+        ma = ((_get("/api/watchlist-ma", timeout=budget.left()) or {}).get("ma") or {})
+    except Exception as exc:
+        return json.dumps({"error": "均线数据取不到: %s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    try:
+        fund = ((_get("/api/watchlist-fundamental", timeout=budget.left()) or {})
+                .get("fund") or {})
+    except Exception as exc:
+        fund = {}
+        gaps.append("基本面取不到(%s)" % type(exc).__name__)
+
+    codes = sorted(set(ma) | set(fund) | set(names))
+    quotes: dict = {}
+    try:
+        q = _get("/api/quotes?codes=" + ",".join(codes), timeout=budget.left()) or {}
+        for row in (q.get("quotes") or []):
+            quotes[str(row.get("code"))] = row
+    except Exception as exc:
+        gaps.append("行情取不到(%s)" % type(exc).__name__)
+
+    perf: dict = {}
+    if budget.left() > 6:
+        try:
+            p = _get("/api/watchlist-perf", timeout=budget.left()) or {}
+            perf = p.get("perf") or {}
+        except Exception as exc:
+            gaps.append("区间表现取不到(%s)" % type(exc).__name__)
+
+    def _bull(m: dict) -> bool:
+        vals = [m.get("ma5"), m.get("ma10"), m.get("ma20"), m.get("ma60")]
+        if any(v is None for v in vals):
+            return False
+        return vals[0] > vals[1] > vals[2] > vals[3]
+
+    rows = []
+    for code in codes:
+        m = ma.get(code) or {}
+        f = fund.get(code) or {}
+        q = quotes.get(code) or {}
+        p = perf.get(code) or {}
+        rows.append({
+            "code": code,
+            "name": names.get(code) or q.get("name") or "",
+            "price": q.get("price"), "change_pct": q.get("change_pct"),
+            "ma5": m.get("ma5"), "ma20": m.get("ma20"), "ma60": m.get("ma60"),
+            "ma_bull": _bull(m),
+            "pe": f.get("pe"), "pb": f.get("pb"), "profit": f.get("profit"),
+            "profit_ok": f.get("profit_ok"), "div_yield": f.get("div_yield"),
+            "rev_yoy": f.get("rev_yoy"), "np_yoy": f.get("np_yoy"),
+            "below_bv": f.get("below_bv"),
+            "gap_from_high": p.get("gap"), "yoy_price": p.get("yoy"),
+            "since_jan1": p.get("chg1"), "dca_ret": p.get("dca_ret"),
+        })
+
+    conds = []
+    if ma_bull:
+        conds.append(("ma_bull", lambda r: bool(r["ma_bull"])))
+    if profit_ok:
+        conds.append(("profit_ok", lambda r: bool(r.get("profit_ok"))))
+    if growth_positive:
+        conds.append(("growth_positive",
+                      lambda r: (r.get("rev_yoy") or 0) > 0 and (r.get("np_yoy") or 0) > 0))
+    if below_bv:
+        conds.append(("below_bv", lambda r: bool(r.get("below_bv"))))
+    dy = float(div_yield_min or 0)
+    if dy > 0:
+        conds.append(("div_yield_min", lambda r: (r.get("div_yield") or 0) >= dy))
+
+    matched = [r for r in rows if all(fn(r) for _, fn in conds)]
+    matched.sort(key=lambda r: (0 if r["ma_bull"] else 1,
+                                 -(r.get("gap_from_high") if r.get("gap_from_high") is not None else -999),
+                                 r["code"]))
+    filters = {name: True for name, _ in conds}
+    if dy > 0:
+        filters["div_yield_min"] = dy
+    return json.dumps({
+        "total": len(rows), "matched": len(matched),
+        "filters": filters, "items": matched[:limit], "gaps": gaps,
+        "note": ("只按上面条件做客观过滤，没有打分排名；指标都是原值，照原值转述。"
+                 "数据缺字段（如 growth 为 null）不算命中。"),
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def trade_review(code: str, side: str = "", shares: int = 0,
+                 price: float = 0.0, reason: str = "") -> str:
+    """对一次**拟执行**的买卖做只读评审（支持 / 谨慎 / 劝住 / 无法评审）。
+
+    用户说「我要买/卖 X，帮我看看该不该」时**必须先调这个工具**，拿到结论再回话。
+    code=股票代码；side=buy 或 sell；shares=股数、price=报价（有就给，没有就 0）；
+    reason=转述他给自己的理由（如"跌得够多了"）。
+    返回：verdict（support/caution/dissuade/unknown）、verdict_label（支持/谨慎/劝住/
+    无法评审）、reasons（正反理由 + 什么情况会改口）、blockers（硬伤）、gaps（缺哪些数据）。
+    **结论只能来自工具返回** —— 工具说无法评审就如实说，不要自己补一个结论。"""
+    code = (code or "").strip()
+    side = (side or "").strip().lower()
+    if not code or side not in ("buy", "sell"):
+        return json.dumps({"error": "需要 code 与 side=buy/sell"}, ensure_ascii=False)
+    qs = "code=" + requests.utils.quote(code) + "&side=" + side
+    qs += "&shares=%d&price=%s" % (max(0, int(shares or 0)), float(price or 0.0))
+    if reason:
+        qs += "&reason=" + requests.utils.quote(str(reason)[:200])
+    try:
+        data = _get("/api/trade-review?" + qs, timeout=20)
+    except requests.HTTPError as exc:
+        detail = ""
+        if getattr(exc, "response", None) is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"error": detail or "HTTP %s" % getattr(exc.response, "status_code", "?"),
+                           "code": code, "side": side}, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": "评审取不到: %s: %s" % (type(exc).__name__, exc),
+                           "code": code, "side": side}, ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def inst_signals(code: str) -> str:
+    """某只票的机构信号（只读）：券商研报评级 + 机构/社保持仓 + 指数成分。
+
+    回答「这只票有机构买吗」「研报评级怎么样」时调它。
+    ⚠ 研报是**卖方观点**（有滞后与利益倾向），机构持仓数据滞后约一个季度：
+    只能当"市场共识温度计"，**不能当事实依据，更不能当买入理由**。"""
+    code = (code or "").strip()
+    if not code:
+        return json.dumps({"error": "需要 code"}, ensure_ascii=False)
+    try:
+        data = _get("/api/inst/signals/" + requests.utils.quote(code), timeout=12)
+    except Exception as exc:
+        return json.dumps({"error": "机构信号取不到: %s: %s" % (type(exc).__name__, exc),
+                           "code": code}, ensure_ascii=False)
+    if not isinstance(data, dict):
+        return _cap(data)
+    return json.dumps({
+        "code": data.get("code"), "enabled": data.get("enabled"),
+        "text": data.get("text") or "",
+        "note": "研报=卖方观点；机构持仓滞后约一个季度；不能当买入依据",
+    }, ensure_ascii=False)
+
+
+@mcp.tool()
+def market_context() -> str:
+    """市场温度与宏观（只读）：A股/港股 PE 十年分位温度 + 主要国债收益率。
+
+    回答「现在是不是买点」「大盘贵不贵」「什么环境」时调它。
+    温度 = PE 十年分位映射的 band（cold/常温/hot 等，带中文建议）。
+    ⚠ 温度只看估值分位，**不预测涨跌**；宏观利率带数据日，转述时必须带上日期；
+    返回里的表格格式请改写成短句。"""
+    out: dict = {}
+    try:
+        mt = _get("/api/market-temperature", timeout=12) or {}
+        d = mt.get("data") or {}
+        out["as_of"] = d.get("as_of")
+        out["markets"] = [
+            {"label": mk.get("label"), "temp": mk.get("temp"),
+             "prev_temp": mk.get("prev_temp"),
+             "band": (mk.get("band") or {}).get("label"),
+             "advice": (mk.get("band") or {}).get("advice")}
+            for mk in (d.get("markets") or [])
+        ]
+    except Exception as exc:
+        out["temperature_error"] = "%s: %s" % (type(exc).__name__, exc)
+    try:
+        macro = _get("/api/macro/digest", timeout=8) or {}
+        out["macro"] = macro.get("markdown") or ""
+    except Exception as exc:
+        out["macro_error"] = "%s: %s" % (type(exc).__name__, exc)
+    out["note"] = ("温度=PE十年分位，不是涨跌预测；宏观摘要带数据日，转述要带日期；"
+                   "表格格式自己改写成短句")
+    return json.dumps(out, ensure_ascii=False)
 
 
 if __name__ == "__main__":
