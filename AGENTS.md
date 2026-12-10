@@ -4,6 +4,54 @@
 
 ---
 
+### 🔧 全部配置接入 nanobot 对话改（2026-12-10，用户「这个平台的所有配置都要接入 nanobot 机器人，这样我就可以对话修改配置了」）
+
+**目标**：微信/网页对话里直接改平台配置。链路 = 提示词（`wx_chat.AGENT_STYLE`）+ 新 MCP 服务器（`config`）+ 后端既有配置接口（**后端一行没动**）。
+
+**新 MCP 服务器** `stock-advisor/mcp/config_mcp.py`（仓库内，服务器名 `config`，4 工具）：
+
+| 工具 | 作用 | 走的接口 |
+|---|---|---|
+| `config_sections(section="")` | 列全部 31 个配置段；给段名则列该段字段（当前值/默认值/范围/说明） | GET /api/config/schema |
+| `config_get(section, key="")` | 读当前值（secret 只回掩码） | GET /api/config/all |
+| `config_set(section, key, value, dry_run=False)` | 改一项 | 读两个接口 + PUT /api/config/all |
+| `notify_events(event, channels, all_channels)` | 通知事件矩阵（**hidden 字段**，schema 里没有，只能靠它） | GET/PUT /api/notify/events[/bulk] |
+
+边界（与 trading_mcp/stock_mcp 的只读红线不同，这里允许写，但**只限配置**）：
+- 只碰 config.yaml 声明的键 + 通知事件矩阵；**不碰**持仓/成交/自选/策略/账户锚点等业务数据。
+- 不 import app、不直接读写 yaml、不碰 DB；写入走 8686 的接口，由后端 `coerce` + 范围校验兜底（非法值整批拒绝、一项不落盘）。
+- secret 项读不出真值（接口只回掩码），写空/掩码 = **不修改**。
+- 🔴 **决定不往后端加 dry_run**：101 的 app.py 比仓库多线上增强，覆盖会抹掉 → dry_run 只在 MCP 侧做轻量校验 + 预览，真写入仍由后端权威校验。
+
+**提示词只改一处** `wx_chat.py` 的 `AGENT_STYLE`（网页对话与微信对话共用 `wx_chat.agent_chat`）：
+- 第 4 条从「你只能读，没有改配置的权限」改成「**能读，也能改配置；但不能下单、不能记账**」。
+- 追加**不编号**的「改配置（硬规则…）」块（不编号是为了不打乱 AGENTS.md 里对「第 4/5/6 条」的既有引用）：流程 = config_sections 拿准确键名 → config_get 读旧值 → 复述「旧值 → 新值」→ config_set(dry_run=true) 预览 → dry_run=false 写 → 复述 old/new；高危段（llm/model_watch/schedule/paper/notify）先问一句确认；键名不在清单里如实说「这一项没开放给对话改」；失败原样转述后端拒绝理由。
+- ⚠️ AGENT_STYLE 是**模块级常量** ⇒ 改完**必须重启 8686**（本地实测：新 PID > wx_chat.py mtime 之后 E2E 才测到新 prompt）。
+
+**接线**：
+- 本地：`D:\nanobot\config.json` → `tools.mcpServers.config`（command = `D:\nanobot\.venv\Scripts\python.exe`，args = 仓库里的 config_mcp.py，env `SA_APP_BASE=http://127.0.0.1:8686` + `NO_PROXY=*`）。⚠️ 本地 nanobot 必须带 `--home D:\nanobot` 启动（Windows 下 `Path.home()`=C:\Users\Strong，否则读不到那份 config.json）。
+- 101：镜像内 `/home/svc/.nanobot/config.json`（HOME=/home/svc → 默认 home 就是它）→ 同款 `config` 条目。
+- 工具全名 = `mcp_<服务器名>_<工具名>`（nanobot `agent/tools/mcp.py:714`）→ `mcp_config_config_set` 等；`enabledTools` 写裸工具名或 `*`。
+
+**101 部署**（叠层 `stock-advisor:1.0.6`，FROM 1.0.5，秒级）：
+- 叠加 3 个文件：`mcp/config_mcp.py`、`wx_chat.py`（见坑 1）、`nanobot-config.json` → `/home/svc/.nanobot/config.json`。
+- 🔴 **config.yaml 改成 bind mount**：`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`（原先它在**镜像层里** → 对话改完容器一重建就丢）。落盘走 `conf_util.write_many` → `config_path.write_text`（**原地覆写，不是 temp+rename**）→ 单文件 bind mount 安全，写入直接落到宿主。
+- 重建容器照抄旧参数：CMD 覆盖（`sh -c '... & ... & wait'`，dash 不支持 `wait -n`）、`--log-opt max-size=50m --log-opt max-file=3`、`--health-cmd='curl -fsS http://127.0.0.1:8686/'`。
+
+**坑**：
+1. 🔴 **101 那份 wx_chat.py 比仓库 HEAD 多一堆线上增强**（选股/行业硬规则块、sector_rank/stock_screen 等新工具清单、250 字上限、`_looks_like_upstream_error` 上游报错识别）。仓库 HEAD（c2c778a）那份**更旧** ⇒ 部署只能用「**101 那份 + 就地打同样的补丁**」，绝不能拿仓库版覆盖 101（会抹掉线上增强）。本轮做法：`docker cp` 出 101 那份 → 本地打 AGENT_STYLE 补丁 → 回传 → 叠层构建。
+2. 🔴 **101 容器起不来会被本地实例锁死**：101 启动期要跑 `CREATE INDEX IF NOT EXISTS idx_sa_bili_dyn_pub ON sa_bili_dynamics (pub_ts DESC)`，它要该表的 ShareLock；而**本地实例（公网 IP 223.104.77.185）遗留的 `idle in transaction` 会话持有同表的 RowExclusiveLock**（bili 抓取 INSERT 事务没提交）→ 与 ShareLock 冲突 → 应用卡在 `do_poll` 等 PG，**端口 8686 一直不监听**。症状：容器 unhealthy 但 app=000，日志里只有 nanobot 那几行（uvicorn 一个字都不打）。修法：在 101 用 psycopg2 `pg_terminate_backend` 清掉 `state='idle in transaction'` 的会话（本地 app 会自动重连），应用**立刻**起来。教训：本地实例开着的时候，101 重启前先清 idle 事务。
+3. **离线测试桩**：`requests.Session` 必须 stub 成**函数**（`lambda: _FakeSession()`）；写成「带 `__call__` 的类」时 `requests.Session()` 返回的是工厂实例本身（没有 get/put）→ 异常被 `_get` 吞成 error 信封 → 断言炸在 `KeyError: 'sections'`，根因离表象很远。
+4. **nanobot 的 MCP 工具名前缀** = `mcp_<服务器名>_<工具名>`（`nanobot/agent/tools/mcp.py:714`），不是 `mcp_` + 裸工具名。
+5. **Windows 上 nanobot 的 home** 要用 `--home D:\nanobot`（`nanobot/config/home.py` 的 `_home_path`），否则读 C:\Users\Strong\.nanobot\config.json（不存在）。
+
+**验证**：
+- 离线 `config_mcp_test.py` **32/32**（工具注册面 / 列段 / 读值 / 改值 / dry_run 不发 PUT / 超范围拦下 / 400 原样回传 / 密钥写空=不改 / 通知事件矩阵）。
+- 本地 E2E（真对话打 nanobot 8900）：「有哪些配置段」→ 列出 31 段；「把告警提前天数改成21」→ 先复述旧值问确认 → 确认后写入 → API 读到 21 → 改回 14（复原）。
+- 101 E2E（容器内真对话）：AGENT_STYLE 4251 字且含「改配置（硬规则」；14→21→14 全部成功；**宿主** `/opt/stock-advisor-data/config.yaml` 同步变化（证明持久化）。
+- 容器内真 stdio 握手：列出 4 个工具 + `config_sections` 返回 12890 字真实 schema + 超范围 dry_run 被拦下。
+- 外部 `GET http://101.43.25.101:18686/` → 200 / 880886 bytes。
+
 ### ❄️ 表格横向滚动冻结「代码/名称」列（2026-12-08，用户「左右滚动的时候，代码 名称 这两个要冻结展示」）
 
 **需求**：自选股表 19 列、持仓表 14 列，横向滚动时「代码/名称」必须留在左侧可见（纯前端改造）。

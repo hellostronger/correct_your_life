@@ -7,7 +7,8 @@
 
 - 微信 session id = `wx:<uid>`（wx_chat 内部拼，逐字节不变）
 - 网页 session id = `web:<sid>`，**存库时就是完整串**，直接传给 agent 做 session key
-- 微信侧 `AGENT_STYLE` 等任何代码不动（test_wx_chat_agent.py 钉死）
+- 两边共用同一份 `wx_chat.AGENT_STYLE`（2026-12-10 起该提示词也包含
+  「改配置」硬规则 —— 网页对话同样能改平台配置，工具前缀 mcp_config_）
 
 ## 历史
 
