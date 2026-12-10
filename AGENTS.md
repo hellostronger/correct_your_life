@@ -4,6 +4,47 @@
 
 ---
 
+### 🔒 101 PG 锁死拖住 app 启动 → bot 再次失联（2026-12-10，同一天的第二个事故）
+
+**症状**：容器反复重建，每次都停在 `Up ... (health: starting)`，8686 拒连，
+日志停在「迁移新增 0 跳过 N」之后，**没有** "Started server process"，且**无任何报错**。
+
+**真因**：PG 上有一个**容器被删后残留的 idle-in-transaction 后端**：
+- `pg_stat_activity`：pid 3282662，state=`idle in transaction`，backend_start 22:13:47，
+  最后一条语句是 `INSERT INTO sa_mp_articles`，事务**没提交**，一直攥着表锁；
+- 另一个会话正在跑的 `ALTER TABLE sa_mp_articles ADD COLUMN content_html` /
+  `ALTER TABLE sa_mp_sources ADD COLUMN use_fresh` 排着队等 AccessExclusiveLock
+  （已等 519s / 458s）；
+- 我们的 `init_db()` DDL 排在它们后面 → import 卡住 → uvicorn 的 lifespan.startup
+  永不返回 → **"Started server process" 根本不会打印**（它打在 lifespan 之后）
+  → 8686 不监听 → 微信入站轮询（跑在 app 进程里）全停 → bot 失联；
+- 容器 `docker rm -f` 时进程被 KILL，socket 关了 PG 不一定立刻察觉 → 后端残留。
+
+**修法**：`SELECT pg_terminate_backend(<那个 idle in transaction 的 pid>)`
+→ DDL 立刻解锁 → app 启动从「十分钟起不来」变成 **20 秒**。
+
+**坑**：
+① 🔴 **"容器 Up + unhealthy + 8686 拒连" 有两种完全不同的原因**：
+   (a) app 进程被 OOM 杀（看 `dmesg -T | grep "Out of memory: Killed process"`）；
+   (b) app 卡在启动/PG 锁上（看 `pg_stat_activity` 里有没有 NOT granted 的锁、
+   或 state='idle in transaction'）。症状一样，修法完全不同，别混。
+② uvicorn 打出 "Started server process" 之前 = 还在 import/lifespan 阶段，
+   卡住时日志**毫无异常**，只有"没反应" → 必须去查 PG 锁，别只在容器里翻日志。
+③ **重建容器前先清一遍残留事务**：
+   `SELECT pid, state FROM pg_stat_activity WHERE state = 'idle in transaction'`，
+   否则上一个实例的残留事务会把下一个实例的启动一起拖死。
+④ 本机**有另一个会话在并发部署同一套代码**：12:11 建 1.0.6/1.0.7（加「对话改配置」
+   config_mcp）、22:11 建 1.0.8（加 demand_mcp），还删了我建的 1.0.4/1.0.5 回滚镜像、
+   用旧 CMD 重建容器把我的看门狗冲掉。并发部署会把上面这些问题放大
+   （DDL 互相排队 + rm -f 留残留事务）。
+
+**加固固化在镜像里**（不靠运行参数，免得被别人的 `docker run` 冲掉）：
+- `stock-advisor:1.0.9` = `FROM 1.0.8` + 只改 CMD 为看门狗语义
+  （app 一死 → `wait $APP` 返回 → `exit 1` → 容器退出 → `unless-stopped` 自动重启）。
+  后续叠层请 **FROM 1.0.9**。
+- 内存上限是**运行时参数**，重建容器必须带上：
+  `--memory 2400m --memory-swap 2400m`（swap 额度=内存额度 → 不再把 swap 写满撑爆磁盘）。
+
 ### 🧯 101 静默失联：app 被 OOM 杀掉，容器却还"活着"（2026-12-10，用户「101服务器现在空间还剩多少」）
 
 **用户问的是磁盘，顺手查出一个线上事故**：磁盘只剩 **287M（100%）**，而
@@ -46,7 +87,7 @@
 **验证**：杀掉 uvicorn → 5 秒内 `restarts=1` 自动重启 → healthy / 外网 200 /
 微信入站轮询恢复（poll_count 重新增长）；jqeval-worker Exited 且不再自启。
 
-**磁盘现状（12-10 22:12）**：40G 总量、已用 37G、**剩 1.3~1.5G（97%）**。
+**磁盘现状（12-10 22:40，最终）**：40G 总量、已用 37G、**剩 1.3G（97%）**。
 用户选择"先不动磁盘"。可释放项（需授权）：dify-sandbox 镜像 585MB（0 容器）、
 alpine 8MB；旧 stock-advisor 镜像 1.0.2~1.0.6 的 unique 层都是 **0B**
 （层与 1.0.7 共享），**删了几乎不省空间**。真正的大头都在跑：
