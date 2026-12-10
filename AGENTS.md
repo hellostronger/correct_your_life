@@ -4,6 +4,60 @@
 
 ---
 
+### 🧯 101 静默失联：app 被 OOM 杀掉，容器却还"活着"（2026-12-10，用户「101服务器现在空间还剩多少」）
+
+**用户问的是磁盘，顺手查出一个线上事故**：磁盘只剩 **287M（100%）**，而
+`stock-advisor` 容器显示 **Up 9 hours (unhealthy)**，外网 8686 **连不上**。
+
+**真因链**：
+1. 20:05:48 内核 OOM killer 杀了容器内的 python（PID 748043，UID 10001 = svc，
+   anon-rss **2.09GB**、total-vm 9GB）：`dmesg -T | grep "Out of memory: Killed process"`。
+2. 容器 CMD 是 `sh -c '... & ... & wait'` → **nanobot 还活着 → 容器不退出**，
+   但 web app 进程没了 → 8686 拒连、健康检查 unhealthy。
+3. **微信入站轮询跑在 app 进程里** → bot 从 20:05 起完全失联 1 小时 40 分钟，
+   容器一直"Up"，**没有任何告警**。
+4. 磁盘掉到 287M 的真凶**不是镜像，是 swap**：swap.img(1.9G) + swap2.img(1G) 都是
+   磁盘文件；app 涨到 2GB 时系统把内存页换出去 → 磁盘被吃满。app 被杀后 swap 页
+   释放 → 磁盘回到 1.5G（97%）。
+
+**修法**（用户 12-10 拍板：磁盘先不动 / 停 jqeval-worker / 改 CMD + 加内存上限）：
+
+| 改动 | 说明 |
+|---|---|
+| 容器 CMD 改成 `wait $APP` 语义 | app 一死 → shell 回收子进程并立即返回 → `exit 1` → 容器退出 → `unless-stopped` 自动重启。**原来 `& wait` 的写法让 app 死了容器还活着 = 静默失联** |
+| `--memory 2000m --memory-swap 2000m` | 让 cgroup 先杀它（随后自动重启），而不是宿主 OOM killer 连带拖垮别的容器；swap 额度=内存额度 → 不再把 swap 写满撑爆磁盘 |
+| `jqeval-worker` 停止 + `--restart=no` | 它已崩溃重启 **17200 次**（每 50 秒一轮），持续吃内存，是这次 OOM 的帮凶 |
+
+**坑（这次踩的）**：
+① 🔴 **`kill -0 $PID` 检测子进程死亡对僵尸进程无效** —— 子进程被杀后没被父进程
+   回收时是 zombie，PID 仍存在，`kill -0` 仍返回成功 → 第一版看门狗（轮询
+   `kill -0`）**完全不生效**（实测杀掉 app 后容器一直不重启、一直 unhealthy）。
+   正解是用 `wait $PID`：它会真正回收子进程，并在该子进程退出时返回。
+   dash 不支持 `wait -n`（本文件 §0 已有），所以只能 `wait` 具体 PID。
+② `docker exec` 里按 `/proc/*/cmdline` 粗筛 PID 会误伤：CMD 的
+   `sh -c '...uvicorn...'` 包装进程也会命中（第一次误选到 PID 1）。要按
+   argv[0] 是 python 且整行含 uvicorn 来筛。
+③ 容器里**没有独立的 `kill` 可执行文件**（`docker exec ... kill -9` 报
+   "executable file not found"），kill 只是 shell 内建 → 用
+   `docker exec python3 -c "os.kill(pid, 9)"` 发信号。
+④ 磁盘 100% 的真凶常常不是镜像而是 **swap 文件**：swap.img 1.9G + swap2.img 1G
+   常驻磁盘；内存压力一大就把磁盘吃满。看 `free -h` 的 swap 与 `ls -la /swap*.img`。
+
+**验证**：杀掉 uvicorn → 5 秒内 `restarts=1` 自动重启 → healthy / 外网 200 /
+微信入站轮询恢复（poll_count 重新增长）；jqeval-worker Exited 且不再自启。
+
+**磁盘现状（12-10 22:12）**：40G 总量、已用 37G、**剩 1.3~1.5G（97%）**。
+用户选择"先不动磁盘"。可释放项（需授权）：dify-sandbox 镜像 585MB（0 容器）、
+alpine 8MB；旧 stock-advisor 镜像 1.0.2~1.0.6 的 unique 层都是 **0B**
+（层与 1.0.7 共享），**删了几乎不省空间**。真正的大头都在跑：
+we-mp-rss 4.45GB / jqeval-backend 1.57GB / milvus 920MB / fastgpt-mcp 1.14GB。
+
+**另外**：12-10 12:11/12:35 有人构建并部署了 stock-advisor 1.0.6 / 1.0.7，
+给 wx_chat 加了「对话改配置」能力与新的 config_mcp（`mcp_config_*`：
+config_sections / config_get / config_set / notify_events）；
+`mcp/trading_mcp.py` **未被改动**（仍是 12-09 的选股版，sha256 efd66773…）。
+diff 确认 1.0.7 的 wx_chat.py = 12-09 那版 + 这套「改配置」段落。
+
 ### 🎯 微信 bot「问买什么 / 哪个行业」要用真数据（2026-12-09，用户「问他有无值得买入的股，怎么没用作用，修复一下」）
 
 **症状**：微信问「最近有什么行业值得投资的吗」「有没有值得买入的股」，bot 回
