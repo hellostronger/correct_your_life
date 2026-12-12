@@ -221,7 +221,12 @@ def delete_session(deps, sid: str) -> int:
 def save_upload(data: bytes, ext: str, conf: dict | None = None) -> str:
     """落盘一张图片，返回可放 URL 的文件名。格式/大小都在这里闸住。"""
     conf = conf or load_conf()
-    ext = (ext or "").lower()
+    ext = (ext or "").strip().lower()
+    # 🔴 2026-12-13 修：前端传的是**不带点**的文件名后缀（f.name.split(".").pop() → "png"），
+    #    而白名单里是 ".png" → 原先每次都 422，网页对话的图片根本传不上去
+    #    （连带「对话截图 → 带去记一笔」也用不了）。这里补上点，两种写法都收。
+    if ext and not ext.startswith("."):
+        ext = "." + ext
     if ext not in _IMG_EXT:
         raise ValueError("不支持的图片格式（只收 png/jpg/jpeg/gif/webp/bmp）")
     cap = float(conf.get("max_upload_mb") or 10) * 1024 * 1024

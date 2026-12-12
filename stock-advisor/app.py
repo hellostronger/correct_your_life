@@ -81,6 +81,7 @@ import notify_events
 import project_api
 import skill_api
 import trade_snapshot
+import trade_evidence
 
 import demands
 import broker_cash
@@ -318,6 +319,9 @@ def init_db():
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_triggered_at TIMESTAMPTZ;
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_peak_price NUMERIC(12,4);
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_ladder_step INTEGER NOT NULL DEFAULT 0;
+    -- 2026-12-13 需求 id 8「交易记录挂截图存证」：表里**只存文件名**，
+    -- 文件本体在 data/trade_evidence/（见 trade_evidence.py）。
+    ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS img_name VARCHAR(160) NOT NULL DEFAULT '';
     DROP INDEX IF EXISTS idx_sa_strategies_code;
     CREATE INDEX IF NOT EXISTS idx_sa_news_code_time ON sa_news (code, publish_time DESC);
     CREATE INDEX IF NOT EXISTS idx_sa_news_rel_code ON sa_news_related (code);
@@ -1845,6 +1849,8 @@ class TradeIn(BaseModel):
     trade_date: str = Field(default="", description="交易时间 YYYY-MM-DD [HH:MM:SS]，空=现在")
     note: str = Field(default="", max_length=255)
     strategy_id: int | None = Field(default=None, description="关联止盈策略 id（可空）")
+    img_name: str = Field(default="", max_length=160,
+                        description="截图存证文件名（data/trade_evidence/ 下，可空）")
 
 
 def calc_position(trades: list[dict]) -> dict:
@@ -1882,6 +1888,7 @@ def _query_trades(code: str | None = None, start: str | None = None,
                   end: str | None = None) -> list[dict]:
     sql = ("SELECT t.id, t.code, t.trade_date, t.side, t.shares, t.price, t.note, "
            "t.created_at, t.strategy_id, t.strategy_triggered_at, t.strategy_peak_price, "
+           "t.img_name, "
            "t.strategy_ladder_step, "
            "s.name AS strategy_name, s.kind AS strategy_kind, "
            "s.target_pct AS strategy_target_pct, s.drawdown_pct AS strategy_drawdown_pct, "
@@ -1921,6 +1928,9 @@ def _query_trades(code: str | None = None, start: str | None = None,
                 r[k] = float(r[k])
         cfg = r.get("strategy_config")
         r["strategy_config"] = cfg if isinstance(cfg, dict) else (json.loads(cfg or "{}") if cfg else {})
+        # 2026-12-13 截图存证：表里只存文件名，这里补一个可直接用的 URL。
+        r["img_name"] = r.get("img_name") or ""
+        r["img_url"] = (f"/api/trades/evidence/{r['img_name']}" if r["img_name"] else "")
     return rows
 
 
@@ -2996,6 +3006,122 @@ def list_trades(code: str = "", limit: int = 200, date: str = "",
     return rows
 
 
+# ---------------- 交易记录截图存证（2026-12-13 需求 id 8） ----------------
+# sa_trades.img_name 只存文件名；文件本体在 data/trade_evidence/（trade_evidence.py）。
+#
+# ⚠️ 路由顺序很重要：/api/trades/evidence/* 必须排在 /api/trades/{trade_id}/evidence
+#    之前 —— FastAPI 按声明顺序匹配，"/api/trades/evidence/upload" 与
+#    "/api/trades/{trade_id}/evidence" 段数一样；后者先声明会把 "evidence"
+#    当 trade_id 解析成 int → 422，静态路由再也匹配不上。
+
+class EvidenceUploadIn(BaseModel):
+    data_b64: str = Field(description="图片内容的 base64（前端 FileReader 读出）")
+    ext: str = Field(default="png", description="扩展名 png/jpg/jpeg/gif/webp/bmp")
+
+
+class EvidenceRefIn(BaseModel):
+    name: str = Field(max_length=160, description="存证目录下的文件名")
+
+
+@app.post("/api/trades/evidence/upload")
+def trade_evidence_upload(body: EvidenceUploadIn):
+    """上传一张成交截图（base64 走 JSON，不引 multipart 依赖；与 /api/chat/upload 同款）。
+
+    返回的 name 直接填进 sa_trades.img_name，url 用来预览。
+    """
+    import base64 as _b64
+    try:
+        data = _b64.b64decode(body.data_b64, validate=False)
+    except Exception as exc:
+        raise HTTPException(400, f"base64 解析失败：{exc}")
+    try:
+        name = trade_evidence.save_image(bytes(data), body.ext)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"ok": True, "name": name, "url": f"/api/trades/evidence/{name}"}
+
+
+@app.post("/api/trades/evidence/adopt")
+def trade_evidence_adopt(body: EvidenceRefIn):
+    """把已经上传过的图片（聊天附件）复制一份进存证目录。
+
+    聊天附件是一次性的、随时可能被清理；交易存证要长期跟着交易行，
+    所以复制一份而不是直接引用。
+    """
+    src = web_chat.upload_path(body.name)
+    if src is None:
+        raise HTTPException(404, f"图片不存在：{body.name}")
+    try:
+        name = trade_evidence.copy_in(src)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"ok": True, "name": name, "url": f"/api/trades/evidence/{name}"}
+
+
+@app.get("/api/trades/evidence/{name}")
+def trade_evidence_get(name: str):
+    """取一张存证截图（前端 <img> 直接用这个 URL）。"""
+    p = trade_evidence.image_path(name)
+    if p is None:
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(p, media_type=trade_evidence.media_type(name))
+
+
+@app.delete("/api/trades/evidence/{name}")
+def trade_evidence_delete_unused(name: str):
+    """删掉一张**还没被任何交易引用**的存证图（前端预览条上的「移除」用）。
+
+    已被交易引用的必须拒绝 —— 那是证据本体，删了找不回来。
+    ⚠️ 路由必须排在 @app.delete("/api/trades/{trade_id}/evidence") 之前：两者段数
+    一样，谁先声明谁先生效（否则 "evidence" 被当 trade_id 解析 → 422）。
+    """
+    if trade_evidence.image_path(name) is None:
+        return {"ok": True, "name": name, "deleted": False}
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM sa_trades WHERE img_name = %s", (name,))
+        used = cur.fetchone()[0]
+    if used:
+        raise HTTPException(409, f"这张截图已被 {used} 笔交易引用，不能直接删")
+    deleted = trade_evidence.delete_image(name)
+    return {"ok": True, "name": name, "deleted": deleted}
+
+
+@app.post("/api/trades/{trade_id}/evidence")
+def trade_evidence_attach(trade_id: int, body: EvidenceRefIn):
+    """给已存在的交易行挂截图（补挂 / 换挂）。换挂时旧文件一并删掉，不留孤儿。"""
+    if trade_evidence.image_path(body.name) is None:
+        raise HTTPException(404, f"图片不存在：{body.name}")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        old = row[0] or ""
+        cur.execute("UPDATE sa_trades SET img_name = %s WHERE id = %s",
+                    (body.name, trade_id))
+    if old and old != body.name:
+        trade_evidence.delete_image(old)
+    return {"ok": True, "trade_id": trade_id, "img_name": body.name,
+            "url": f"/api/trades/evidence/{body.name}"}
+
+
+@app.delete("/api/trades/{trade_id}/evidence")
+def trade_evidence_detach(trade_id: int):
+    """摘掉这笔交易的截图存证（交易记录本身保留，文件删掉）。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        # 先取旧文件名再改列：UPDATE ... RETURNING 返回的是**改完之后的新值**
+        # （这里已经被清空），拿它去删文件会删不到 —— 真机自检就踩过这个坑。
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        old = row[0] or ""
+        cur.execute("UPDATE sa_trades SET img_name = '' WHERE id = %s", (trade_id,))
+    if old:
+        trade_evidence.delete_image(old)
+    return {"ok": True, "trade_id": trade_id, "img_name": ""}
+
+
 @app.post("/api/trades")
 def add_trade(trade: TradeIn):
     code = _normalize_code(trade.code)
@@ -3009,6 +3135,9 @@ def add_trade(trade: TradeIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
+    # 2026-12-13 截图存证：先确认文件真的在存证目录里，别写进一个打不开的名字。
+    if trade.img_name and trade_evidence.image_path(trade.img_name) is None:
+        raise HTTPException(400, f"截图不存在：{trade.img_name}")
     with LOCK:
         existing = _query_trades(code)
         # 卖出校验：按日期归位后回放，若该日还有更早插入的同日单，按 id 序自然处理
@@ -3028,22 +3157,30 @@ def add_trade(trade: TradeIn):
                 raise HTTPException(404, f"止盈策略 #{trade.strategy_id} 不存在")
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO sa_trades (code, trade_date, side, shares, price, note, strategy_id) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                "INSERT INTO sa_trades (code, trade_date, side, shares, price, note, "
+                "strategy_id, img_name) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                 (code, trade_date, side, trade.shares, trade.price, trade.note.strip(),
-                 trade.strategy_id))
+                 trade.strategy_id, trade.img_name or ""))
             trade_id = cur.fetchone()[0]
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "id": trade_id, "code": code, "side": side,
-            "shares": trade.shares, "price": trade.price, "trade_date": trade_date}
+            "shares": trade.shares, "price": trade.price, "trade_date": trade_date,
+            "img_name": trade.img_name or "",
+            "img_url": (f"/api/trades/evidence/{trade.img_name}" if trade.img_name else "")}
 
 
 @app.delete("/api/trades/{trade_id}")
 def remove_trade(trade_id: int):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM sa_trades WHERE id = %s", (trade_id,))
-        if cur.rowcount == 0:
+        # 2026-12-13 截图存证：先拿到文件名，删行之后好把文件一起带走（不留孤儿）。
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
             raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        cur.execute("DELETE FROM sa_trades WHERE id = %s", (trade_id,))
+    if row[0]:
+        trade_evidence.delete_image(row[0])
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": trade_id}
 
@@ -3053,11 +3190,17 @@ def remove_holding(code: str):
     """清账：删除该股票的全部交易流水（持仓由流水推导，删完即清）。"""
     normalized = _normalize_code(code)
     with get_conn() as conn, conn.cursor() as cur:
+        # 2026-12-13 截图存证：清账要把这批流水的截图文件一并清掉。
+        cur.execute("SELECT img_name FROM sa_trades WHERE code = %s", (normalized,))
+        imgs = [r[0] for r in cur.fetchall() if r and r[0]]
         cur.execute("DELETE FROM sa_trades WHERE code = %s", (normalized,))
         if cur.rowcount == 0:
             raise HTTPException(404, f"{normalized} 无交易流水")
+    for _img in imgs:
+        trade_evidence.delete_image(_img)
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
-    return {"ok": True, "removed": normalized, "trades_deleted": cur.rowcount}
+    return {"ok": True, "removed": normalized, "trades_deleted": cur.rowcount,
+            "evidence_deleted": len(imgs)}
 
 
 # ---------------- 实盘快照 & 操作胜率（trade_snapshot.py，只读复盘） ----------------

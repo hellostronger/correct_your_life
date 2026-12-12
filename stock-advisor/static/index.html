@@ -1231,13 +1231,24 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
           <option value="">止盈策略：不设</option>
         </select>
         <input id="t-note" placeholder="备注（可选）" style="flex:1;min-width:120px">
+        <input type="file" id="t-img-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp"
+               style="display:none" onchange="tradePickImage(event)">
+        <button class="btn" id="t-img-btn" onclick="$('t-img-file').click()"
+                title="挂一张成交截图作为存证（可选）">📎</button>
         <button class="btn" id="add-trade-btn" onclick="addTrade()">记一笔</button>
+      </div>
+      <div id="t-img-chip" class="hide" style="margin-top:6px;display:flex;align-items:center;gap:8px;font-size:12px">
+        <img id="t-img-thumb" alt="截图存证" style="max-height:52px;border-radius:6px;border:1px solid var(--border)">
+        <span class="muted">已挂截图存证，记账时一并保存</span>
+        <button class="btn ghost sm" onclick="removePendingEvidence()">移除</button>
       </div>
       <div id="t-cash-hint" class="muted" style="margin-top:4px;font-size:12px"></div>
       <div class="muted" style="margin-top:6px">流水账模式：每笔买卖各记一条，持仓与盈亏自动推算
         （卖出按平均成本法计入已实现盈亏；日期不填默认今天）。
         买入可关联止盈策略（先在「🎯 止盈策略」页创建），触发时微信/邮件通知。
-        基准日之后的买卖会自动联动「真实现金 / 总参考收益(实时)」。</div>
+        基准日之后的买卖会自动联动「真实现金 / 总参考收益(实时)」。
+
+        📎 可挂一张成交截图当存证（交易流水里能翻出来看，对账用）。</div>
     </div>
     <!-- 每日账户真实总资产曲线（2026-11-20）：口径与「账户真实总资产」卡片同源，
          后端 /api/daily-assets 按日重放持仓+收盘价，现金从账户锚点回溯/前推。 -->
@@ -6751,6 +6762,8 @@ function chatMsgHTML(m, domId) {
   if (m.img_name) {
     const u = '/api/chat/img/' + encodeURIComponent(m.img_name);
     inner += `<img class="chat-img" alt="附件" src="${u}" data-img="${u}">`;
+    // 2026-12-13：对话里传进来的截图可以直接带去「记一笔」当存证
+    if (user) inner += `<div class="chat-src"><button class="btn ghost sm" onclick='useChatImageForTrade(${JSON.stringify(m.img_name)})'>📎 带去记一笔</button></div>`;
   }
   if (!user && m.src === 'llm') inner += '<div class="chat-src">（agent 不可用，单轮 LLM 回答）</div>';
   if (m.created_at) inner += '<div class="chat-src">' + fmtTs(m.created_at) + '</div>';
@@ -10841,8 +10854,122 @@ async function ccPlan() {
   }
 }
 
-async function addTrade() {
-  const code = $('t-code').value.trim();
+// ---- 交易记录截图存证（2026-12-13 需求 id 8「交易记录挂截图存证」） ----
+// 表单侧暂存的附件：只存文件名（文件本体在 data/trade_evidence/），
+// 记一笔时随 body 一起提交。成功后必须清掉，否则下一笔会误挂同一张图。
+let tEvidenceName = '', tEvidenceURL = '';
+
+function setTradeEvidence(name, url) {
+  tEvidenceName = name || '';
+  tEvidenceURL = url || (tEvidenceName ? '/api/trades/evidence/' + encodeURIComponent(tEvidenceName) : '');
+  const chip = $('t-img-chip'), img = $('t-img-thumb');
+  if (!chip) return;
+  if (!tEvidenceName) {
+    chip.classList.add('hide');
+    if (img) img.removeAttribute('src');
+    return;
+  }
+  if (img) img.src = tEvidenceURL;
+  chip.classList.remove('hide');
+}
+
+function clearTradeEvidence() { setTradeEvidence('', ''); }
+
+// 预览条上的「移除」：把还没记进交易的那张图从服务器上也删掉，
+// 不然每次改主意都会在 data/trade_evidence/ 里留一个孤儿文件。
+// 注意：记一笔成功后走的是 clearTradeEvidence()（只清界面，不删文件 —— 那是证据本体）。
+async function removePendingEvidence() {
+  const name = tEvidenceName;
+  clearTradeEvidence();
+  if (!name) return;
+  try {
+    await api('/api/trades/evidence/' + encodeURIComponent(name), { method: 'DELETE' });
+  } catch (e) {
+    console.warn('存证图删除失败（可能被交易引用了）', e);
+  }
+}
+// 文件 → base64（分块转，大图不会把 apply 的参数栈撑爆）
+async function fileToB64(f) {
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+// 「记一笔」旁的 📎：选图 → 上传 → 预览（还没记账，文件先落盘）
+async function tradePickImage(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  if (!/image\/(png|jpeg|gif|webp|bmp)/.test(f.type)) { toastErr('仅支持 png/jpg/gif/webp/bmp'); return; }
+  toast('上传截图…');
+  try {
+    const ext = (f.name.split('.').pop() || 'png').toLowerCase();
+    const r = await jsonPost('/api/trades/evidence/upload', { data_b64: await fileToB64(f), ext });
+    setTradeEvidence(r.name, r.url);
+    toast('截图已挂上，记账时一并保存', 'ok');
+  } catch (e) { toastErr('截图上传失败：' + e.message); }
+}
+
+// 交易流水里每笔的存证格子：没挂过是一个 📎，挂过是缩略图 + 换/摘
+function tradeEvidenceCell(t) {
+  const id = t.id;
+  if (!t.img_name) {
+    return `<button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceReplace(${id})" title="挂截图存证">📎</button>`;
+  }
+  const u = '/api/trades/evidence/' + encodeURIComponent(t.img_name);
+  return `<a href="${u}" target="_blank" title="查看截图存证"><img src="${u}" alt="截图存证" style="max-height:32px;border-radius:5px;border:1px solid var(--border);vertical-align:middle"></a>`
+    + ` <button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceReplace(${id})" title="换一张截图">🔁</button>`
+    + ` <button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceRemove(${id})" title="摘掉截图">✕</button>`;
+}
+
+// 给已存在的交易行补挂 / 换挂截图
+async function tradeEvidenceReplace(id) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'image/png,image/jpeg,image/gif,image/webp,image/bmp';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    try {
+      const ext = (f.name.split('.').pop() || 'png').toLowerCase();
+      const up = await jsonPost('/api/trades/evidence/upload', { data_b64: await fileToB64(f), ext });
+      await api('/api/trades/' + id + '/evidence', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: up.name }) });
+      toast('截图已挂上', 'ok');
+      if (_openTradeCode) showTrades(_openTradeCode);
+    } catch (e) { toastErr('挂截图失败：' + e.message); }
+  };
+  inp.click();
+}
+
+async function tradeEvidenceRemove(id) {
+  if (!await confirmDlg('摘掉这笔交易上的截图存证？交易记录本身保留，图片文件会被删掉。',
+                        { title: '摘掉截图', okText: '摘掉', danger: true })) return;
+  try {
+    await api('/api/trades/' + id + '/evidence', { method: 'DELETE' });
+    toast('已摘掉截图', 'ok');
+    if (_openTradeCode) showTrades(_openTradeCode);
+  } catch (e) { toastErr(e.message); }
+}
+
+// 对话里传进来的截图 → 直接带到「记一笔」当存证
+// （聊天附件是一次性的、随时可能被清，所以后端复制一份进存证目录）
+async function useChatImageForTrade(name) {
+  try {
+    const r = await jsonPost('/api/trades/evidence/adopt', { name });
+    setTradeEvidence(r.name, r.url);
+    switchTab('holdings');
+    const c = $('t-code');
+    if (c) { c.focus(); c.scrollIntoView({ block: 'center' }); }
+    toast('截图已带到「记一笔」，填好代码/股数/价后点「记一笔」', 'ok');
+  } catch (e) { toastErr('取图失败：' + e.message); }
+}
+
+async function addTrade() {  const code = $('t-code').value.trim();
   const side = $('t-side').value;
   const shares = $('t-shares').value;
   const price = $('t-price').value;
@@ -10862,11 +10989,14 @@ async function addTrade() {
     note: $('t-note').value.trim(),
   };
   if (strategyId) body.strategy_id = +strategyId;
+
+  if (tEvidenceName) body.img_name = tEvidenceName;   // 截图存证（可选）
   try {
     await api('/api/trades', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     ['t-code', 't-shares', 't-price', 't-date', 't-time', 't-note'].forEach(id => $(id).value = '');
     $('t-strategy').value = '';
+    clearTradeEvidence();   // 存证已随这笔存库，下一笔别再挂同一张
     $('t-date').type = 'text';
     // 交易日期留空=今天：日期在锚点基准日之后时，这笔的现金流会自动叠加到
     // 真实现金/实时参考收益上（account_anchors.compute 联动口径）。
@@ -10954,6 +11084,8 @@ async function showTrades(code) {
         <td class="muted">${fmt((t.shares * t.price).toFixed(2))}</td>
         <td>${pnlCell}</td>
         <td class="muted">${esc(t.note || '')}${strat}</td>
+
+        <td>${tradeEvidenceCell(t)}</td>
         <td><button class="del" onclick="event.stopPropagation();delTrade(${t.id},'${code}')" title="删除该笔">×</button></td>
       </tr>`;}).join('')}</tbody></table>`
       : `<div class="muted" style="padding:12px 0">${(_tradeFilter.start || _tradeFilter.end) ? '该日期区间内没有交易记录' : '暂无交易记录'}</div>`);

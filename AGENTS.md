@@ -4,6 +4,104 @@
 
 ---
 
+### 📎 交易记录挂截图存证（2026-12-13，用户「实现这个需求」+ 微信截图「图片补充进实盘交易记录」）
+
+**背景**：微信里 bot 回「现在挂不了图：sa_trades 只有 note 文字备注（255 字上限），
+网页「记一笔」和交易流水弹窗都没有上传入口；微信发图也只标 [图片] 不解析，没法直接照截图录」，
+并记了需求 id 8（交易记录挂截图存证）。本轮把这条需求做完。
+
+**做了什么**：交易记录能挂成交截图当存证 —— 表里只存文件名，文件落盘，
+建单/补挂/换挂/摘掉/删除/清账全链路都带着文件同生共死。
+
+| 位置 | 改动 |
+|---|---|
+| `sa_trades` | 新增 `img_name VARCHAR(160) NOT NULL DEFAULT ''`（**只存文件名**，app.py init_db 的幂等 ALTER） |
+| `trade_evidence.py`（新） | 存证文件本体：落盘/校验/删除/领用。扩展名白名单 + **文件头魔数** + 10MB 上限 + 文件名白名单（挡路径穿越） |
+| `app.py` | 6 个接口 + 记一笔接受 `img_name` + 列表返回 `img_url` + 删除/清账连带删文件 |
+| `static/index.html` | 记一笔 📎 上传 + 预览条；交易流水弹窗每行一个存证格（缩略图 + 🔁换 + ✕摘）；对话气泡「📎 带去记一笔」 |
+| `wx_chat.py` | bot 话术改成说真话：网页能挂截图，微信发图仍不解析（别编「已解析」） |
+| `web_chat.py` | **顺手修了个既有 bug**（见坑④） |
+
+| 接口 | 作用 |
+|---|---|
+| `POST /api/trades/evidence/upload` | base64 上传（**不引 multipart 依赖**，与 /api/chat/upload 同款） |
+| `POST /api/trades/evidence/adopt` | 把聊天附件**复制**一份进存证目录（对话截图 → 记一笔） |
+| `GET /api/trades/evidence/{name}` | 取图（前端 <img> 直接用） |
+| `POST /api/trades/{id}/evidence` | 补挂 / 换挂（换挂时旧文件一并删） |
+| `DELETE /api/trades/{id}/evidence` | 摘掉（交易记录保留，文件删掉） |
+| `DELETE /api/trades/evidence/{name}` | 删「还没被任何交易引用」的图（预览条上的移除）；被引用 → 409 |
+
+**微信发图那半截没做**：`ilink_client.py` 只实现了文本收发，**没有媒体下载**；
+反推 iLink 的图片 CDN 协议没法离线验证 → 不编。bot 话术已改成如实说明，并引导用户走网页。
+
+**坑（本轮真踩的）**：
+
+① 🔴 **`UPDATE ... RETURNING x` 返回的是改完之后的新值**，不是旧值。
+   摘掉截图原本写 `UPDATE sa_trades SET img_name='' ... RETURNING img_name`，
+   拿回来的已经是空串 → 永远删不掉文件（真机自检才发现文件还躺在目录里）。
+   现在改成「先 SELECT 旧文件名 → 再 UPDATE」。
+   🔴 **第一版离线测试没抓到**：假游标是「手写返回值」的，等于把答案喂给它。
+   假表现在按真 PG 语义实现（UPDATE 之后返回新值）—— **假表不能喂答案**。
+
+② 🔴 **路由顺序**：FastAPI 按声明顺序匹配。`/api/trades/evidence/upload` 与
+   `/api/trades/{trade_id}/evidence` **段数一样**，后者先声明会把 "evidence"
+   当 trade_id 解析成 int → 422。静态路由必须排在前面（测试里有断言）。
+
+③ 🔴 **replica 实例跳过 DDL**（`init_db` 里 `_IS_REPLICA` 直接 return，
+   怕和 primary 抢 ALTER 的 ACCESS EXCLUSIVE 锁）→ 本机是 replica，
+   跑新版也建不出 `img_name` 列 → 接口一律 500。
+   本轮手工在库里补了同一句 ALTER（幂等，304 行数据没动）；101 primary 重启时会自己补。
+
+④ 🔴 **顺手修了个既有 bug**：`web_chat.save_upload` 要求扩展名带点（".png"），
+   而前端传的是 `f.name.split(".").pop()`（"png"）→ **网页对话上传图片一直 422**。
+   现在两种写法都收。连带「对话截图 → 带去记一笔」才能用。
+
+⑤ 存证目录 `data/trade_evidence/` 与聊天附件 `data/chat_uploads/` **分开**：
+   聊天附件是一次性的（随时可能被清），交易存证是长期证据，得跟着交易行同生共死
+   → adopt 用「复制」不是「引用」。
+
+⑥ 文件名白名单 `[A-Za-z0-9_.\-]{1,160}` 且禁 ".."：名字会从前端/DB 回来，
+   `/api/trades/evidence/../app.py` 必须 404（实测挡住）。
+
+**验证**：
+- 离线 `trade_evidence_test.py` **54/54**（模块本体 + app.py 接线 + 端点行为；
+  AST 抽真实端点 + 迷你假表，**不 import app**，它一 import 就连库建表）
+- 前端 `trade_evidence_render_test.js` **10/10**（主脚本语法自检 + 静态接线 + 真函数渲染）
+- 真机（本地 replica 8686，代码 999999 自检行）：**24/24，零残留**
+  （上传 / 取图 / 路径穿越 404 / 记一笔带图 / 列表 img_url / 补挂换图 / 摘掉 /
+   删交易 / 清账 / 截图不存在 400 / 领用 / 删未引用图 / 自检行与文件零残留）
+- 浏览器（Playwright + Chrome）：记一笔 📎 上传 → 预览条出缩略图 → 点「移除」**服务器上的文件真没了**；
+  交易流水弹窗那行显示缩略图 + 🔁/✕；页面 0 个 JS 错误。
+
+**101 部署提示**：需要带上 `trade_evidence.py`（新文件）+ app.py / index.html / wx_chat.py /
+web_chat.py；`data/` 是挂载卷（/opt/stock-advisor-data → /opt/stock-advisor/data），
+存证目录会自动建、容器重建也不丢。DDL 是幂等的，primary 重启时自己补列。
+
+**✅ 2026-12-13 已部署到 101**：叠层镜像 `stock-advisor:1.0.11`（FROM 1.0.10；磁盘只剩 1.3G，
+不能全量重建）。流程与踩的坑：
+
+1. **先对账再动手**：把线上 `/opt/build/stock-advisor` 的 app.py / index.html / web_chat.py 拉下来，
+   归一换行后与仓库 HEAD 逐字节比对 —— **三份完全一致**（AGENTS.md 老坑里说的「线上 app.py 比
+   仓库多一段服务端增强」早已被 12-12 那次追平）。只有 wx_chat.py 差一条：线上跑的还是旧的
+   短版，仓库有「一次回答超过 250 字就是没做到第 1 条」那条硬规则 → 这次一并上线了。
+   所以**直接覆盖是安全的**，不用手工合并。
+2. 换行按线上**各自**的约定来：app.py 是 LF，index.html / wx_chat.py / web_chat.py 是 CRLF，
+   新文件 trade_evidence.py 用 LF。别一刀切。
+3. `docker build -t stock-advisor:1.0.11 /opt/build/sa-overlay-1.0.11`（叠层只 COPY 5 个文件，
+   层厚 ~1.3MB；1.0.10 留着可回滚）。同时把 5 个文件同步进 `/opt/build/stock-advisor/`
+   （并留 `.bak.<时间戳>`），否则将来一次全量构建会把线上代码悄悄回退。
+4. 重建容器参数**照抄旧容器的 inspect**（别凭记忆）：--memory 2400m --memory-swap 2400m、
+   --log-opt max-size=10m --log-opt max-file=3、--health-cmd='curl -fsS http://127.0.0.1:8686/'、
+   -p 18686:8686、三条 bind（data 卷 / config.yaml / /opt/.env:ro）、--restart unless-stopped。
+   🔴 **CMD 必须用单引号包住**：`sh -c '... & APP=$!; ... & NANO=$!; wait $APP; ...'` ——
+   用双引号会被**部署脚本自己的 shell**先把 `$!` 展开掉，脚本 `set -u` 直接
+   「$!: unbound variable」报错 → 旧容器已停、新容器没起来 = **服务空窗**。
+5. 验收（外网 `http://101.43.25.101:18686/`）：首页 200 且带上了 📎 入口与「带去记一笔」；
+   自检流水 **21/21**（上传/取图/路径穿越 404/记一笔带图/列表 img_url/补挂换图/摘掉/
+   删未引用图/领用/截图不存在 400/**零残留**）；微信入站轮询恢复（poll_count 递增、
+   session 未过期）；挂载卷里的存证目录为空；`sa_trades` 304 行没动、自检行 0。
+
+
 ### 🔀 把并发会话的「改配置 / 需求池」功能拉回仓库（2026-12-12，用户「我拉回来提交」）
 
 **背景**：12-10 发现本机**另一个会话**在 101 上并发部署同一套代码（1.0.6/1.0.7/1.0.8），
