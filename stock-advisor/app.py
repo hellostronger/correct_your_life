@@ -81,6 +81,8 @@ import notify_events
 import project_api
 import skill_api
 import trade_snapshot
+
+import demands
 import broker_cash
 import holding_metrics
 import account_anchors
@@ -769,6 +771,11 @@ def init_db():
         ddl += kline_candle.DDL
     except Exception as exc:
         print(f"[init_db] 分钟K线 DDL 跳过: {exc}", flush=True)
+    # 需求池（2026-12-10 用户需求「新增一张需求表，nanobot 记录对项目的不满，    # 人回家后拉取迭代」）：sa_demands；demands.py 自带 DDL（幂等）。
+    try:
+        ddl += demands.DDL
+    except Exception as exc:
+        print(f"[init_db] 需求池 DDL 跳过: {exc}", flush=True)
     # 实盘快照落库（2026-11-23 用户裁决「所有快照都落库」）：sa_trade_snapshots，
     # 一基准日一行 + payload JSONB；trade_snapshot.py 自带 DDL（幂等）。
     try:
@@ -1541,6 +1548,77 @@ def list_watchlist(with_quotes: bool = True):
             item["volume"] = vol_stats.get(item["code"])  # 量能：均量比+放量缩量标签
     return items
 
+
+# ---------------- 需求池（2026-12-10）：nanobot 记录不满，人回家后拉取迭代 ----------------
+# sa_demands：一条需求一行。写入走 demands.submit()（走 DB，失败回退文件后端），
+# 状态流转走 set_status()。查询只读，不过滤时按严重度 + 时间倒序。
+class DemandIn(BaseModel):
+    title: str = Field(min_length=1, max_length=255,
+                        description="一句话说清不满是什么（必填）")
+    detail: str = Field(default="", max_length=20000,
+                         description="补充说明：哪里别扭、当时在做什么、影响了什么")
+    severity: str = Field(default="minor",
+                          description="blocker=功能不可用 / major=明显影响 / minor=体验类")
+    category: str = Field(default="general", max_length=32,
+                          description="分类，如 api / ui / perf / bug / workflow")
+    module: str = Field(default="", max_length=64,
+                        description="涉及模块，如 trading_mcp / app.py / nanobot")
+    source: str = Field(default="agent", description="agent=nanobot 自述 / human=人手写")
+
+
+class DemandStatusIn(BaseModel):
+    id: int
+    status: str = Field(description="open / planned / fixed / rejected")
+    resolution: str = Field(default="", max_length=20000,
+                            description="处理结论：怎么改的，或为什么否决")
+
+
+@app.post("/api/demands")
+def submit_demand(body: DemandIn):
+    """记一条需求（agent 提不满 / 人手写）。返回落库后的记录。"""
+    try:
+        item = demands.submit(
+            title=body.title, detail=body.detail, severity=body.severity,
+            category=body.category, module=body.module, source=body.source)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item.get("created_at") is not None and hasattr(item["created_at"], "isoformat"):
+        item["created_at"] = item["created_at"].isoformat(timespec="seconds")
+    return {"ok": True, "demand": item}
+
+
+@app.get("/api/demands")
+def list_demands(status: str = "", severity: str = "", limit: int = 50):
+    """拉需求列表。status/severity 留空 = 不过滤；默认按严重度 + 时间倒序。"""
+    items = demands.list_demands(status=status, severity=severity, limit=limit)
+    for i in items:
+        for k in ("created_at", "updated_at"):
+            v = i.get(k)
+            if v is not None and hasattr(v, "isoformat"):
+                i[k] = v.isoformat(timespec="seconds")
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/demands/summary")
+def demands_summary():
+    """需求池概况：按状态 / 严重度统计。"""
+    return {"ok": True, **demands.summary()}
+
+
+@app.patch("/api/demands/status")
+def set_demand_status(body: DemandStatusIn):
+    """更新需求状态与处理结论（迭代后回填）。"""
+    try:
+        item = demands.set_status(body.id, body.status, body.resolution)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item is None:
+        raise HTTPException(404, f"需求 {body.id} 不存在")
+    for k in ("created_at", "updated_at"):
+        v = item.get(k)
+        if v is not None and hasattr(v, "isoformat"):
+            item[k] = v.isoformat(timespec="seconds")
+    return {"ok": True, "demand": item}
 
 @app.post("/api/watchlist")
 def add_watchlist(stock: StockIn):
@@ -7064,6 +7142,16 @@ def _t_advisory_loop():
                             f"{pnl_txt}｜只卖不买回，仓位永久降低")
                         continue
                     b = tk.get("buy_back") or {}
+                    if act == "t_fly":
+                        # 卖飞提醒（2026-12-11）：卖完它反而涨了 —— 提醒追回参考价，
+                        # 但**不下单建议**，买不买他自己定。
+                        lines.append(
+                            "🛫 卖飞 %s %s 现价 %s 已高于你的卖出价 %s（%s 股）"
+                            "｜追回价 %s｜追不追你自己定"
+                            % (i["code"], i.get("name", ""), i.get("price"),
+                               i.get("anchor_price"), i.get("shares_suggest"),
+                               i.get("anchor_price")))
+                        continue
                     if act == "t_sell":
                         lines.append(
                             f"⬆ 高抛 {i['code']} {i.get('name','')} "
@@ -7078,8 +7166,10 @@ def _t_advisory_loop():
                             f"（{i.get('bias_label')}）")
                 _trend = [i for i in acts
                           if i.get("action") in t_trading.TREND_ACTIONS]
+                _fly = [i for i in acts if i.get("action") == "t_fly"]
                 _title = ("🔁 实盘做T/趋势建议" if _trend
-                          else "🔁 实盘做T建议")
+                          else ("🛫 实盘卖飞提醒" if _fly and len(_fly) == len(acts)
+                                else "🔁 实盘做T建议"))
                 _n_codes = len({i["code"] for i in acts})
                 _notifier_notify_safe(
                     _title, f"{_n_codes} 只达到门槛：\n" + "\n".join(lines),
@@ -7842,11 +7932,18 @@ def t_record(rec: TRecordIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     note = (t_trading.T_TAG + " " + (rec.note or "手动做T")).strip()[:255]
+    # ⚠️ `sa_trades` **没有 name 列**（2026-12-11 实测：这里 SELECT name 直接
+    #    500「column name does not exist」，整个「记一次做T」按钮不可用）。
+    #    名字去持仓推导里取，取不到就用代码本身。
+    name = rec.code
+    try:
+        for _h in (_derive_holdings() or []):
+            if _h.get("code") == rec.code:
+                name = (_h.get("name") or "") or rec.code
+                break
+    except Exception:                   # noqa: BLE001
+        pass
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT name FROM sa_trades WHERE code=%s ORDER BY id DESC LIMIT 1",
-                    (rec.code,))
-        r = cur.fetchone()
-        name = (r[0] if r else "") or rec.code
         cur.execute("""INSERT INTO sa_trades (code, trade_date, side, shares, price, note)
                        VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
                     (rec.code, d, rec.side, int(rec.shares), float(rec.price), note))
@@ -13600,6 +13697,7 @@ if _BOOTSTRAP:
 if _BOOTSTRAP:
     for _mod_name, _mod, _tbl in (
             ("持仓锚点", account_anchors, "sa_account_anchors"),
+            ("需求池", demands, "sa_demands"),
             ("银证转账", broker_cash, "sa_broker_cash_flows"),
             ("锚定配置", watch_anchor, "sa_watch_anchor_targets/bindings")):
         try:

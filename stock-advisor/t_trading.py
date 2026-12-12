@@ -78,6 +78,13 @@ T_DEFAULTS = {
     # 写入 sa_t_advisory_log，让「为什么其他股票不适合做T」可回看。
     # 这是观测不是交易口径，所以默认开 —— 不改任何决策内容。
     "log_enabled": True,
+    # 卖飞提醒（2026-12-11）：做T卖出后价格反而涨上去时提醒一句。
+    # **只提示、不下单**，也不改变做T的触发口径 —— 它只是把
+    # 「你卖飞了 X%、追回价是 Y」这句话从"没人说"变成"系统说"。
+    "t_fly": {
+        "enabled": True,         # 总开关（默认开）
+        "min_pct": 3.0,          # 现价高于卖出价多少才提示（%）
+    },
     # 趋势减仓 / 提前抛（2026-10-22 用户授权新增）。
     # **只给建议、不成交**：`scan_once` / `decide` 一个字节都没动，卖出仍由
     # 用户本人手动执行。为什么要有：做 T 是「持仓不变的份额置换」，趋势走坏时
@@ -141,7 +148,11 @@ TREND_ACTIONS = ("hard_stop", "trend_reduce")
 # 异常波动减持（2026-11-08）：单向卖出，与趋势减仓同族，但触发条件独立
 #（空头排列中的单日暴涨 + 放量），见 spike_reduce_state。
 SPIKE_ACTIONS = ("spike_reduce",)
-ACT_ACTIONS = T_ACTIONS + TREND_ACTIONS + SPIKE_ACTIONS
+# 卖飞提醒（2026-12-11）：不是交易动作，只是**要推给用户的一句话**，
+# 所以单独一组 —— 它进 ACT_ACTIONS（会被推送），但不进 T_ACTIONS
+# （模拟盘 `_execute_one` 只认 t_sell/t_buy，绝不会因为它去下单）。
+FLY_ACTIONS = ("t_fly",)
+ACT_ACTIONS = T_ACTIONS + TREND_ACTIONS + SPIKE_ACTIONS + FLY_ACTIONS
 # trend_wait 只提示不催卖（深亏时割肉容易卖在坑里），不算可执行动作。
 TREND_LABELS = {"hard_stop": "止损（卖可卖份额）",
                 "trend_reduce": "趋势减仓（单向卖出）",
@@ -1366,6 +1377,31 @@ def decide(code: str, name: str, held: int, price: float, quote: dict,
     if held <= 0:
         out["why"] = "无持仓"
         return out
+    # ---- 卖飞提醒（2026-12-11 用户复盘 MINIMAX 踏空）----
+    # 前提：有一笔**做T卖出**还挂着（锚是 sell、还没被买回覆盖），
+    # 现价已经**高于你的卖出价** → 「等回调接回」的前提不成立，
+    # 该说的是「卖飞了多少、追回价多少」，而不是继续等。
+    # 为什么放在机动仓检查**之前**：MINIMAX 只剩 20 股、每手 100 股，
+    # 机动仓连一手都凑不出（引擎只会说「不做 T」），可恰恰是这种
+    # 「卖完就涨」最需要提醒 —— 用户复盘时最痛的就是没人叫他一声。
+    _fly = c.get("t_fly") if isinstance(c.get("t_fly"), dict) else {}
+    if (_fly.get("enabled", True) and anchor_info
+            and anchor_info.get("side") == "sell" and anchor_info.get("price")):
+        _bp = float(anchor_info["price"])
+        _edge = (float(price) / _bp - 1) * 100.0
+        _min = float(_fly.get("min_pct") or 3.0)
+        if _edge >= _min:
+            _ash = int(anchor_info.get("shares") or 0)
+            out.update({"action": "t_fly", "shares": _ash, "layer": "refill",
+                        "edge_pct": round(_edge, 4), "threshold": round(_min, 4),
+                        "anchor_price": _bp, "trigger_price": round(_bp, 4),
+                        "why": ("卖飞：现价 %s 已高于你的卖出价 %s %.2f%%（%s 股）"
+                                "——等回调接回的前提已不成立；要追回就按 %s 手动下单"
+                                "（追回 %s 股），不追就当这笔高抛已完成"
+                                % (fpx(price), fpx(_bp), _edge, _ash,
+                                   fpx(_bp), _ash))})
+            out["movable"] = movable_shares(code, held, c)
+            return out
     mv = movable_shares(code, held, c)
     out["movable"] = mv
     if mv <= 0:
@@ -1445,7 +1481,14 @@ def decide(code: str, name: str, held: int, price: float, quote: dict,
             if price > need:
                 out["why"] = f"门槛按真实成本上调到 {fnum(thr)}% 后未达"
                 return out
-            qty = _round_lot(code, mv)
+            # 接回股数按**上次高抛的实际股数**（锚记录带 shares）算，
+            # 不能用当前机动仓：高抛后持仓变小 → 机动仓跟着变小，
+            # 用它会把接回股数算少（002029 实测：卖 1800 → 机动仓只剩 1250，
+            # 只让接 1250 股，少买一半）。没有锚记录才退回机动仓。
+            _ash = int((anchor_info or {}).get("shares") or 0)
+            qty = _round_lot(code, _ash) if _ash > 0 else _round_lot(code, mv)
+            if qty <= 0:
+                qty = _round_lot(code, mv)
             if qty <= 0:
                 out["why"] = "机动仓不足 1 个申报单位"
                 return out
@@ -1618,6 +1661,38 @@ def _round_lot(code: str, n: int) -> int:
     if lot <= 1:
         return int(n)
     return int(n // lot) * lot
+
+
+def cap_t1_sell(code: str, dec: dict, sellable, t_plus_0: bool = False) -> dict:
+    """**做T高抛的 T+1 封顶**（2026-12-11 用户指出：002029 今天最多只能卖 1800 股）。
+
+    为什么必须有：`movable_shares()` 的机动仓是按**总持仓**算的
+    （持股 4300 × 50% → 2100 股），没有扣掉当天买入、今天卖不掉的那部分。
+    于是建议股数会超过今天真正能卖的量 —— A 股 T+1 下券商会直接拒单。
+    趋势减仓/硬止损那条路本来就有 `sellable` 封顶（`trend_ticket`），
+    只有做T这条路漏了，这里补上。
+
+    封顶后不足 1 个申报单位 → 直接判「不做」，并说清是 T+1 挡的。
+    """
+    if t_plus_0 or sellable is None:
+        return dec
+    if dec.get("action") != "t_sell":
+        return dec
+    want = int(dec.get("shares") or 0)
+    sell = int(sellable)
+    if want <= sell:
+        return dec
+    cap = _round_lot(code, sell)
+    out = dict(dec)
+    if cap <= 0:
+        out.update({"action": "hold", "shares": 0,
+                    "why": ("T+1 锁定后今日可卖 %d 股，不足 1 个申报单位"
+                            "（机动仓 %d 股），本票今天不做 T" % (sell, want))})
+        return out
+    out.update({"shares": cap, "movable": cap})
+    out["why"] = ((out.get("why") or "") +
+                  "；已按 T+1 今日可卖 %d 股封顶 %d→%d 股" % (sell, want, cap))
+    return out
 
 
 # ---------------- 扫描 + 成交 ----------------
@@ -1965,6 +2040,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         dec = decide(code, name, held, price, q, anchors, trend, c,
                      fees_c=fees_c, anchor_info=anchor_info, today_t=today_t,
                      intraday=intraday)
+        # T+1 封顶：机动仓按总持仓算，没扣当天买入锁定的份额 → 建议股数会
+        # 超过今天真正能卖的量（A 股 T+1 直接被拒单）。见 cap_t1_sell。
+        dec = cap_t1_sell(code, dec, sellable, t_plus_0)
         it.update({
             "action": dec["action"], "shares_suggest": dec.get("shares", 0),
             "why": dec.get("why", ""), "bias": dec.get("bias"),
@@ -1987,6 +2065,7 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         if bd:
             it["big_drop"] = bd
         it["action_label"] = {"t_sell": "高抛（先卖）", "t_buy": "低吸（买回）",
+                              "t_fly": "卖飞提醒（可追回）",
                               "hold": "不做"}.get(it["action"], "不做")
         it["invalidate"] = _invalidate(dec, it["bias"], price, (intraday or {}).get("vwap"))
         # 执行单：**两条腿一次给全**。hold 状态也给「差多少才够门槛 / 为什么不做」，
@@ -2183,6 +2262,23 @@ def direction_accuracy(cur, hold_days: int = 3) -> dict:
 
 def _build_ticket(it: dict, dec: dict, c: dict, fees_c, price: float) -> dict:
     """三种状态都给执行单：可做 / 待接回 / 不可做（并说清差多少）。"""
+    if dec.get("action") == "t_fly":
+        # 卖飞提醒**不是交易单**：没有卖腿也没有买回腿，只给追回参考价。
+        t = execution_ticket(it.get("code"), it.get("name"), "t_sell", price,
+                              int(dec.get("shares") or 0),
+                              float(dec.get("threshold") or 0), c, fees_c,
+                              base_shares=int(it.get("base_shares") or 0),
+                              bias_label=dec.get("bias_label", ""),
+                              bias_why=dec.get("bias_why", ""),
+                              invalidate=it.get("invalidate", ""))
+        t["legs"] = "fly"
+        t["status"] = "info"
+        t["warn"] = "卖飞提醒：不是交易单，只提示追回参考价"
+        t["sell"] = None
+        t["buy_back"] = None
+        t["net"] = None
+        t["anchor_price"] = dec.get("anchor_price")
+        return t
     mv = int(it.get("movable") or 0)
     thr = float(dec.get("threshold") or 0)
     base_shares = int(it.get("base_shares") or 0)

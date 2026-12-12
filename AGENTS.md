@@ -4,6 +4,43 @@
 
 ---
 
+### 🔀 把并发会话的「改配置 / 需求池」功能拉回仓库（2026-12-12，用户「我拉回来提交」）
+
+**背景**：12-10 发现本机**另一个会话**在 101 上并发部署同一套代码（1.0.6/1.0.7/1.0.8），
+加了「对话改配置」（`mcp/config_mcp.py`）与「需求池」（`mcp/demand_mcp.py` + `demands.py`
++ app.py 的 `/api/demands`），但**一个提交都没推 git** —— 这些功能只存在于运行镜像与
+101 构建上下文里，仓库完全没有。用户裁决：拉回仓库提交（否则一次全量构建就静默抹掉）。
+
+**拉回的内容**（来源＝运行容器 `stock-advisor:1.0.9` 的 `/opt/stock-advisor/`）：
+
+| 文件 | 变更 |
+|---|---|
+| `app.py` | +108：`import demands` + `sa_demands` DDL + `/api/demands` 四个端点；做T建议新增「卖飞提醒」动作；**顺带修了一个真 bug**：`sa_trades` 没有 name 列，原 `SELECT name` 直接 500 → 「记一次做T」按钮不可用，改成从持仓推导名字 |
+| `demands.py`（新） | 需求池模块（DDL 常量 + 文件后端回退 + 状态流转） |
+| `mcp/config_mcp.py`（新） | 「对话改配置」MCP（config_sections / config_get / config_set / notify_events） |
+| `mcp/demand_mcp.py`（新） | 需求池 MCP |
+| `wx_chat.py` | AGENT_STYLE 新增「改配置」硬规则段、规则 4 改成「能读也能改配置」 |
+| `config_schema.py` | +8：做T「卖飞提醒」两个可配项（enabled / min_pct） |
+| `t_trading.py` | +102：卖飞提醒的判定逻辑 |
+
+**合并时保住的东西**：对方那份 `wx_chat.py` 是基于我 12-09 的**改配置前**版本改的，
+把我加的「**一次回答超过 250 字就是没做到第 1 条**」那条长度硬上限**回退掉了** →
+手工把那条规则合回去（其余全是新增，无冲突）。
+
+**顺带拆掉另一颗地雷**：101 的 `cfg/nanobot-config.json`（全量构建会 COPY 进镜像）
+**只注册了 trading 一个 MCP**，而运行容器里是三个（trading / config / demand）+
+toolTimeout 60 → 全量重建会让「改配置」「需求池」两个能力在 agent 里消失。
+已用容器里的真身同步（密钥仍只在 101，不回传、不入库）。
+
+**验证**：py_compile 7 个文件全过；`trading_mcp_test` 46/46、`wx_session_test` 59/59。
+
+**坑**：
+① 仓库工作区是 **CRLF**、容器里是 **LF** —— 直接 diff 会显示"整文件都变了"；
+   `git diff --no-index` 要用默认 autocrlf（或先统一换行）才看得到真实差异；
+② `git diff --no-index` 有差异时退出码是 **1**，脚本里别当失败处理；
+③ 拉回要**按文件名挑**：别把容器里的旧版**测试文件**一起带回来（容器里那份是
+   12-08 基线版、只认 10 个工具；仓库里的才是 46/59 的新版）。
+
 ### 🔒 101 PG 锁死拖住 app 启动 → bot 再次失联（2026-12-10，同一天的第二个事故）
 
 **症状**：容器反复重建，每次都停在 `Up ... (health: starting)`，8686 拒连，

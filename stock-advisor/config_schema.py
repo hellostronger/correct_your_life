@@ -1071,6 +1071,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             {"key": "t_trading.big_drop.skip_star", "t": "bool", "d": True,
              "label": "大跌降本·ST不加仓", "adv": True,
              "help": "*ST/*退市 只写风险提示，不推加仓（越跌越买会接刀）"},
+            # ---- 卖飞提醒（2026-12-11）----
+            {"key": "t_trading.t_fly.enabled", "t": "bool", "d": True,
+             "label": "卖飞提醒", "adv": True,
+             "help": "做T卖出后股价反而涨上去时，推一句「你卖飞了 X%、追回价 Y」。"
+                     "**只提示不下单**，追不追你定。关掉后不再提醒"},
+            {"key": "t_trading.t_fly.min_pct", "t": "float", "d": 3.0,
+             "lo": 0.5, "hi": 20, "step": 0.5, "label": "卖飞提醒·涨幅线%", "adv": True,
+             "help": "现价高于你的卖出价多少才提醒（默认 3%）。调低会更频繁"},
             # ---- 异常波动减持（2026-11-08）----
             {"key": "t_trading.spike.enabled", "t": "bool", "d": True,
              "label": "异常拉升减持提示",
