@@ -1198,14 +1198,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
              "label": "客户端超时(秒)", "adv": True,
              "help": "网关高峰单次会退化到 46~360 秒；写死过短会导致"
                      "决策成片 APITimeoutError（决策失败 = 这只票这轮没有决策）"},
-            {"key": "tiers.fast", "t": "model", "d": "", "label": "档位 · fast",
-             "help": "情绪判定/新闻过滤/技法判定；留空 = 沿用上面的默认模型"},
-            {"key": "tiers.standard", "t": "model", "d": "", "label": "档位 · standard",
+            {"key": "tiers.fast", "t": "model", "d": "MiniMax-M3.1-Flash", "label": "档位 · fast",
+             "help": "情绪判定/新闻过滤/技法判定。2026-12-13 起三档统一 MiniMax-M3.1-Flash；留空 = 沿用上面的默认模型"},
+            {"key": "tiers.standard", "t": "model", "d": "MiniMax-M3.1-Flash", "label": "档位 · standard",
              "adv": True,
-             "help": "交易员/提款建议/相关性判定；留空 = 沿用默认模型"},
-            {"key": "tiers.deep", "t": "model", "d": "", "label": "档位 · deep",
+             "help": "交易员/提款建议/相关性判定/风控仲裁。统一 MiniMax-M3.1-Flash；留空 = 沿用默认模型"},
+            {"key": "tiers.deep", "t": "model", "d": "MiniMax-M3.1-Flash", "label": "档位 · deep",
              "adv": True,
-             "help": "分析师报告/多空辩论/复盘/日报；留空 = 沿用默认模型。"
+             "help": "分析师报告/多空辩论/复盘/日报。统一 MiniMax-M3.1-Flash；留空 = 沿用默认模型。"
                      "**留空 ≠ 自动找替代**（避免静默降级到弱模型）"},
             {"key": "max_tokens", "t": "int", "d": 8000, "lo": 500, "hi": 128000,
              "label": "输出上限 max_tokens",
@@ -1322,13 +1322,13 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             {"key": "max_upload_mb", "t": "int", "d": 10, "lo": 1, "hi": 50,
              "label": "单张图片上限(MB)", "adv": True},
             {"key": "vision_models", "t": "str",
-             "d": "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+             "d": "MiniMax-M3.1-Flash",
              "label": "视觉模型（逗号分隔）", "adv": True,
-             "help": "留空 = 不看图（上传仍可，agent 提示里会写「无法自动识别」）。"
-                     "实测（2026-11-08）：nvidia/nemotron-3.5-super-vl-120b-a12b（3.6s）"
-                     "与 nvidia/nemotron-3-nano-omni-30b-a3b-reasoning（6.2s）可用，"
-                     "其余候选全部 410/404/超时 —— 这些是推理模型，内部固定给 "
-                     "max_tokens=3000，小预算会被思考花光返回空。"},
+             "help": "留空 = 不看图（上传仍可，agent 提示里会写「无法自动识别」）。\n"
+                     "2026-12-13 实测 MiniMax 订阅端点：只有 M3.1-Flash 能读图"
+                     "（M4 返回空、M2.7 只吐思考文本；VL-01 已下线）。\n"
+                     "注意：图片走 OpenAI 兼容根 https://api.minimax.cn，"
+                     "不是 base_url（那里是 Anthropic 文本端点）。"},
             {"key": "img_note_chars", "t": "int", "d": 1200, "lo": 100, "hi": 8000,
              "label": "图片描述截断(字)", "adv": True},
         ],
@@ -1352,6 +1352,66 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             {"key": "alerts.check_time", "t": "time", "d": "08:30", "label": "事件告警扫描"},
             {"key": "calendar.start_time", "t": "time", "d": "08:00", "label": "日历提醒 窗口起"},
             {"key": "calendar.end_time", "t": "time", "d": "12:00", "label": "日历提醒 窗口止"},
+        ],
+    },
+    # ===================================================================
+    # 实盘风控硬规则（2026-12-13）
+    # ===================================================================
+    "risk": {
+        "label": "🛡️ 实盘风控硬规则",
+        "help": "把 2026 全年实盘流水的复盘结论固化成规则（脚本 `stock-advisor/_loss_attribution.py` 可复跑）。复盘：全年亏约 60 万，其中 **74% 是操作造成的**、26% 才是行情；45% 的买入资金砸在「已跌 45% 以上」的标的上；盈利单平均拿 12 天、亏损单平均扛 93 天；11 月暴跌日批量割肉比「不动」少赚 19.5 万。这里的 R1/R2/R3/R6 会**真正拦截**做 T 与减仓建议（动作降级为「不做」并写明原因）；R4/R5 只在持仓页提示。**只给建议、绝不自动下单**。",
+        "fields": [
+            {"key": "enabled", "t": "bool", "d": True,
+             "label": "启用风控硬规则",
+             "help": "关掉后所有闸门失效（建议恢复成原来的口径）。**建议一直开着** —— 这套规则就是从你自己的亏损里总结出来的。"},
+            # ---- R1 集中度 ----
+            {"key": "max_position_pct", "t": "float", "d": 15, "lo": 1, "hi": 100, "step": 1,
+             "label": "R1 单票上限(%总资产)",
+             "help": "单票市值占总资产超过这个比例 → **该票禁止加仓**（卖出不受限）。复盘时 600737 占 25.3%、00136 占 23.3%，前 5 大合计 80.7%。"},
+            {"key": "max_theme_pct", "t": "float", "d": 30, "lo": 1, "hi": 100, "step": 1,
+             "label": "R1 主题合计上限(%总资产)",
+             "help": "同一主题（默认「ai」）合计占比上限。复盘时 AI/算力主题占市值一度 **96.8%**（11-13），等于单赛道满仓扛杀估值。"},
+            {"key": "themes.ai", "t": "str", "d": "02513,00100,09696,01024,00136,688795,688825,301308,300058,603366,600478,000158,00992,01888",
+             "label": "主题名单「ai」(逗号分隔)", "adv": True,
+             "help": "哪些票算同一个主题。**这是人工归类**，不是系统自动打标 —— 要改就改这里。留空则该主题不检查。"},
+            # ---- R2 禁止下跌中加仓 ----
+            {"key": "no_add_dd_pct", "t": "float", "d": 15, "lo": 0, "hi": 90, "step": 1,
+             "label": "R2 浮亏禁加仓线(%)",
+             "help": "浮亏达到这个幅度就**禁止任何加仓建议**（接回、分档加仓都算）。复盘里 45% 的资金买在「已跌 45% 以上」的标的上，四类买点**全部**亏损。**这是最贵的一条**。"},
+            # ---- R3 暴跌日禁卖 ----
+            {"key": "crash_day_pct", "t": "float", "d": -5, "lo": -20, "hi": 0, "step": 1,
+             "label": "R3 暴跌日阈值(单日跌幅%)",
+             "help": "单日跌幅 ≤ 这个值（负数）= 暴跌日 → **不给出卖出类建议**。复盘里最伤的三笔卖出（11-09 智谱 -5.5万、11-10 -4.5万、11-18 -2.8万 HKD）全在暴跌当天/次日。"},
+            # ---- R4 亏损单限时复核 ----
+            {"key": "stale_review_days", "t": "int", "d": 30, "lo": 5, "hi": 365,
+             "label": "R4 亏损单复核期限(自然日)", "adv": True,
+             "help": "浮亏且持有超过这么多自然日（30 天 ≈ 20 个交易日）→ 持仓页标记「必须复核」。**只提示不拦截**。复盘：盈利批次平均拿 12 天，亏损批次平均扛 93 天。"},
+            # ---- R5 降换手 ----
+            {"key": "max_trades_per_month", "t": "int", "d": 8, "lo": 1, "hi": 100,
+             "label": "R5 每月交易笔数上限", "adv": True,
+             "help": "当月实盘交易笔数超过它 → 持仓页提示降频。复盘：月均 27.5 笔、年化双边换手 17 倍。**只提示不拦截**。"},
+            # ---- R6 减仓不清仓 ----
+            {"key": "min_keep_pct", "t": "int", "d": 20, "lo": 0, "hi": 100,
+             "label": "R6 减仓后至少保留(%)", "adv": True,
+             "help": "减仓建议的股数会被夹住，保证减完至少还剩这么多持仓（防一刀切清仓）。复盘：12/07 买 12/08 就全卖的 500 股智谱，少赚 1.39 万 CNY。"},
+            # ---- agent 仲裁（2026-12-13）：命中时让 agent 参与裁决 ----
+            {"key": "arbitration.enabled", "t": "bool", "d": True,
+             "label": "命中时交 agent 仲裁",
+             "help": "规则命中后，让 agent 逐条裁决「维持拦截 / 放行」。**只在命中时才调 LLM**（实盘建议每 15 分钟一轮、约 32 只票，每轮都问 = 每天几千次调用）。失败（没配 key / 超时 / 输出解析不了 / 理由写不出）一律**按原判定维持**。"},
+            {"key": "arbitration.allow_override", "t": "bool", "d": True,
+             "label": "允许 agent 放行规则",
+             "help": "打开 = agent 可以解除任何一条已命中的拦截（必须写得出具体理由，且每次放行都留痕落库）。关掉 = agent 只能发表意见，规则照旧执行。"},
+            {"key": "arbitration.cache_seconds", "t": "int", "d": 7200, "lo": 0, "hi": 86400, "step": 600,
+             "adv": True, "label": "仲裁结果缓存(秒)",
+             "help": "同一只票、同一条规则、同一命中理由，在这段时间内不重复问模型。默认 2 小时。"},
+            {"key": "arbitration.max_hits_per_call", "t": "int", "d": 20, "lo": 1, "hi": 100, "step": 1,
+             "adv": True, "label": "单次仲裁最多处理几条命中",
+             "help": "超出的命中按原判定维持（不放行），避免一轮几百条把 token 烧穿。"},
+            {"key": "arbitration.task", "t": "str", "d": "", "adv": True,
+             "label": "仲裁用模型档位",
+             "help": "fast / standard / deep。**留空 = 沿用 llm.model 指定的模型**（推荐）。\n"
+             "填档位名会用该档位覆盖 llm.model —— 现在三档都是 MiniMax-M3.1-Flash，\n"
+             "填不填结果一样；填错名字对着 api.minimax.cn 会 400（实测）。"},
         ],
     },
 }

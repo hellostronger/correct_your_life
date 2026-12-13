@@ -14,13 +14,15 @@ os.environ["NO_PROXY"] = "*"
 import llm_advisor as LA                                 # noqa: E402
 import paper_trading as PT                               # noqa: E402
 
+# 2026-12-13：候选换成 **MiniMax 订阅端点**的模型（101 网关那批已作废）。
+# 清单随时会变，用 `GET https://api.minimax.cn/v1/models` 现查最准。
 CANDIDATES = [
-    "nvidia/nemotron-3-ultra-550b-a55b",        # 现standard/deep，最强
-    "openai/gpt-oss-120b",                      # 120B 推理（10-14 曾 EOL，现又回列表）
-    "z-ai/glm-5.3",                             # GLM 旗舰（慢但深）
-    "nvidia/llama-3.1-nemotron-ultra-253b-v1",  # 253B
-    "GLM-5.3-Flash",                            # GLM 快版（46~95s）
-    "google/gemma-3-12b-it",                    # 小快灵（对照）
+    "MiniMax-M2.7-highspeed",      # 最快，适合分类/抽取
+    "MiniMax-M3.1-Flash",          # 默认档
+    "MiniMax-M3",                  # 上一代主力
+    "MiniMax-M2.7",
+    "MiniMax-M2.5-highspeed",
+    "MiniMax-M4",                  # 最新最强
 ]
 
 SYS = ("你是消息面核查员。判断股票突然大涨是否有实质性利好。实质性利好=公告级/权威媒体"

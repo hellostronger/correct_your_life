@@ -16,9 +16,13 @@ services:
       # ⚠️ 这里**不能**写 127.0.0.1 —— 那是容器自己的回环，不是宿主机。
       #    宿主上的 new-api 网关要用宿主可达地址（本机验证过 101:3000 直连 200/401）。
       #    extra_hosts 里的 host.docker.internal 是给「同宿主」场景的备选。
-      LLM_BASE_URL: "${LLM_BASE_URL:-http://172.17.0.1:3000}"
+      # 2026-12-13：改用 MiniMax 订阅端点（101 网关那批模型名已作废）。
+      # ⚠️ base 必须带 /anthropic（Anthropic 协议根）；用根路径会 404（实测）。
+      # LLM_API_KEY 请填 MiniMax 的 key（仓库里不存，只走环境变量）。
+      LLM_BASE_URL: "${LLM_BASE_URL:-https://api.minimax.cn/anthropic}"
       LLM_API_KEY: "${LLM_API_KEY}"
-      LLM_MODEL: "${LLM_MODEL:-z-ai/glm-5.3-flash}"
+      LLM_MODEL: "${LLM_MODEL:-MiniMax-M3.1-Flash}"
+      LLM_FALLBACK_MODELS: "${LLM_FALLBACK_MODELS:-MiniMax-M3.1-Flash}"
       MAX_DOCS: "${MAX_DOCS:-3}"
       # ⚠️ 刻意**不配** HK_CODES 之类的「持仓清单」。
       #   谁持有是会变的业务状态，固化进部署配置会让「加一只票」变成

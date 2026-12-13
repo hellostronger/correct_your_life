@@ -53,6 +53,8 @@ import psycopg2.extras
 
 import market_data as MD
 import paper_trading as PT
+import risk_rules as RR
+import risk_arbitrator as RA
 
 # ---------------- 默认参数（配置缺失时的兜底，与 DEFAULTS 口径一致）----------------
 T_DEFAULTS = {
@@ -1840,7 +1842,8 @@ def _quotes_fn(deps: dict):
 
 
 def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
-             max_codes: int = 0) -> dict:
+             max_codes: int = 0, risk: dict | None = None,
+             risk_ctx: dict | None = None) -> dict:
     """**实盘做 T 建议**。纯只读 —— 一个字节都不写，不碰任何账户表。
 
     与 `scan_once` 的区别只有一个，也只有一个：**不成交**。判据完全同源
@@ -1857,8 +1860,15 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     返回里每条都带 `invalidate`（**什么信号说明这个方向错了**）——
     用户要自己动手，就必须知道自己的判断在什么时候作废，
     否则只能盲从，而盲从一个不会说「我可能错了」的建议比不做更危险。
+
+    风控硬规则（2026-12-13）：`risk` 是 risk: 配置段，`risk_ctx` 是组合上下文
+    （总资产/现金/港币汇率）。两者都传才生效 —— 模拟盘路径（preview/scan_once）
+    不传，闸门不启用（模拟盘不动真钱，不需要设防）。
     """
     c = _conf(conf)
+    # 风控硬规则（2026-12-13）：实盘建议要过 R1/R2/R3/R6 闸门。
+    # 塞进 c 里，decide/big_drop_plan 都能直接读到，不用改它们的签名。
+    c["risk"] = dict(risk or {})
     tr = c.get("trend_reduce") or {}
     tr_on = bool(tr.get("enabled"))
     # 趋势判据要 MA60，还要从建仓日回放 —— 60 根根本不够。窗口按
@@ -1903,6 +1913,25 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         return {"items": [], "scanned": 0, "would_act": 0,
                 "error": "行情获取失败：%s" % str(exc)[:160],
                 "read_only": True}
+
+    # 集中度权重（每票市值占持仓市值合计 %）：分母固定为**持仓市值合计**
+    # （risk_rules.BASIS_TEXT），与持仓页徽标、体检端点同一口径 —— 曾优先用
+    # risk_ctx.total_cny（sa_daily_pnl 的账户总资产，含现金且是日终快照），
+    # 那张表在 101 上是空的，一旦回填三处就会分叉成两个数。
+    # 港股按 fx_hkd 折人民币 —— 否则港股占比会被高估 17%。
+    _rc = risk_ctx or {}
+    _fx = float(_rc.get("fx_hkd") or 1.0) or 1.0
+    _mv = {}
+    for _c in codes:
+        _q = quotes.get(_c) or {}
+        _px = _q.get("price")
+        _sh = int((positions.get(_c) or {}).get("shares") or 0)
+        if not _px or _sh <= 0:
+            continue
+        _k = _fx if str(_q.get("currency") or "").upper() == "HKD" else 1.0
+        _mv[_c] = float(_px) * _sh * _k
+    _tot = sum(_mv.values())      # 分母 = 持仓市值合计（与页面体检同口径）
+    _weights = {c: (v / _tot * 100.0 if _tot else None) for c, v in _mv.items()}
 
     items = []
     for code in (codes[:max_codes] if max_codes else codes):
@@ -2156,6 +2185,24 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                 it["ticket"]["note"] = it["override_note"]
             if it.get("big_drop"):
                 it["ticket"]["big_drop"] = it["big_drop"]
+
+        # ---- 风控硬规则闸门（2026-12-13）：**只判定，不执行** ----
+        # 放在**所有覆盖之后**：趋势减仓/异常拉升可能已经把动作换成卖出类，
+        # 闸门必须看到最终动作才拦得住。
+        # 为什么不是直接 apply_gates：命中之后要交给 **agent 仲裁**
+        # （risk_arbitrator.py，用户裁决「全部规则 agent 都能放行」），
+        # 而「先改了再改回来」极易漏字段/漏还原 —— 所以拆成
+        # evaluate（纯判定）→ 整轮仲裁 → apply_hits（只执行被维持的）。
+        try:
+            _hits = RR.evaluate_gates(
+                it, quote=q, avg_cost=cost, held=held,
+                weight_pct=_weights.get(code), sellable=sellable,
+                conf=c.get("risk"))
+        except Exception as exc:          # noqa: BLE001
+            _hits = []
+            print(f"[t] {code} 风控闸门判定异常（忽略）: {exc}", flush=True)
+        if _hits:
+            it["_pending_gate_hits"] = _hits
         items.append(it)
 
         # 方向对错与盈亏**分开报**（借鉴 TradingAgents performance.py 的教训）
@@ -2163,6 +2210,93 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
             it["direction_check"] = t_direction_result(
                 cur_ro, code, "t_sell", float(it["anchor_price"]),
                 int(c.get("max_t_per_day") or 3))
+    # ---- agent 仲裁（2026-12-13）：**命中才问，一轮一次调用** ----
+    # 用户裁决（2026-12-13）：① 全部规则 agent 都能放行；② 只在规则命中时才叫它
+    #（实盘建议每 15 分钟一轮、约 32 只票，每轮都问 = 每天几千次 LLM 调用）。
+    # 纪律：失败即维持（LLM 没配/超时/解析不了/理由为空 → 一律按原判定），
+    # 放行必须带具体理由，且全部留痕（写进 detail 落库 + 建议 why）。
+    _arb_info = {}
+    try:
+        _pend = []
+        for it in items:
+            for h in it.get("_pending_gate_hits") or []:
+                _hid = "%s#%s#%s#%d" % (it.get("code"), h.get("rule"),
+                                        h.get("action"), len(_pend))
+                _pend.append((it, h, _hid))
+        if _pend:
+            _acfg = (c.get("risk") or {}).get("arbitration") or {}
+            _ctxs = [RA.build_hit_context(h, it, hid) for (it, h, hid) in _pend]
+            _res = RA.arbitrate(_ctxs, _acfg)
+            _verd = _res.get("verdicts") or {}
+            _arb_info = {"hits": len(_pend), "called": bool(_res.get("called")),
+                         "why": _res.get("why", ""), "model": _res.get("model", ""),
+                         "overrides": [], "upholds": []}
+            for (it, h, hid) in _pend:
+                _v = _verd.get(hid) or {}
+                _dec = _v.get("decision") or "uphold"
+                h["arbitration"] = {"decision": _dec,
+                                    "reason": _v.get("reason", ""),
+                                    "risk": _v.get("risk", "")}
+                it.setdefault("_arb_decisions", []).append(
+                    {"rule": h.get("rule"), "decision": _dec,
+                     "reason": _v.get("reason", "")})
+                if _dec == "override":
+                    _arb_info["overrides"].append(
+                        {"code": it.get("code"), "name": it.get("name"),
+                         "rule": h.get("rule"), "why": _v.get("reason", "")})
+                else:
+                    _arb_info["upholds"].append(
+                        {"code": it.get("code"), "rule": h.get("rule")})
+            if _arb_info["called"]:
+                print("[t] 风控仲裁：%d 条命中，放行 %d 条（模型 %s）" % (
+                    _arb_info["hits"], len(_arb_info["overrides"]),
+                    _arb_info["model"] or "?"), flush=True)
+    except Exception as exc:              # noqa: BLE001
+        _arb_info = {"error": str(exc)[:160]}
+        print(f"[t] 风控仲裁异常（按原判定维持）: {exc}", flush=True)
+
+    # ---- 执行闸门：只执行**被维持**的命中（agent 放行的不生效）----
+    for it in items:
+        _hits = it.pop("_pending_gate_hits", None)
+        if not _hits:
+            continue
+        it["risk_hits"] = _hits
+        _decs = it.pop("_arb_decisions", []) or []
+        it["risk_arbitration"] = {"called": bool(_arb_info.get("called")),
+                                  "model": _arb_info.get("model", ""),
+                                  "note": _arb_info.get("why", ""),
+                                  "decisions": _decs}
+        _kept = [h for h in _hits
+                 if (h.get("arbitration") or {}).get("decision") != "override"]
+        RR.apply_hits(it, _kept)
+        _blk = [h for h in _kept if h.get("block")]
+        if _blk:
+            it["risk_blocked"] = True
+            if it.get("ticket"):
+                it["ticket"]["status"] = "blocked"
+                it["ticket"]["blocked_reason"] = "；".join(
+                    h.get("why", "") for h in _blk)
+        # R6 夹了股数 → 执行单必须跟着重出，否则票面股数与建议不一致。
+        _r6 = [h for h in _kept if h.get("rule") == "R6" and not h.get("block")]
+        if _r6 and it.get("action") in RR.SINGLE_SELL_ACTIONS:
+            it["ticket"] = trend_ticket(
+                str(it.get("code") or ""), str(it.get("name") or ""),
+                it["action"], float(it.get("price") or 0),
+                int(it.get("shares_suggest") or 0), c, fees_c,
+                invalidate=it.get("invalidate", ""),
+                t_plus_0=bool(it.get("t_plus_0")), sellable=it.get("sellable"))
+            it["ticket"]["note"] = ((it["ticket"].get("note") or "")
+                                     + " ｜ " + _r6[0]["why"]).strip()
+        # 被放行的也要看得见：why 里写明「本来要拦，agent 放行了，理由是…」
+        _ovr = [h for h in _hits
+                if (h.get("arbitration") or {}).get("decision") == "override"]
+        if _ovr:
+            _txt = "；".join(
+                "%s 放行（%s）" % (h.get("rule"),
+                                   (h.get("arbitration") or {}).get("reason", ""))
+                for h in _ovr)
+            it["why"] = ((it.get("why") or "") + " ｜ agent 裁决：" + _txt).strip()
+            it["risk_overridden"] = True
     # 趋势建议里 shares=0 的（T+1 锁死 / 不足 1 手 / 深亏只提示）不算可操作 ——
     # 否则「本轮可操作 5 只」会包含根本卖不出去的行，与页面上的 0 股自相矛盾。
     would = [i for i in items
@@ -2171,7 +2305,7 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     da = direction_accuracy(cur_ro) if cur_ro is not None else {
         "hits": 0, "total": 0, "rate": None, "note": "无读连接"}
     return {"items": items, "scanned": len(items), "would_act": len(would),
-            "read_only": True,
+            "read_only": True, "arbitration": _arb_info,
             "direction_accuracy": da,
             "note": "实盘建议由你本人手动执行，本接口只读不写、不会下任何单"}
 

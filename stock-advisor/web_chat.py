@@ -18,14 +18,13 @@ agent 请求（同 wx_chat「不拼历史」的道理）。
 
 ## 图片
 
-网关主力是文本模型，实测（2026-11-08，真实 PNG 「BLUE-42」，须 max_tokens>=3000，
-推理模型会把小预算花在思考上 —— AGENTS.md 老坑）可读图的只有两个：
+2026-12-13 迁移到 **MiniMax 订阅端点**（不再是 101 网关）后实测：
+能读图的只有 **MiniMax-M3.1-Flash**（走 OpenAI 兼容端点 /v1/chat/completions，
+实测能读出图片内容）；MiniMax-M4 返回空、M2.7 只吐思考文本 —— 都不算能读图。
 
-    nvidia/nemotron-3.5-super-vl-120b-a3b   → 3.6s  正确读出
-    nvidia/nemotron-3-nano-omni-30b-a3b-reasoning → 6.2s 正确读出
-
-（已驳回：llama-3.2-11b/90b-vision（410 EOL / >200s 超时）、phi-3-vision 与
-gemma-3-4b/12b（NIM deployment 404）、embed-vl 两个（是 embedding 不是对话）。）
+⚠️ 端点形状：base_url 现在是 https://api.minimax.cn/anthropic（Anthropic 协议，
+文本走 /v1/messages），但**图片走 OpenAI 兼容根** https://api.minimax.cn
+—— 直接 base_url + /v1/chat/completions 会 404，必须过 llm_advisor.openai_base()。
 
 `describe_image()` 按列表顺序逐个试，拿到非空且非错误信封的内容为止；全部失败
 返回 None，调用方如实写「无法自动识别」，**不编**。识别结果只当「vision 描述」
@@ -54,7 +53,7 @@ DEFAULTS = {
     "history_limit": 200,      # 每个会话最多拉多少条历史渲染
     "max_upload_mb": 10,       # 单张图片上限
     # 逗号分隔；留空 = 不看图（上传仍可以，agent 提示里写「请描述图片内容」）
-    "vision_models": "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "vision_models": "MiniMax-M3.1-Flash",
     "img_note_chars": 1200,    # 图片描述截断长度
 }
 
@@ -287,10 +286,16 @@ def describe_image(data: bytes, conf: dict | None = None,
         base_url = str((conf_llm or {}).get("base_url") or "").strip().rstrip("/")
         api_key = str((conf_llm or {}).get("api_key") or "")
         if not (base_url and api_key):
-            print("[web-chat] 无网关配置（llm.base_url/api_key），跳过图片识别", flush=True)
+            print("[web-chat] 无 LLM 配置（llm.base_url/api_key），跳过图片识别", flush=True)
             return None, None
         b64 = base64.b64encode(data).decode()
-        url = base_url + "/v1/chat/completions"
+        # ⚠️ 必须用 openai_base：MiniMax 订阅端点的 base 带 /anthropic（那是
+        # Anthropic 协议的文本端点），图片走的是 OpenAI 兼容根。
+        try:
+            import llm_advisor as _lla
+            url = _lla.openai_base(base_url) + "/v1/chat/completions"
+        except Exception:
+            url = base_url + "/v1/chat/completions"
         headers = {"Authorization": "Bearer " + api_key}
         body = {"messages": [{"role": "user", "content": [
             {"type": "text", "text": system_prompt or _SYSTEM_PROMPT},

@@ -4,44 +4,6 @@
 
 ---
 
-### 🤖 机器人自己记账（MCP 写操作 + 查重 + 截图存证）（2026-12-13，用户「机器人就是要实现记账呀」）
-
-**背景**：bot 读完微信发来的成交截图后，回的是「记账我不能代劳，你去网页『记一笔』填…」——
-用户直接回「机器人就是要实现记账呀」。于是把写能力开给 agent。
-
-| 位置 | 改动 |
-|---|---|
-| `mcp/trade_recorder.py`（新） | 记账的纯逻辑：方向归一（卖出/sell/SELL→sell）、代码归一（去 HK./SH 前缀）、参数校验、查重、复述。**不依赖 fastmcp/requests**，可离线单测 |
-| `mcp/trading_mcp.py` | 新增两个工具（**本工具集第二、第三个写操作**）：`trade_add`（写 sa_trades）、`trade_delete`（撤销刚记错的那笔）。红线仍是「不下单」 |
-| `app.py` | `EvidenceRefIn` 加 `source` 字段；`/api/trades/evidence/adopt` 支持 `source=wx`（把微信入站原件复制进存证目录） |
-| `wx_inbound.py` | 图片块里带上**原件文件名** —— bot 记账时靠它把截图挂成存证 |
-| `wx_chat.py` | AGENT_STYLE 第 4 条改写：能读图 / 改配置 / **记账**，但**不能下单**；给全记账规矩（查重、缺字段就问、记完复述、错了能撤、成交时间别丢） |
-
-**三条硬规矩（别绕过）**：
-1. **查重**：同日 + 同方向 + 同股数 + 同价已存在 → 工具返回 `skipped` + 那笔 id，
-   bot 要回「系统里已经有了」而不是硬写第二遍（那会让持仓/盈亏算错）。
-2. **缺字段就问**：代码/股数/价/日期看不清 → 工具报错，bot 必须问他，**不猜**。
-3. **记账 ≠ 下单**：买卖评审硬规则照旧 —— 他说要买/要卖，仍要先给评审、再让他自己去下单。
-
-**验证（真机真调用，不是断言）**：
-- 走**真实 MCP 工具函数** `trade_add(code='00100', side='卖出', shares=20, price=215.0,
-  trade_date='2026-12-11 13:05:25', wx_img='1797151438-0b33168f.jpg')`
-  → `{"ok":true,"id":386,"img_attached":true,"img_name":"t1797151895-14b83323.jpg"}`
-- 再调一次 → `{"ok":false,"skipped":true,"reason":"系统里已经有这一笔了，别重复录","id":386}`
-- `trade_delete(385)` → `{"ok":true,"removed":385}`（撤销链路；带截图的行删掉时文件也清掉）
-- 存证图 GET `/api/trades/evidence/t1797151895-14b83323.jpg` → 200 / image/jpeg / 372648 字节
-- 记完后持仓：00100 `net_shares=0`、市值 0 —— 与 bot 事前预判一致
-- 离线 `mcp/trade_recorder_test.py` **36/36**；`wx_media_test.py` **48/48**
-
-**⚠️ app.py 只打补丁、不整份部署**：并发会话正在改 app.py（风控那套），工作区版本比线上
-多 242 行、且依赖**未部署**的 `risk_rules.py` —— 整份覆盖会让 app 起不来（import 失败）。
-所以部署时是在**线上那份** app.py 上只打自己的两个补丁（`EvidenceRefIn.source` +
-`adopt` 的 wx 分支），提交入库时也只把这 2 个 hunk 放进去。
-
-**101 部署提示**：本轮叠层镜像 `stock-advisor:1.0.16`（FROM 1.0.15 → 1.0.14 → 1.0.13，
-含 cryptography 层）；1.0.15 起新增 MCP 记账工具（改 `mcp/trading_mcp.py` 要重启容器，
-nanobot 才会重新拉起 MCP server）。磁盘只剩 1.2G，**禁止全量重建**。
-
 ### 📸 微信发图真解析 + MiniMax 订阅端点补齐（2026-12-13，用户「加 cryptography 依赖」+「应该要用我给的 minimax 的订阅地址」）
 
 **背景（两个问题）**：
@@ -136,6 +98,294 @@ vs `data/wx_media/`（微信入站原件）。别混。
 **101 部署提示**：本轮新增 `wx_media.py`（新文件）、改 `wx_inbound.py` / `wx_chat.py` /
 `requirements.txt`；叠层镜像 `stock-advisor:1.0.13`（FROM 1.0.12，含 cryptography 层，
 1.0.12/1.0.11/1.0.10 留着回滚）；磁盘只剩 1.2G，**禁止全量重建**。
+
+### 🛡 实盘亏损复盘 → 6 条硬规则写进系统（2026-12-13，用户「把 5 条硬规则写进系统」）
+
+**背景**：全年亏损复盘（alpha −443,585 占 74% / 市场 beta −158,695 占 26% / 成本 −10,536 占 1.7%；
+最大回撤 −65.56%；处置效应：盈利批次持 12 天、亏损批次扛 93 天；年化双边换手约 17 倍、月均 27.5 笔）
+→ 提炼 R1~R6 硬规则，本轮固化进代码：规则本体 / 闸门 / 配置 / 体检页。
+
+| 规则 | 判定 | 落点 |
+|---|---|---|
+| R1 | 单票 ≤15%、主题 ≤30%（达到即受限） | 禁加仓闸门 + 体检 |
+| R2 | 浮亏 ≥15% 禁止加仓（下跌不摊平） | 闸门（取消大跌加仓）+ 体检 |
+| R3 | 单日跌幅 ≤5% 不给卖出建议 | 闸门（暴跌日禁卖，拦下止损卖） |
+| R4 | 亏损单持有 >30 自然日必须复核 | **只提示**，不拦截 |
+| R5 | 每月交易 ≤8 笔（买卖合计） | **只提示**，不拦截 |
+| R6 | 减仓至少保留持仓 20% | 闸门（夹股，不改动作） |
+
+| 文件 | 改动 |
+|---|---|
+| `risk_rules.py`（新） | 规则本体：纯计算、不 import app（`gate_add`/`gate_sell`/`apply_gates`/`audit`/`stale_losses`/`theme_exposure`） |
+| `t_trading.py` | 建议出口接 `RR.apply_gates()`：拦截 → action=hold + why 追加原因（绝不静默拦）；R6 夹股后**执行单要重出** |
+| `app.py` | `/api/holdings` 逐行附 `risk` 徽标字段；`/api/risk/audit` 只读体检；`_risk_gate_evidence()` 取**真实命中**证据 |
+| `config_schema.py` / `config.yaml` | 顶层 `risk:` 段（管实盘；做T引擎自身配置仍在 `paper.t_trading`） |
+| `static/index.html` | 持仓卡内风控体检区 + 逐票徽标（**不加列**） |
+| `risk_rules_test.py` / `risk_audit_render_test.js` | 离线测试 118 / 22 项 |
+
+**口径纪律（这几条是本轮反复返工的地方）**：
+- **占比分母统一「持仓市值合计（实时市值折人民币，不含现金）」**：app `_risk_total_cny(rows)`、
+  体检端点显式传 `total_cny=`、做T闸门 `sum(_mv.values())` —— 三处同源。
+  **弃用 `sa_daily_pnl.total_cny`**（101 上那张表是空的、且是日终快照 → 回填后页面占比与闸门判定会分叉）。
+  现金不摊进分母（现金不涨不跌，摊进去只会稀释集中度）。
+- **阈值与口径文案一律后端下发**（`basis` / `max_position_pct` / `stale_limit_days`），前端不硬编数字；
+  页面**不出现「占总资产」**（测试专门断言）。
+- R1 判定是 `>=` 上限，文案统一用「≥」；R5 文案必须写明「买卖合计」。
+- 体检**绝不能阻塞持仓页**：接口失败 → 前端 catch 后隐藏卡片；后端异常 → 返回 `enabled:true,error:...`。
+
+**坑（本轮真踩的）**：
+
+① 🔴 **psycopg2 传参时 SQL 里的字面 `%` 会被当格式符解析**：
+   `_risk_gate_evidence` 写 `detail::text LIKE '%risk_hits%'` 又同时传了 `%s`（days）→
+   psycopg2 解析 `%r` → `IndexError('tuple index out of range')` → 整段证据**静默**查不到
+   （端点照样 200，`gates.available=false`，页面那段永远不显示）。
+   正解：**LIKE 的模式也用占位符传**（`LIKE %s` + 参数 `'%risk_hits%'`）。
+   🔴 **离线测试抓不到** —— 假游标不实现 %-格式化，必须真机打真库才算数。
+
+② 🔴 **命中 ≠ 已拦**：`apply_gates` 的命中分 `block=True`（动作降级为 hold、不做）
+   与 `block=False`（取消大跌加仓 / 减仓夹股，动作还在）。页面若一律写「已拦」就是**夸大**。
+   现在分开显示「拦截 N 次 · 干预 M 次」；真机 20 次命中里**只有 1 次是真拦截**（R3），19 次是干预。
+
+③ 🔴 **同一天多轮跑会重复命中同一只票**（R2 记 18 次，实际只涉及 15 只票）→
+   页面同时给「次数」和「涉及票数」，否则会显得比真实影响面大。
+
+④ 样例文字必须用**命中自己的解释**（`detail.risk_hits[].why`），
+   不能用建议列的 `why`（那说的是「为什么不做 T」，跟这条规则没关系）。
+
+⑤ 徽标做进「名称」单元格、**不新增列**（持仓表历史上有过末列溢出卡片外的问题）；
+   用独立 `.rk-*` 类名（页面已有 `.badge.b-warn` 与 `.b-warn` 两套语义冲突的配色）。
+
+⑥ 闸门证据窗口默认 **7 天**（1 天的话第二天证据就消失）。
+
+**验证**：
+- 离线 `risk_rules_test.py` **118/118**（含源码级接线断言：LIKE 必须用占位符、必须区分拦截/干预、
+  页面不许出现「已拦」）；前端 `risk_audit_render_test.js` **22/22**；
+  `py_compile app.py t_trading.py risk_rules.py config_schema.py` 通过。
+- 真机（本地 replica 8686）：`/api/risk/audit?days=7` →
+  `gates{total:20, blocked:1, adjusted:19, by_rule:{R2:18,R3:1,R6:1}, by_rule_codes:{R2:15,R3:1,R6:1}}`；
+  页面体检卡文本正确（近 7 天闸门实际命中 20 次（拦截 1 次 · 干预 19 次）（R2 18 次（15 只票）…））；
+  持仓 57 行 / 首行 14 列 / 徽标 36（超限 2、超期 24、主题 10）；
+  tableW 1278 = clientW 1278 → **无横向溢出**；页面无 JS 错误（仅 favicon 404，既有行为）。
+- 页面验收必须带 `#holdings` hash（默认 tab 是「我的持仓」之外的行情页，
+  不带 hash 的话 `loadHoldings()` 压根不会被调用 → 表格永远是空的）。
+
+**101 部署提示**：新增 `risk_rules.py`；改 `app.py` / `t_trading.py` / `config_schema.py` / `static/index.html`；
+`config.yaml` **在 .gitignore 里**（本地开发版）→ 101 生产版要**手工补顶层 `risk:` 段**，
+但**别用仓库版覆盖整个 config.yaml**（生产 llm key / role: primary 都在里面）；
+本轮**无新表无新列**（`sa_trades` 未动），DDL 无变更。
+
+---
+### 🤖 风控闸门接入 agent 仲裁 + 大模型统一到 MiniMax（2026-12-13，用户「写死不好呀，你要用agent参与决策」+「统一改成用minimax的模型」）
+
+**背景**：R1~R6 落地后，用户指出「写死不好呀，这个不是死的」——阈值是死的，但
+同一根阈值落在不同标的上含义完全不同（浮亏 20% 是一路腰斩还是震荡回撤？单票 25%
+是主题集中还是单票赌博？）。用户裁决：**① 全部规则 agent 都能放行；
+② 只在规则命中时才叫它**（实盘建议每 15 分钟一轮、约 32 只票，每轮都问 = 每天几千次）。
+
+#### 架构：闸门拆成「先判定、后执行」两段
+
+| 文件 | 改动 |
+|---|---|
+| `risk_rules.py` | `apply_gates` 拆成 **`evaluate_gates`（纯判定，一个字节都不改 item）** + **`apply_hits`（只执行被保留的命中）**；`apply_gates` = 两者的兼容包装（旧路径逐字不变）。命中条目新增 `effect` 字段（hold / clamp_shares / zero_big_drop） |
+| `risk_arbitrator.py`（新） | agent 仲裁：拼上下文 → 一次 LLM 调用裁决整批命中 → 解析 JSON → 逐条「维持 / 放行」 |
+| `t_trading.py` | `advisory()` 里：循环内只 `evaluate_gates`（结果挂在 `_pending_gate_hits`）→ **整轮结束后一次批量仲裁** → 只 `apply_hits` 被维持的命中；放行的写进建议 `why`（「agent 裁决：R2 放行（理由…）」）与 `risk_arbitration`（落库留痕） |
+| `config_schema.py` / `config.yaml` | 顶层 `risk.arbitration` 段：enabled / allow_override / cache_seconds / max_hits_per_call / task |
+| `app.py` | 体检证据里单列 `overridden`（被放行）与 `enforced`（真正生效）；命中样例带 `overridden` + `arb_reason` |
+| `static/index.html` | 体检卡显示「agent 放行 N 次」，被放行的样例标注「agent 放行」 |
+| `risk_arbitrator_test.py`（新） | 35 项：JSON 容错、**失败即维持**、放行权限、缓存、单次上限 |
+
+**三条不可协商的纪律**（与 `debate.apply_rating_veto` 同款思路：风控必须在 LLM 之外）：
+
+1. **代码层仍是硬约束**：agent 只能**解除**一条已命中的拦截，不能凭空新增拦截，
+   也碰不到 T+1 / 申报单位 / 可卖股数 / 费用这些代码层闸门。
+2. **失败即维持**：没配 key / 超时 / 输出解析不了 / 放行理由为空或太短 / 超出单次上限
+   —— 一律**按原判定**（不放行）。放行是需要理由的例外，不是「拿不到就默认放行」。
+   ⚠️ 这里踩过一个实现坑：失败路径**必须显式回一条 uphold**，不能「没有裁决就是维持」——
+   「没问成」和「问了、判定维持」在审计上是两件事。
+3. **每条放行都留痕**：写进 advisory 的 detail（落库）+ 建议 why + 体检页可查。
+
+**成本**：一轮最多 1 次 LLM 调用（批量裁决所有命中）+ 同票同规则同理由 2 小时内不重复问
+（缓存键含命中理由原文 → 数字变了会重新问）。实测单次仲裁 ~30 秒。
+
+#### 大模型统一到 MiniMax 订阅端点（不再用 101 网关）
+
+| 位置 | 改动 |
+|---|---|
+| `config.yaml` / `config.example.yaml` | `llm.model` = MiniMax-M3.1-Flash；`llm.tiers` = fast `MiniMax-M2.7-highspeed` / standard `MiniMax-M3.1-Flash` / deep `MiniMax-M4`（旧的 `nvidia/nemotron-*` 是 101 网关的模型名，对 api.minimax.cn 打会 **400**） |
+| `web_chat.py` | 视觉模型默认 = `MiniMax-M3.1-Flash`（实测：只有它能读图；M4 返回空、M2.7 只吐思考文本；`MiniMax-VL-01` 已下线） |
+| `llm_advisor.py` | 新增 `openai_base()`：base 带 `/anthropic`（Anthropic 文本端点）时，图片（/v1/chat/completions）与 embedding（/v1/embeddings）要用 **OpenAI 兼容根** `https://api.minimax.cn` —— 直接拼 base 会 404 |
+| `mp_retrieval.py` | embedding URL 同上过 `openai_base()` |
+| `hk_supply_service/` | compose 与 service.py 默认值改 MiniMax（base=https://api.minimax.cn、model=MiniMax-M3.1-Flash、fallback=M2.7-highspeed,M4）；**部署时要把 `LLM_API_KEY` 换成 MiniMax 的 key** |
+| `scripts/probe_fast_models.py` | 候选换成 MiniMax 系列（可用清单：`GET https://api.minimax.cn/v1/models`） |
+
+#### 坑（本轮真踩的）
+
+① 🔴 **推理模型会把 max_tokens 花在思考上**：仲裁任务给 `max_tokens=2000` → MiniMax-M3.1-Flash
+   思考吃光预算 → `stop_reason=max_tokens` + content 空 → 看起来像「模型不回答」，
+   其实是**预算不够**。正解：**沿用 `llm.max_tokens` 全局值（131072）**，调用点不再各写各的常量
+   （`llm_advisor` 里早有这条坑：VL 模型要 ≥3000）。
+
+② 🔴 **档位名会覆盖 model**：`ask(..., task="standard")` 会用 `llm.tiers.standard` 顶掉 `llm.model`。
+   而 tiers 里是旧网关的模型名 → 对 MiniMax 打 400（报 `invalid_request_error`，完全指不到真因）。
+   正解：tiers 统一成 MiniMax 模型，且默认档位留空（沿用 llm.model）。
+
+③ 🔴 **base_url 形状变了**：MiniMax 订阅端点的 base 是 `https://api.minimax.cn/anthropic`
+   （Anthropic 协议，文本走 /v1/messages），而图片/embedding 走 OpenAI 兼容的**根**。
+   网关时代 base_url 就是根，所以没人踩过 → 现在必须显式归一（`openai_base()`）。
+
+④ **占位符 `%` 的老坑依然在**：SQL 里写字面 `'%risk_hits%'` + 同时传参 → psycopg2 解析 `%r` →
+   `IndexError('tuple index out of range')` → 证据静默查不到（`gates.available=false`）。
+   LIKE 的模式也要用占位符传。
+
+⑤ 🔴 **「放行」不能同时算进「干预」**：命中分三类（拦截 / 干预 / agent 放行）**必须互斥**。
+   原来代码是「先按 block 记拦截/干预，再单独加 overridden」→ 一条被放行的 R2 命中
+   会被记成「干预 1 + 放行 1」，页面出现「拦截+干预+放行 > 命中总数」的自相矛盾。
+   正解：**先判 `_ovr`**，放行只进 overridden，其余才按 block 进 blocked/adjusted。
+   （离线断言直接查源码：必须是 `_ovr → elif block → else` 三分支。真实数据下
+   插一条放行自检行，29 = 拦截 1 + 干预 27 + 放行 1，对得上。）
+
+⑥ 🔴 **放行的样例会被「前 5 条」截断吃掉**：样例排序把放行排在最后（放行的没生效，
+   排前面会被误读成「被拦了」），而样例只取前 5 条 → 命中一多（>5），被放行那条
+   **根本进不了样例**，页面只剩「agent 放行 N 次」却没有理由。
+   正解：`_top`（生效的前 5）+ `_ovr`（放行的前 3）**分开取再拼**，放行的必须露脸。
+
+#### 验证
+
+- 离线：`risk_rules_test.py` **143/143**（含 evaluate/apply 拆分、接线断言、计数口径互斥断言、
+  放行样例必须露脸断言）、`risk_arbitrator_test.py` **35/35**、`risk_audit_render_test.js` **23/23**；
+  `py_compile` 通过。
+- 真机（本地 replica 8686）：`/api/t/advisory` 命中 R2 后**真的调了 agent**，裁决落库：
+  维持 R2 的理由引用了具体数字（成本 20.6 / 现价 10.3 / 浮亏 50.0% / 100 股 / 占比 0.05%），
+  并附「若继续分档加仓将扩大风险暴露」的风险提示。
+- **失败即维持也真机验过**：LLM 400 / 输出解析不了 / max_tokens 撞顶 三种失败路径都
+  落到「按原判定维持」，且失败原因写进 hit.arbitration / item.risk_arbitration / 建议 why。
+- **放行链路端到端验过**（12-13 收尾）：插一条**自检行**（`sa_t_advisory_log`，
+  run_id=selfcheck-arbitration、code=999999、detail.risk_hits[].arbitration.decision=override）
+  → `/api/risk/audit` 立刻从 `28（拦截 1 / 干预 27 / 放行 0）` 变成 `29（1 / 27 / 1）`，
+  页面出现「近 7 天闸门实际命中 29 次（拦截 1 次 · 干预 27 次 · agent 放行 1 次）」
+  与样例「999999 自检-仲裁放行 agent 放行：…」→ **用完即删，残留 0 行**，审计回到 28/1/27/0。
+  自检行只留在截图里，不进用户数据。
+
+**101 部署提示**：新增 `risk_arbitrator.py`；改 `t_trading.py` / `app.py` / `config_schema.py` /
+`static/index.html` / `llm_advisor.py` / `web_chat.py` / `mp_retrieval.py`；
+`config.yaml` 在 .gitignore 里 → 101 生产版要**手工**把 `llm.tiers` 换成 MiniMax 模型、
+补顶层 `risk.arbitration` 段，并确认 `llm.base_url`/`api_key` 指向订阅端点
+（**别用仓库版覆盖整个 config.yaml**，生产 key 与 role: primary 都在里面）。
+本轮无新表无新列（`sa_trades` 未动），DDL 无变更。
+
+### 🧭 模型口径最终统一：聊天全用 MiniMax-M3.1-Flash，embedding/rerank 留在 101 网关（2026-12-13，用户「模型都用3.1-flash」+「embedding模型和renranker模型用101的」）
+
+**背景**：上一轮把聊天模型统一到 MiniMax 订阅端点后留了两个尾巴：
+① `llm.tiers` 三档还是不同模型（fast=M2.7-highspeed / deep=M4）；
+② **embedding 跟着 base 一起搬走了** —— `mp_retrieval.embed()` 走的是 `llm.base_url`，
+   于是 bge-m3 打到了 api.minimax.cn（那里根本没有 bge-m3）。
+
+**用户裁决（两条，不可再改）**：
+- **聊天/推理/报告/仲裁全部 MiniMax-M3.1-Flash**（一个模型、一套口径，不再分档）。
+- **embedding（bge-m3）与 rerank（bge-reranker-v2-m3）继续用 101 网关**。
+
+**为什么 embedding 不能跟着搬**：MiniMax 只有 `embo-01`（**1536 维**），
+而现有 Milvus 集合 `sa_mp_chunks` 与 `sa_news.title_vec` 都是 **1024 维**（bge-m3）。
+换 embedding 模型 = 重建集合 + 重算全部向量（2000+ 块 + 全部新闻标题），
+而且 bge-m3 是 2026-10 实测「网关 /v1/embeddings 唯一可用」的模型。
+→ 所以向量通道必须**独立配置**，不能跟着聊天端点走。
+
+| 位置 | 改动 |
+|---|---|
+| `mp_retrieval.py` | DEFAULTS 加 `embed_base_url` / `embed_api_key`（留空 = 沿用 llm 的 base/key）；`embed()` 优先用它们；**「200 但没向量」抛错**（原来静默返回零向量） |
+| `config.yaml` / `config.example.yaml` | `llm.tiers` 三档全 = `MiniMax-M3.1-Flash`；新增 `mp_retrieval.embed_base_url`（101 网关）/ `embed_api_key` |
+| `config_schema.py` | tiers 三档默认值 = MiniMax-M3.1-Flash；仲裁 task 的 help 改成「三档同一个模型，填不填一样」 |
+| `hk_supply_service/` | 兜底模型也只剩 `MiniMax-M3.1-Flash`（= 同模型重试一次，**口径不变**）；compose 补 `LLM_FALLBACK_MODELS` |
+| `mp_retrieval_conf_test.py`（新） | 16 项：load_conf 真的读到配置、向量通道独立、200-空响应必须报错、聊天口径 |
+
+**🔴 顺带修掉一个更老的静默 bug**：`mp_retrieval.load_conf()` 里写的是
+`(BASE_DIR / "config.yaml")`，而 `BASE_DIR` 是 **str** → 必抛 TypeError →
+又被 `except: pass` 吞掉 → **整个 mp_retrieval 配置段从来没生效过**
+（一直跑的是内置 DEFAULTS）。没人发现是因为 DEFAULTS 与 config.example.yaml 的值几乎一样。
+正解：`os.path.join(BASE_DIR, "config.yaml")` + 读失败**打印原因**（不再静默）。
+
+**坑（本轮真踩的）**：
+① 🔴 **「HTTP 200 但没数据」**：MiniMax 的 `/v1/embeddings` 用
+   `200 + {"vectors": null, "base_resp": {...}}` 表达错误（连报三遍：缺 `texts` → 缺 `type`
+   → invalid params）。旧代码只看 `data.get("data")`，拿到空列表就当成功 → **静默返回
+   1024 维零向量**，检索看起来「没结果」而不是「向量服务坏了」。正解：空结果直接抛错，
+   日志带 endpoint + model。
+② 🔴 **embedding 端点不能跟着聊天 base 走**：协议/模型/维度全不同
+   （Anthropic 文本 vs OpenAI 兼容向量；1024 vs 1536 维）。共享一个 base_url
+   意味着改聊天端点就会顺手改掉向量端点 —— 本轮就是这么差点把检索打死。
+③ **档位名会覆盖 model**：三档都填 M3.1-Flash 后 `model_for(task)` 无论填什么都一样；
+   仲裁 `task` 仍留空（沿用 llm.model）。
+
+**验证**：
+- 离线：`mp_retrieval_conf_test.py` **16/16**、`risk_rules_test.py` 143/143、
+  `risk_arbitrator_test.py` 35/35、`risk_audit_render_test.js` 23/23；`py_compile` 通过。
+- 真机（本机）：`mp_retrieval.embed()` 经新通道 → **dim=1024 非零**（101 网关，1.8s）；
+  故意把端点指到 MiniMax → 立刻报「embedding 返回空：endpoint=… model=bge-m3 resp=…」。
+- 聊天通道真调：`ask(task="")` 与 `ask(task="standard")` 都返回「收到」（MiniMax-M3.1-Flash）。
+- 101 网关实测：`bge-m3` 200/1024 维、`bge-reranker-v2-m3` 200（relevance_score 正常）、
+  `Qwen3-Embedding-0.6B` 200/1024 维（token 取自 new-api 的 SQLite 可用 token，**不入仓库**）。
+
+**✅ 101 已部署（2026-12-13 16:20 最终状态）**：
+- 镜像 `stock-advisor:1.0.14`（FROM **运行中镜像 id** + COPY 新 `mp_retrieval.py`）→ 容器 healthy，
+  外网 `http://101.43.25.101:18686/` 200，微信入站轮询 2 分钟 6 次。
+- 生产 `config.yaml`（`/opt/stock-advisor-data/config.yaml`）：`llm.tiers` 三档 = `MiniMax-M3.1-Flash`；
+  新增 `mp_retrieval.embed_base_url: 'http://172.17.0.1:3000'` + `embed_api_key`（网关 token）。
+- `hk-supply` 也切到 MiniMax（`.env` + compose：base=`…/anthropic`、model=`MiniMax-M3.1-Flash`、
+  fallback 同模型）→ 容器内真调返回「收到」。
+- 生产容器内真调：embedding **dim=1024 非零**（走 101 网关 bge-m3）、`ask(standard)/ask(deep)` = 「收到」。
+
+**🔴 本次部署真踩的四个坑（比代码改动本身更值得记）**：
+① **镜像 tag 会被并发会话覆盖**：我先建了 `stock-advisor:1.0.13`，几分钟后同一个 tag 变成**别人的**镜像
+   → 容器里的文件是旧的。正解：**从「当前运行容器的镜像 id」叠层**（先 `docker tag <id> stock-advisor:pin-emb-base`
+   再 `FROM` 它），并用不冲突的 tag（1.0.14）。
+② **`docker rm -f` 会留下 PG 的 `idle in transaction` 后端**：老容器被杀时正插 `sa_mp_articles`，事务没提交
+   → 攥着表锁 → 新容器的 `ALTER TABLE sa_mp_articles` 拿不到 AccessExclusiveLock →
+   **app 卡在启动、8686 拒连、微信 bot 失联**（12-10 记过的同一坑，又踩一次）。
+   正解：**重建前先 `pg_terminate_backend` 掉 idle in transaction 的 pid**。
+③ **dockerd 会被自己的镜像操作搞到卡死**：所有容器都空闲（docker stats 最高 2%），但 `dockerd` 持续 300%+ CPU
+   → new-api 的 CPU 护栏（阈值 90%）开始拒绝**所有**请求（503 `system cpu overloaded`）→ embedding 全挂。
+   正解（12-10 老方）：`docker image prune` 无效 → **`systemctl restart docker`**
+   （16 个容器按 restart 策略自动回来，dockerd 归零，load average 从 4.8 掉回 1.0）。
+④ **容器里不能用 127.0.0.1 指宿主机**：那是**容器自己**的回环（Connection refused）。宿主机网关要用
+   **docker0 宿主侧 `172.17.0.1`**（外部 IP 走 hairpin 也能通，但不如这条稳）。本机 Windows 开发用外部 IP。
+⑤ **MiniMax 的 Anthropic 协议必须带 `/anthropic`**：`https://api.minimax.cn/v1/messages` → **404 page not found**；
+   `https://api.minimax.cn/anthropic/v1/messages` → 200。仓库 `hk_supply_service/service.py` 上一轮改成了根路径 —— 已改回。
+
+**101 部署提示（后续再改配置时照此）**：新增 `mp_retrieval_conf_test.py`；改 `mp_retrieval.py` /
+`config_schema.py` / `config.example.yaml` / `hk_supply_service/*`；**生产 `config.yaml`（在 .gitignore 里）要手工改**：
+① `llm.tiers` 三档 → `MiniMax-M3.1-Flash`；② 补 `mp_retrieval.embed_base_url` + `embed_api_key`。
+⚠️ `config.yaml` **别用仓库版覆盖**（生产 key / role: primary 在里面）。
+
+### 🔐 密钥不许进仓库：提交前扫描闸门（2026-12-13，用户「token这些机密的不能进仓库」）
+
+**现状盘点**（本地全量扫描 + git 历史都查过）：
+- `stock-advisor/config.yaml`（MiniMax key + 101 网关 token）→ **已被 .gitignore 挡住**，git 也未跟踪 ✓
+- `.env`（DB 密码）→ 已被 .gitignore 挡住 ✓
+- **git 历史里从未出现过这两把 key**（`git log -S` 查两个都是空）✓；已跟踪文件里搜 `sk-` 长串 → 无命中 ✓
+- 生产上的密钥只在服务器：`/opt/stock-advisor-data/config.yaml`、`/opt/hk-supply/.env`、
+  `/root/.gw_token`（root 600）—— **仓库里一份都没有**。
+
+**但 .gitignore 挡不住「意外」**：一次 `git add -A`、或有人临时改了 ignore 规则，
+真实 key 就进了历史 —— 而**进了历史就撤不回来**（改历史会破坏别人的克隆，
+已泄漏的 key 也会继续有效）。所以加一道**提交前**的机械闸门。
+
+| 位置 | 作用 |
+|---|---|
+| `stock-advisor/scripts/check_secrets.py`（新） | 扫**已跟踪文件**（`git ls-files`）或**本次提交内容**（`--staged` 读 index 里的 blob）；命中 `sk-` 长串 / 平台 token / URL 内嵌凭据 / `api_key`·`password`·`token` 等字段的**字面量** → exit 1；输出**掩码**，不回显完整密钥；占位（空串、变量引用、compose 的 VAR 默认值、代码表达式、xxx…）不算 |
+| `.git/hooks/pre-commit`（本地，不入库） | 提交前自动跑 `--staged`，命中就**拦下提交** |
+| `.gitignore` | 补 `*.env` / `*.env.*` / `*.pem` / `*.key` / `*.p12` / `*.pfx` / `credentials*.json` / `secrets/` |
+
+**验证**：自检 14/14（真 key / 网关 token / 明文密码 / header 字面量 / URL 凭据都要被抓；
+空值、占位、示例、变量引用、compose 默认值、代码表达式都不算）；
+全仓扫描 ✅ 无密钥；**实测钩子**：造一条带假 key 的文件 → `git add` → `git commit`
+被真的拦下（exit 1，提交没发生）→ 已撤销暂存、删除测试文件，仓库无残留。
+
+**坑**：
+① 白名单不能用「包含」判断 —— 真实 key 里也可能出现 `0123456789` 这种连续数字；
+   所以拆成「片段型」（sk-test / your-api-key）和「整值型」（必须完全相等）两类。
+② 匹配到的值若是**代码表达式**会误报（`os.environ.get(`、`secrets.token_hex(3)`、
+   `app.DB_CONF["password"]`）→ 值字符集收紧 + 代码前缀黑名单。
+③ 文档里**已打码**的示例（`secret=d9f4aa7e…fd5234`）不该报警 → 尖括号/省略号排除。
 
 ### 📎 交易记录挂截图存证（2026-12-13，用户「实现这个需求」+ 微信截图「图片补充进实盘交易记录」）
 

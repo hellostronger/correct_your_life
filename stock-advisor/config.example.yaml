@@ -138,16 +138,19 @@ withdrawal:
 #
 # ⚠️ model 必须与 base_url 指向的端点**匹配**：
 #   - base_url 空（Anthropic 官方）→ 填官方模型名，如 'claude-opus-5'
-#   - base_url 非空（自建网关）  → 填**网关**支持的模型名，不是官方名
+#   - base_url = MiniMax 订阅端点 → 填 MiniMax 模型名（如 MiniMax-M3.1-Flash）
+# 2026-12-13 已统一：**不再用 101 的 new-api 网关**（那批 nvidia/nemotron-* 模型名
+# 对 api.minimax.cn 打会 400 —— 实测过）。现在所有档位都是 MiniMax 模型。
 # 2026-10-04 踩过：配置里模型被清空后回退到 'claude-opus-5'，打自建网关必然 404，
 # 而报错完全指不到真因。现在 llm.model 留空会在调用前明确报错。
 llm:
   enabled: true
   api_key: ''
   base_url: ''
-  # 本机 base_url 指向 101 网关，用这个（2026-10-04 实测 ~1s 响应）。
-  # 用 Anthropic 官方端点时请改成 'claude-opus-5'。
-  model: 'nvidia/nemotron-3-ultra-550b-a55b'
+  # MiniMax 订阅端点（Anthropic 协议：文本走 /v1/messages）。
+  # ⚠️ 图片识别与 embedding 走的是 OpenAI 兼容**根**（https://api.minimax.cn），
+  #    代码里过 llm_advisor.openai_base() 归一，别直接 base_url 拼路径。
+  model: 'MiniMax-M3.1-Flash'
   # 客户端超时（秒）。超时是「等多久才放弃」，不是限制输出长度 ——
   # 网关退化时单次可能要 46~360 秒（原写死 120 秒会让**决策成片失败**，
   # 而决策失败 ≠ 降级成 hold，是这只票这一轮根本没有决策）。
@@ -157,22 +160,18 @@ llm:
   # ⚠️ 留空 = 沿用上面的 model；某个档位配的模型一旦 404，**不会**静默换弱模型，
   #    会直接报错 —— 免得「悄悄用弱模型跑决策」而没人发现。
   #
-  # fast 档实测（2026-10-14，101 网关 36 个候选里只有 7 个还能调通）：
-  #   用**生产真实**的新闻过滤 prompt + 生产同款解析（正则 \[.*?\] → int 下标）：
-  #     nemotron-3-ultra-550b-a55b  55.4s  保留 [0,3,5]
-  #        🔴 留了论坛帖「+300 收一个华纳云」，却丢了**回购公告** —— 分类最差
-  #     nemotron-3-super-120b-a12b   17.7s  保留 [0,1,3,4,6,7]  ← 选它
-  #        偏宽松（会多留两条垃圾），但**该留的都留住了**，且快 3 倍
-  #     nemotron-3.5-lightning-30b   25.2s  ❌ 正则匹配不到 []，fast 档不可用
-  #     gemma-4-31b-it / glm-5.3-flash        ❌ >120s 超时
-  #   ⇒ **大模型不是分类任务的最优解**：550B 推理模型习惯「先想再答」
-  #     （reasoning 312~3784 字符），在「哪几条是真新闻」这种短判别上反而抓不准重点。
-  # ⚠️ 网关的模型在**动态变动**（`nemotron-3-super-120b-a12b` 曾于 10-03 报 410 EOL，
-  #    10-14 又活了）。若哪天 fast 档开始报错，先重新探一遍可用模型，别直接改回默认。
+  # 档位（2026-12-13 用户裁决「模型都用 3.1-flash」）：三档**全部** = MiniMax-M3.1-Flash
+  # —— 一个模型、一套口径，不再按任务分模型。空 = 沿用上面的 model。
+  #   fast     = 情绪判定/新闻过滤/技法判定
+  #   standard = 交易员 JSON/建议/风控仲裁
+  #   deep     = 分析师报告/多空辩论/复盘/日报
+  # 端点实测可用（2026-12-13 api.minimax.cn）：M3.1-Flash / M4 / M3 / M2.7(-highspeed) /
+  # M2.5(-highspeed)；**没有可用的视觉模型**（VL-01 已下线），图片识别只能用 M3.1-Flash。
+  # 模型清单：GET https://api.minimax.cn/v1/models
   tiers:
-    fast: 'nvidia/nemotron-3-super-120b-a12b'
-    standard: ''
-    deep: ''
+    fast: 'MiniMax-M3.1-Flash'
+    standard: 'MiniMax-M3.1-Flash'
+    deep: 'MiniMax-M3.1-Flash'
   # 输出上限，全局唯一：模拟盘报告/交易员/辩论/日报/提款建议都读它。
   # 上限不是消耗 —— 调大不会让短输出变长变贵，只让该写完的长文写完。
   # 调小会把报告腰斩（页面会在正文末尾标「因 max_tokens 被截断」）。
@@ -440,7 +439,14 @@ paper:
     enabled: false          # 注入决策 = 改决策口径，默认关
     milvus_uri: 'http://101.43.25.101:19530'
     collection: sa_mp_chunks
-    embed_model: bge-m3     # 网关 /v1/embeddings 实测可用的只有 bge-m3(1024)
+    embed_model: bge-m3     # 101 网关 /v1/embeddings 实测可用的只有 bge-m3(1024)
+    # 🔴 embedding / rerank 走**独立通道**（2026-12-13 用户裁决）：聊天模型全部
+    #   走 MiniMax 订阅端点，但向量模型（bge-m3）与重排（bge-reranker-v2-m3）
+    #   继续用 101 网关 —— MiniMax 只有 embo-01(1536 维)，与现有 1024 维 Milvus
+    #   集合不兼容，换模型 = 重建集合 + 重算全部向量。
+    # 留空 = 沿用 llm.base_url / llm.api_key（兼容旧配置）。
+    embed_base_url: 'http://101.43.25.101:3000'   # 101 网关（new-api）
+    embed_api_key: ''                             # 网关 token（sk-…），留空 = 沿用 llm.api_key
     topk: 6                 # 决策上下文里放几条
     days: 14                # 检索时间窗
     embed_batch: 16         # ⚠️ 别调大：32 条 × 6 并发实测打出 519 次 WinError10065
@@ -788,10 +794,10 @@ web_chat:
   max_reply_chars: 8000      # 网页可长回答（比微信宽松：网页能渲染 Markdown）
   history_limit: 200         # 每会话最多拉多少条历史渲染（仅页面回看，不影响 agent 记忆）
   max_upload_mb: 10          # 单张图片上限
-  vision_models: "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
-                             # 逗号分隔；留空 = 不看图。实测 2026-11-08 只有这两个可用
-                             # （其余候选 410 EOL / NIM 404 / >200s 超时）。
-                             # 都是推理模型，内部固定 max_tokens=3000（小预算会被思考花光）。
+  vision_models: "MiniMax-M3.1-Flash"
+                             # 逗号分隔；留空 = 不看图（上传仍可，agent 会如实说「无法自动识别」）。
+                             # 2026-12-13 实测 MiniMax 订阅端点：只有 M3.1-Flash 能读图
+                             # （M4 返回空、M2.7 只吐思考文本）。走 OpenAI 兼容根。
   img_note_chars: 1200       # 图片描述截断长度
 
 

@@ -209,6 +209,26 @@
      保持 nowrap，小字副行是 div 自成一行不受影响。 */
   .hold-table td.wrap, .hold-table th.wrap { white-space: normal; min-width: 64px; }
 
+  /* ---------- 实盘风控体检（2026-12-13）---------- */
+  /* 徽标用**独立类名**（.rk-*）：页面里已经有 .badge.b-warn 与 .b-warn 两套
+     语义冲突的配色（一个红底、一个琥珀底），复用会撞色说不清哪个是哪个。 */
+  .rk-badge { display:inline-block; padding:0 4px; border-radius:4px; font-size:10px;
+              line-height:15px; margin-left:3px; vertical-align:middle; white-space:nowrap; }
+  .rk-badge.rk-over  { background: var(--up-soft);   color: var(--up); }
+  .rk-badge.rk-stale { background: var(--warn-soft); color: var(--warn); }
+  .rk-badge.rk-mute  { background: var(--bg-2);      color: var(--text-2); }
+  .rk-box { border:1px solid var(--border); border-radius:10px; padding:9px 12px;
+            margin:9px 0 2px; background:var(--bg-2); }
+  .rk-kv { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12px; margin:6px 0 2px; }
+  .rk-kv b { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .rk-find { display:flex; gap:8px; align-items:flex-start; font-size:12.5px;
+             line-height:1.55; padding:2px 0; }
+  .rk-rule { flex:0 0 auto; font-family:var(--mono); font-weight:600; font-size:11px;
+             padding:0 5px; border-radius:4px; background:var(--bg-2); color:var(--text-2);
+             border:1px solid var(--border); }
+  .rk-rule.rk-block { background:var(--up-soft);   color:var(--up);   border-color:transparent; }
+  .rk-rule.rk-warn  { background:var(--warn-soft); color:var(--warn); border-color:transparent; }
+
   /* ---------- 聚宽策略库 / 沙箱页 ---------- */
   /* 徽标变体。用 CSS 变量而不是硬编码色，这样深浅色主题都跟着变
      （原来那批 .b-eastmoney 是写死浅色的，深色模式下会突兀）。 */
@@ -1305,6 +1325,10 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
     </div>
     <div class="card">
       <div class="pnl-summary" id="pnl-summary"></div>
+      <!-- 实盘风控体检（2026-12-13）：R1~R6 的组合级结论。只读，不下单；
+           R1/R2/R3/R6 已接进做T建议闸门（命中即拦截/夹股），R4/R5 只在这里提示。
+           占比口径由后端一起下发（持仓市值合计），前端不自己编分母。 -->
+      <div id="risk-audit-box" class="rk-box hide"></div>
       <div class="muted" id="holdings-fx-note" style="margin-bottom:4px"></div>
       <div class="row" style="margin:8px 0;gap:10px">
         <span class="muted">排序：</span>
@@ -10578,8 +10602,96 @@ function renderLiquidationSim(q) {
   notesEl.textContent = notes.join('；');
 }
 
+// ---- 实盘风控体检（2026-12-13）----
+// 只读体检：**不下单**。R1/R2/R3/R6 已接进做T建议闸门（命中即拦截或夹股），
+// R4/R5 只在这里提示。占比分母 = 持仓市值合计（实时市值折人民币、不含现金），
+// 由后端 risk_rules.BASIS_TEXT 统一下发 —— 徽标、体检卡、做T闸门三处同源。
+//
+// 为什么阈值由后端一起给：前端自己硬编一个 15% / 30 天，配置一改文案就撒谎了。
+function riskBadges(rk) {
+  if (!rk) return '';
+  const out = [];
+  if (rk.over_limit && rk.weight_pct != null) {
+    out.push(`<span class="rk-badge rk-over" title="R1 单票集中度：${rk.weight_pct}% ≥ 上限 ${rk.max_position_pct}%（分母：持仓市值合计）—— 该票禁止加仓">⚠${rk.weight_pct}%</span>`);
+  }
+  if (rk.stale && rk.stale.hold_days != null) {
+    const why = String(rk.stale.why || '').replace(/\*\*/g, '');
+    out.push(`<span class="rk-badge rk-stale" title="${esc(why)}">🔒${rk.stale.hold_days}天</span>`);
+  }
+  if (rk.theme) {
+    out.push(`<span class="rk-badge rk-mute" title="R1 主题归类：${esc(rk.theme)}（同一主题合计有上限）">${esc(rk.theme)}</span>`);
+  }
+  return out.length ? ' ' + out.join(' ') : '';
+}
+
+async function loadRiskAudit() {
+  const box = $('risk-audit-box');
+  if (!box) return;
+  try {
+    const a = await api('/api/risk/audit');
+    if (!a || a.enabled === false) { box.classList.add('hide'); return; }
+    if (a.error) {
+      box.classList.remove('hide');
+      box.innerHTML = '<div class="muted" style="font-size:12px">体检失败：' + esc(a.error) + '</div>';
+      return;
+    }
+    const c = a.concentration || {};
+    const mt = a.month_trades || {};
+    const th = a.themes || {};
+    const stale = a.stale_losses || [];
+    const pct = v => (Number(v) || 0).toFixed(1) + '%';
+    const themeTxt = Object.keys(th).map(k => {
+      const t = th[k] || {};
+      return `${esc(t.theme || k)} ${pct(t.pct)}${t.over ? '（超上限）' : ''}`;
+    }).join('、');
+    const kv = [
+      `单票最大占比 <b>${pct(c.top1_pct)}</b>（上限 ${pct(c.max_position_pct)}）`,
+      `前五大合计 <b>${pct(c.top5_pct)}</b>`,
+      `超限 <b>${(c.breaches || []).length}</b> 只`,
+      themeTxt ? `主题 ${themeTxt}` : '',
+      `本月交易 <b>${mt.count || 0}</b> 笔（买卖合计，上限 ${mt.limit || 0}）`,
+      `亏损超期 <b>${stale.length}</b> 只`,
+    ].filter(Boolean);
+    const fs = (a.findings || []).map(f =>
+      `<div class="rk-find"><span class="rk-rule ${f.level === 'block' ? 'rk-block' : 'rk-warn'}">${esc(f.rule)}</span><span>${esc(f.text)}</span></div>`
+    ).join('');
+    // 闸门**实际命中过什么**（后端从做T判断日志里数的真实命中，不是声称）。
+    // 没有证据就整段不显示 —— 空口说「已接进闸门」不算数。
+    // 命中有两种口径，不能混成一句「已拦」：拦截=整条建议没做；
+    // 干预=建议还在但被改小/取消加仓（R2 取消大跌加仓、R6 减仓夹股）。
+    const gt = a.gates || {};
+    const gk = gt.by_rule || {};
+    const gCodes = gt.by_rule_codes || {};
+    const gRuleTxt = Object.keys(gk).sort().map(k =>
+      `${esc(k)} ${gk[k]} 次${(gCodes[k] > 1) ? '（' + gCodes[k] + ' 只票）' : ''}`).join('、');
+    // 被 agent 放行的命中**没有生效** —— 样例里必须标出来，
+    // 否则会读成「这条被拦了」，与事实相反。
+    const gSamples = (gt.samples || []).map(s =>
+      s.overridden
+        ? `<div class="rk-find"><span class="rk-rule">${esc((s.rules || []).join('/'))}</span><span>${esc(s.code)} ${esc(s.name || '')} <b>agent 放行</b>：${esc(s.arb_reason || s.why)}</span></div>`
+        : `<div class="rk-find"><span class="rk-rule ${s.blocked ? 'rk-block' : ''}">${esc((s.rules || []).join('/'))}</span><span>${esc(s.code)} ${esc(s.name || '')} ${esc(s.why)}</span></div>`
+    ).join('');
+    const gHtml = (gt.available && gt.total)
+      ? `<div class="rk-find"><span class="rk-rule rk-block">命中</span><span title="拦截=整条建议没做；干预=建议被改小或取消加仓；放行=agent 认定规则在这只票上被机械阈值误伤，规则没生效">近 ${gt.days} 天闸门实际命中 <b>${gt.total}</b> 次（拦截 ${gt.blocked || 0} 次 · 干预 ${gt.adjusted || 0} 次${(gt.overridden || 0) ? ' · agent 放行 ' + gt.overridden + ' 次' : ''}）${gRuleTxt ? '（' + gRuleTxt + '）' : ''}</span></div>` + gSamples
+      : '';
+    box.classList.remove('hide');
+    box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <b style="font-size:12.5px">🛡 实盘风控体检</b>
+        <span class="muted" style="font-size:11.5px">${esc(a.basis || '')}</span>
+      </div>
+      <div class="rk-kv">${kv.map(x => '<span>' + x + '</span>').join('')}</div>
+      ${fs || '<div class="rk-find"><span class="rk-rule">OK</span><span>当前没有触发的硬规则。</span></div>'}
+      ${gHtml}
+      <div class="muted" style="font-size:11.5px;margin-top:6px">${esc(a.note || '')}；规则：${(a.rules || []).map(r => esc(r.id) + ' ' + esc(r.text)).join('；')}</div>`;
+  } catch (e) {
+    box.classList.add('hide');   // 体检失败绝不影响持仓页
+  }
+}
+// ---- /实盘风控体检 ----
+
 async function loadHoldings() {
   loadAdviceFollowup();   // fire-and-forget：统计卡慢不阻塞持仓渲染
+  loadRiskAudit();        // fire-and-forget：风控体检慢不阻塞持仓渲染
   try {
     const [items, av] = await Promise.all([api('/api/holdings'), api('/api/account-anchors')]);
     _ACCOUNT = av;
@@ -10682,7 +10794,7 @@ async function loadHoldings() {
       const mvCny = i.market_value_cny ?? i.market_value;
       return `<tr${dim} onclick="toggleTrades('${i.code}')" title="点击查看交易流水">
         <td>${i.code}</td><td>${esc(i.name)}${(i.position_strategies || []).length
-          ? ` <span class="muted" title="已挂整仓策略">🎯${i.position_strategies.filter(s => !s.triggered_at).length ? '监控中' : '已触发'}</span>` : ''}${isHK ? ' <span class="muted" style="font-size:10px">港</span>' : ''}</td>
+          ? ` <span class="muted" title="已挂整仓策略">🎯${i.position_strategies.filter(s => !s.triggered_at).length ? '监控中' : '已触发'}</span>` : ''}${isHK ? ' <span class="muted" style="font-size:10px">港</span>' : ''}${riskBadges(i.risk)}</td>
         <td>${fmt(i.net_shares)}</td><td>${fmtPx(i.avg_cost)}${hkTag}</td>
         ${priceCell}
         <td>${fmt(mvCny)}${isHK ? `<div class="muted" style="font-size:10px">${fmt(i.market_value)}HKD</div>` : ''}</td>

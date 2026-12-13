@@ -83,6 +83,7 @@ import skill_api
 import trade_snapshot
 import trade_evidence
 import trade_amend
+import risk_rules
 
 import demands
 import broker_cash
@@ -2203,7 +2204,172 @@ def list_holdings():
     for r in rows:
         r["position_strategies"] = by_code.get(r["code"], [])
         r["advice"] = advice_by_code.get(r["code"])
+    # 风控硬规则体检（2026-12-13）：逐票集中度 / 主题 / 亏损超期标记。
+    # 纯附加字段，算不出来就整段跳过 —— **绝不让体检失败阻塞持仓页**。
+    rk = _risk_conf()
+    if rk.get("enabled", True):
+        try:
+            pa = risk_rules.position_audit(rows, _risk_total_cny(rows), rk)
+            wmap = {x["code"]: x for x in pa["rows"]}
+            smap = {s["code"]: s for s in risk_rules.stale_losses(rows, rk)}
+            # 阈值一起下发：前端徽标的 tooltip 得说清「超的是哪条线」，
+            # 不能让前端自己硬编一个数（配置改了文案就撒谎了）。
+            lim_pos = pa.get("max_position_pct")
+            lim_stale = int(rk.get("stale_review_days") or 30)
+            for r in rows:
+                x = wmap.get(r["code"]) or {}
+                r["risk"] = {"weight_pct": x.get("weight_pct"),
+                             "theme": x.get("theme"),
+                             "over_limit": bool(x.get("over_limit")),
+                             "max_position_pct": lim_pos,
+                             "stale_limit_days": lim_stale,
+                             "stale": smap.get(r["code"])}
+        except Exception as exc:           # noqa: BLE001
+            print("[holdings] 风控体检失败: %s" % str(exc)[:120])
     return rows
+
+
+def _risk_gate_evidence(days: int = 7) -> dict:
+    """近 N 天闸门**实际命中**的证据（从 sa_t_advisory_log 数真实命中）。
+
+    为什么要有这个：页面光写「R1/R2/R3/R6 已接进闸门」是**声称**。
+    这里从做T判断日志里读真实命中：detail JSONB 里带 risk_hits 的行，
+    按规则分条计数，并留几条样例（哪只票、因为什么被拦/被改）。
+    表不存在/查不到 -> 返回空结构，**绝不假装有数据**。
+
+    命中分两类，不能混着说：
+      blocked  = 动作真被拦（action→hold，不做）；
+      adjusted = 只是干预（取消大跌加仓 / 减仓夹股），动作本身还在。
+    """
+    out: dict = {"days": int(days or 7), "total": 0, "blocked": 0, "adjusted": 0,
+                 "overridden": 0, "enforced": 0,
+                 "by_rule": {}, "by_rule_codes": {}, "samples": [],
+                 "available": False}
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            # ⚠️ LIKE 里的 '%' 必须**用占位符传**，不能写进 SQL 字符串：
+            # psycopg2 传参时会按 %-格式解析 SQL 里的 '%r'，直接抛
+            # IndexError('tuple index out of range') -> 整段证据静默查不到
+            # （真机就是这么翻车的：gates 永远 available=false）。
+            cur.execute("""SELECT code, name, action, created_at, detail
+                            FROM sa_t_advisory_log
+                            WHERE created_at > now() - (%s || ' days')::interval
+                              AND detail::text LIKE %s
+                            ORDER BY created_at DESC LIMIT 200""",
+                        (str(int(days or 7)), "%risk_hits%"))
+            rows = cur.fetchall()
+    except Exception as exc:               # noqa: BLE001
+        print("[risk] 读闸门命中日志失败: %s" % str(exc)[:120])
+        return out
+    out["available"] = True
+    rule_codes: dict = {}
+    all_hits = []
+    for code, name, action, created_at, detail in rows:
+        hits = []
+        try:
+            det = detail if isinstance(detail, dict) else json.loads(detail or "{}")
+        except (TypeError, ValueError):
+            det = {}
+        for h in (det.get("risk_hits") or []):
+            if isinstance(h, dict) and h.get("rule"):
+                hits.append(h)
+        if not hits:
+            continue
+        ts = created_at.timestamp() if hasattr(created_at, "timestamp") else 0.0
+        ctime = (created_at.isoformat(timespec="seconds")
+                 if hasattr(created_at, "isoformat") else str(created_at or ""))
+        for h in hits:
+            rule = str(h.get("rule"))
+            out["by_rule"][rule] = out["by_rule"].get(rule, 0) + 1
+            rule_codes.setdefault(rule, set()).add(code)
+            # agent 仲裁（2026-12-13）：命中后交给 agent 裁决，
+            # 被放行的**根本没有生效** —— 必须单独计数，否则
+            # 「命中 N 次」会被读成「拦了 N 次」。
+            # 口径（2026-12-13 修正）：拦截 / 干预 / agent 放行 **三者互斥**，
+            # 三项相加正好等于命中总数。放行的那条**没有生效**，
+            # 再顺手算进「干预」会让三项之和 > 命中数，页面自己就自相矛盾。
+            _arb = h.get("arbitration") or {}
+            _ovr = str(_arb.get("decision") or "") == "override"
+            if _ovr:
+                out["overridden"] += 1
+            elif h.get("block"):
+                out["blocked"] += 1
+            else:
+                out["adjusted"] += 1
+            all_hits.append({
+                "code": code, "name": name, "action": action, "rule": rule,
+                "blocked": bool(h.get("block")),
+                "overridden": _ovr,
+                "arb_reason": str(_arb.get("reason") or "")[:200],
+                "why": str(h.get("why") or "").replace("**", "")[:200],
+                "created_at": ctime, "_ts": ts,
+            })
+    out["total"] = len(all_hits)
+    # 真正生效（没被 agent 放行）的命中次数
+    out["enforced"] = out["total"] - out["overridden"]    # 每条规则命中了几**只不同的票**（同一天多轮跑会重复命中同一只，
+    # 只报次数会显得比实际影响面大）
+    out["by_rule_codes"] = {k: len(v) for k, v in rule_codes.items()}
+    # 样例：**先给真拦下来的**（最要紧），其余按时间倒序；
+    # 文字用命中自己的解释（detail.risk_hits[].why），
+    # 不用建议列的 why —— 后者说的是「为什么不做 T」，跟这条规则没关系。
+    # 排序：先给**真正拦下来的**，再给干预，最后才是被 agent 放行的
+    #（放行的根本没生效，排最前面会让人以为「这条被拦了」）。
+    all_hits.sort(key=lambda x: (
+        2 if x.get("overridden") else (0 if x["blocked"] else 1), -x["_ts"]))
+    # 样例条数有限（页面只显示前几条），但被 agent 放行的**必须露脸**：
+    # 排序把放行排在最后，命中一多（>5 条）它就挤不进样例 —— 页面只剩
+    # 「agent 放行 N 次」却没有任何理由，等于让人自己猜为什么放行。
+    _top = [h for h in all_hits if not h.get("overridden")][:5]
+    _ovr = [h for h in all_hits if h.get("overridden")][:3]
+    for h in _top + _ovr:
+        out["samples"].append({"code": h["code"], "name": h["name"],
+                               "action": h["action"], "rules": [h["rule"]],
+                               "blocked": h["blocked"],
+                               "overridden": h.get("overridden", False),
+                               "arb_reason": h.get("arb_reason", ""),
+                               "why": h["why"],
+                               "created_at": h["created_at"]})
+    return out
+
+
+@app.get("/api/risk/audit")
+def risk_audit(days: int = 7):
+    """实盘风控体检（2026-12-13）：集中度 / 主题敞口 / 亏损超期 / 当月交易笔数。
+
+    规则本体 risk_rules.py，配置 config.yaml 顶层 `risk:` 段。
+    **只读**：不写任何表、不下单。R1/R2/R3/R6 已接进做T建议闸门（命中即拦截
+    或夹股），R4/R5 只在这里提示。
+    """
+    rk = _risk_conf()
+    if not rk.get("enabled", True):
+        return {"enabled": False, "note": "风控硬规则已关闭（config.yaml 顶层 risk.enabled）"}
+    try:
+        rows = _holdings_with_pnl(_derive_holdings())
+    except Exception as exc:               # noqa: BLE001
+        return {"enabled": True, "error": "取持仓失败：%s" % str(exc)[:120]}
+    ctx = _risk_ctx()
+    month = ctx.get("month") or datetime.now().strftime("%Y-%m")
+    trades = []
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT trade_date, side, shares, price FROM sa_trades
+                            WHERE to_char(trade_date, 'YYYY-MM') = %s
+                            ORDER BY trade_date""", (month,))
+            trades = [{"trade_date": r[0], "side": r[1], "shares": r[2],
+                       "price": r[3]} for r in cur.fetchall()]
+    except Exception as exc:               # noqa: BLE001
+        print("[risk] 读当月流水失败: %s" % str(exc)[:100])
+    out = risk_rules.audit(rows, trades, rk, month=month,
+                           total_cny=_risk_total_cny(rows))
+    # 闸门**实际拦过什么**：从做T判断日志里数真实命中（detail 带 risk_hits）。
+    # 页面光说「已接进闸门」是声称，这里给能查到的证据 —— 拦了哪条规则、
+    # 拦了几次、拦的是哪只票。日志表不存在/查不到就留空，绝不假装有数据。
+    out["gates"] = _risk_gate_evidence(days=max(1, min(int(days), 30)))
+    out["config"] = rk
+    out["fx_hkd"] = ctx.get("fx_hkd")
+    out["note"] = ("只读体检，不会下单；R1/R2/R3/R6 已接进做T建议闸门"
+                   "（命中即拦截或夹股），R4/R5 只提示")
+    return out
 
 
 @app.get("/api/advice-followup")
@@ -5933,6 +6099,52 @@ def _conf_section(section: str) -> dict:
         return {}
 
 
+# ---------------- 实盘风控硬规则（2026-12-13） ----------------
+# 规则本体在 risk_rules.py（纯计算，不 import app），配置在 config.yaml 顶层 `risk:` 段。
+# 这两条规则把 2026 全年实盘流水的复盘结论固化成闸门：R1/R2/R3/R6 拦建议，R4/R5 只提示。
+
+
+def _risk_conf() -> dict:
+    """风控硬规则配置（顶层 risk: 段）。读不到就用模块默认值。"""
+    return _conf_section("risk") or {}
+
+
+def _risk_ctx(need_fx: bool = False) -> dict:
+    """风控闸门需要的组合上下文：港币汇率 / 当月。
+
+    ⚠️ 这里**故意不提供占比分母**：集中度的分母统一是「持仓市值合计」
+    （risk_rules.BASIS_TEXT），由各调用方拿**自己手里那批持仓的实时市值**
+    现算 —— 持仓页徽标、体检端点、做T闸门三处必须是同一个数。
+    曾经这里读 sa_daily_pnl 的 total_cny（账户总资产，含现金，而且是**日终
+    快照**），那张表在 101 上现在是空的；一旦回填，三处的占比就会分叉成
+    两个数（页面显示一个、闸门按另一个判）。所以这里只留 fx 与月份。
+    """
+    out: dict = {"fx_hkd": None, "month": datetime.now().strftime("%Y-%m")}
+    if need_fx:
+        try:
+            r = _hkd_cny_rate()
+            if r:
+                out["fx_hkd"] = float(r)
+        except Exception:                  # noqa: BLE001
+            pass
+    return out
+
+
+def _risk_total_cny(rows: list[dict] | None = None) -> float:
+    """集中度占比的**唯一分母**：持仓市值合计（实时市值折人民币，不含现金）。
+
+    与 risk_rules.BASIS_TEXT 同一口径。app 的两处（/api/holdings 的逐票徽标、
+    /api/risk/audit 的组合体检）都调它；做T闸门在 t_trading 内部按同一口径
+    自己算（它手里只有 quotes × shares）。
+    """
+    total = 0.0
+    for r in rows or []:
+        if int(r.get("net_shares") or 0) <= 0:
+            continue
+        total += float(r.get("market_value_cny") or 0)
+    return round(total, 2)
+
+
 # ---------------- 调度设置（config.yaml schedule 段 + 各模块抓取周期，网页可改） ----------------
 
 def _parse_hhmm(raw: str) -> tuple[int, int] | None:
@@ -7304,7 +7516,9 @@ def _t_advisory_loop():
                 # `interval_minutes` 因此保留，语义从「轮次间隔」变成「早退重试间隔」。
                 time.sleep(iv * 60)
                 continue
-            res = t_trading.advisory(deps, tc, positions)
+            res = t_trading.advisory(deps, tc, positions,
+                                          risk=_risk_conf(),
+                                          risk_ctx=_risk_ctx(need_fx=True))
             if res.get("error"):
                 print(f"[t-adv] 判定失败: {res['error']}", flush=True)
                 # 同空仓分支：判定失败要退避，不能立刻重试 —— 失败多半是 101 行情
@@ -7978,7 +8192,9 @@ def t_advisory(max_codes: int = 0):
                              "first_date": h.get("first_date")}
                  for h in (_derive_holdings() or [])
                  if int(h.get("net_shares") or 0) > 0}
-    res = t_trading.advisory(deps, tc, positions, max_codes=max_codes)
+    res = t_trading.advisory(deps, tc, positions, max_codes=max_codes,
+                                  risk=_risk_conf(),
+                                  risk_ctx=_risk_ctx(need_fx=True))
     # 全量判断落库（含 hold/不做），用户打开页面看到的与库里存的一致。
     # 落库失败在 persist 内部吞掉，绝不影响建议返回。
     t_trading.persist_advisory(deps, res, "api", tc)
