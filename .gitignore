@@ -79,3 +79,11 @@ stock-advisor/_sep_attribution.json
 # 一次性诊断脚本的输出文件（.py 本体入库，输出不入库）
 stock-advisor/*.out
 stock-advisor/*.err
+
+# 2026-12-13 晚加：风控体检页的验收截图（一次性，跑完就没用了）
+stock-advisor/_risk_*.png
+# 2026-12-13 晚加：与本仓库无关的演示素材（monkey 计数 / darwin skill 介绍）——
+# 不是 stock-advisor 的代码，不入库（同上面 2026-10-10 那条的同类处理）
+_monkey_preview.png
+monkey_counting_money.svg
+darwin_nuwa_skill_intro.md
