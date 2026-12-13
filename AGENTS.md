@@ -4,6 +4,88 @@
 
 ---
 
+### 📸 微信发图真解析 + MiniMax 订阅端点补齐（2026-12-13，用户「加 cryptography 依赖」+「应该要用我给的 minimax 的订阅地址」）
+
+**背景（两个问题）**：
+① 用户问「现在 101 部署的是支持图片对话的了吗」→ 查完发现 **网页端能传图但 bot 看不了图**：
+视觉模型名还是旧的 nvidia、URL 又拼成了 `.../anthropic/v1/chat/completions` → 404。
+② 用户追问「微信是不是有长连接，长连接是不是支持图片？要改 nanobot 还是改哪个仓库？」。
+
+**结论（别记混了）**：长轮询只是**传输通道**，跟支不支持图片无关；图片**一直都在**
+消息体里（`item_list` 里 type=2 的 `image_item`），是**我们自己丢掉的** ——
+`wx_inbound.extract_text()` 只取 type=1 文本。nanobot 不用改：它只是本机 agent
+网关（OpenAI 兼容、**只收纯文本 user 消息**），跟微信协议无关；官方那套能下图的
+`@tencent-weixin/openclaw-weixin` 是 **Node/TS 插件、跑在 openclaw 上**。
+
+| 改动 | 内容 |
+|---|---|
+| `wx_media.py`（新） | 抄官方 `dist/src/media/media-download.js` + `cdn/pic-decrypt.js` + `cdn/aes-ecb.js` + `cdn/cdn-url.js`：密钥两种编码、AES-128-ECB + PKCS7 解密、下载 URL 拼法 |
+| `wx_inbound.py` | 新增 `extract_images()` / `_image_block()`；poll_once 里图片不再被丢弃 → 下载解密 → 视觉模型读成文字 → 拼进 agent prompt |
+| `wx_chat.py` | bot 话术从「微信发图不解析」改成「已能读图」，并写明**它不能替他记账** |
+| `requirements.txt` | 加 `cryptography>=42.0`（纯 AES-ECB，无外部依赖）→ 已装进 101 镜像层 |
+
+**协议要点（抄的就是这个，别自己猜）**：
+- 图片 item：`{"type": 2, "image_item": {"aeskey": "<32 位 hex>", "media": {"encrypt_query_param": "...", "aes_key": "<base64>", "full_url": "<可选>"}}}`
+- 密钥**两种编码**：base64 解出 **16 字节原始**（图片）→ 直接用；base64 解出 **32 个十六进制字符**（文件/语音/视频）→ **再 hex 解一次**。都不是就报错，**不猜**（猜错解出一堆乱码，比失败更糟）
+- 下载 URL：`full_url` 优先，否则 `https://novac2c.cdn.weixin.qq.com/c2c/download?encrypted_query_param=<urlencoded>`
+- 解密：**AES-128-ECB + PKCS7**（Node `createDecipheriv` 默认填充）
+- 没有密钥 = 明文 CDN（官方 `downloadPlainCdnBuffer` 同款）
+
+**101 生产配置（config.yaml 不在 git 里，只能手工补两处，**别覆盖整份**）**：
+```
+llm:
+  tiers:
+    fast: MiniMax-M2.7-highspeed
+    standard: MiniMax-M3.1-Flash
+    deep: MiniMax-M4
+web_chat:
+  vision_models: MiniMax-M3.1-Flash
+```
+（`llm.base_url` 早就是 `https://api.minimax.cn/anthropic`、`model` 早就是 `MiniMax-M3.1-Flash`，
+**只有 tiers 和 vision_models 还是 nvidia** —— 这就是「半迁移」：文本能跑、图片全 404。）
+
+**端点形状（踩过）**：文本走 Anthropic 协议 `/anthropic` + `/v1/messages`；
+**图片/embedding 走 OpenAI 兼容根** `https://api.minimax.cn` → 必须过
+`llm_advisor.openai_base()`（把 base 归一、剥掉 `/anthropic` 与 `/v1`），
+直接拼 base 会 404。仓库里这三个文件（web_chat / llm_advisor / mp_retrieval）的
+迁移代码**当时在另一个并发会话的工作区里未提交**，本轮是按工作区字节部署的。
+
+**坑（本轮真踩的）**：
+① 🔴 **app 启动会慢到 2.5 分钟**：容器起来后 uvicorn 一直不监听，日志**无任何报错**
+   —— 症状和老坑（PG 锁死）一模一样，但这次 `pg_locks` 里**没有未授予的锁**，
+   真凶是**公众号抓取线程自己的长事务**（`INSERT INTO sa_mp_articles` 一直不提交）
+   挡住了启动期的 DDL。查证顺序：容器内直连 8686（能通 → 是启动慢，不是崩）→
+   `pg_stat_activity` 找 `idle in transaction` → 必要时 `pg_terminate_backend`。
+   **别一看到 unhealthy 就以为服务挂了**：health-check start-period 只有 40s，
+   启动慢就直接判 unhealthy，但服务其实是好的。
+② 🔴 **基础镜像 `USER=svc`**：叠层里 `RUN pip install` 会没权限写 site-packages →
+   Dockerfile 里要 `USER root` → 装 → `USER svc`。（COPY 不受影响，文件是 root:root 但可读。）
+③ 🔴 **测试自己写错过密钥**：用 `hex32` 当密钥却拿 `key16` 加密 → 报
+   `Invalid padding bytes`。**这正是这段代码该抓的错误**，别改测试去迁就实现。
+
+**验证**：离线 `wx_media_test.py` **41/41**（真加密→真解密往返、假 CDN 打桩、两种密钥编码、
+失败路径如实报错）；101 上 `stock-advisor:1.0.13` healthy、外网 200、微信轮询 poll_count 递增、
+session 未过期；容器内 `cryptography 51.0.1` + `crypto_ready True`。
+
+**✅ 生产环境真链路已验（1.0.13 容器内跑，不是断言）**：现造一张 220×220 PNG（蓝底+黄圆盘）→
+用真 `cryptography` 做 AES-128-ECB 加密 → 起本地假 CDN 返回密文 → 按 iLink 原样组装
+`image_item` → 调 `wx_inbound._image_block()`：**3.7 秒**产出
+「深蓝色方形背景中央有一个大黄色圆形」，落盘字节与原图 sha256 **完全一致**，
+测试文件已清。出站也通：`ilink_client.send_message` 返回 message_id（通道自检消息已推给用户）。
+
+**⚠️ 微信运输段当时没验成**：盯盘 20 分钟，poll_count 11→47 正常轮询，但 `msg_count` **恒为 0**，
+游标 `sa_wx_ilink.get_updates_buf` **自 15:20 起没动过** —— 用户那段时间没往 bot 发消息，
+**不是取图代码的问题**（新代码路径根本没被触发，连 `data/wx_media/` 目录都没创建）。
+出站单独验过是通的。**下次要验，先确认用户真的发了一条**（盯盘脚本每 5 秒查 msg_count 与
+wx_media 目录，有动静立刻停）。
+
+**存证与微信入站图片分两个目录**：`data/trade_evidence/`（交易存证，表里存文件名）
+vs `data/wx_media/`（微信入站原件）。别混。
+
+**101 部署提示**：本轮新增 `wx_media.py`（新文件）、改 `wx_inbound.py` / `wx_chat.py` /
+`requirements.txt`；叠层镜像 `stock-advisor:1.0.13`（FROM 1.0.12，含 cryptography 层，
+1.0.12/1.0.11/1.0.10 留着回滚）；磁盘只剩 1.2G，**禁止全量重建**。
+
 ### 📎 交易记录挂截图存证（2026-12-13，用户「实现这个需求」+ 微信截图「图片补充进实盘交易记录」）
 
 **背景**：微信里 bot 回「现在挂不了图：sa_trades 只有 note 文字备注（255 字上限），
