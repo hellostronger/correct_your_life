@@ -132,6 +132,60 @@ finally:
     _restore_post(orig)
 ck(out is None, "agent HTTP 500 → None")
 
+# B2. agent 失败原因短码（2026-12-13）：web 侧要能说清「超时」而不是「不可用」
+print("B2. agent 失败原因短码")
+
+
+class ReadTimeout(Exception):
+    """名字要对：wx_chat 按 type(exc).__name__ 判「超时」"""
+
+
+def _with_fake_post_raise(exc):
+    import requests
+    orig = requests.post
+
+    def fake_post(url, json=None, timeout=None, proxies=None, **kw):
+        raise exc
+
+    requests.post = fake_post
+    return orig
+
+
+wx_chat._agent_model = lambda conf: "MiniMax-M3.1-Flash"
+
+orig = _with_fake_post_raise(ReadTimeout("read timed out"))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u2", _conf)
+finally:
+    _restore_post(orig)
+ck(out is None, "超时 → 返回 None（走回退）")
+ck(wx_chat.agent_fail_code() == "timeout",
+   "ReadTimeout → 短码 timeout（超时 ≠ 服务挂了，页面要分开说）")
+
+orig = _with_fake_post_raise(ConnectionError("refused"))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u3", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "down", "ConnectionError → 短码 down（连不上）")
+
+orig = _with_fake_post({}, status=500, text="boom")
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u4", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "http", "HTTP 500 → 短码 http")
+
+orig = _with_fake_post(_agent_payload("", 0))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u5", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "empty", "空内容 → 短码 empty")
+
+ck(wx_chat.get_status().get("last_error_code") in wx_chat._FAIL_CODES,
+   "状态页也带上了短码（last_error_code）")
+
 wx_chat._agent_model = _orig_agent_model
 
 # build_reply：agent 不可用 + 单轮 LLM 也失败 → 干净文案，不带内部报错

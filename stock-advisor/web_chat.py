@@ -152,11 +152,21 @@ def generate_reply(deps, conf: dict, sid: str, agent_text: str) -> None:
         print(f"[web-chat] agent 调用异常: {type(exc).__name__}: {exc}", flush=True)
         reply = None
     if not reply:
-        src = "llm"
+        # 2026-12-13：src 带**真实原因**（llm:timeout / llm:down / llm:empty…），
+        # 前端据此说「超时 / 连不上 / 上游报错」，而不是笼统的「agent 不可用」——
+        # 那句把「超时」说成「服务挂了」，排查时容易走错方向。
+        # src 列是 VARCHAR(16)，够放短码。
+        code = ""
+        try:
+            code = wx_chat.agent_fail_code()
+        except Exception:
+            code = ""
+        src = ("llm:" + (code or "unknown"))[:16]
         try:
             import llm_advisor as _la
             llm_conf = _la.load_llm_conf()
             if not (llm_conf.get("enabled") and llm_conf.get("api_key")):
+                src = "llm:noconf"
                 reply = ("（LLM 没配好，所以我暂时没法说话。请在「AI 配置」里填 llm.api_key。）")
             else:
                 reply = _la.ask(wx_chat.SYSTEM, agent_text, conf=llm_conf)

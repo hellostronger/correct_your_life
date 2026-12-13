@@ -430,6 +430,70 @@ out = json.loads(TM.trade_list())
 ck("code=" not in _FakeRequests.calls[0]["url"], "trade_list 不传代码就不加过滤")
 ck(out == [], "trade_list 空结果给空数组")
 
+# ---------------- 8. 同一轮重复调用去重（2026-12-13） ----------------
+print("8. 工具调用去重")
+
+TM._CACHE.clear()
+
+# 8.1 trade_review：同 (code,side,shares,price) 不同 reason → 只打一次 8686
+#     （reason 只在输出里回显「你的说法」，**不进判决** → 复用上次的结论是对的）
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"ok": True, "verdict": "caution",
+                                           "verdict_label": "谨慎"})]
+r1 = TM.trade_review("01888", "buy", 0, 22.46, "把当前所有钱买入建滔积层板")
+r2 = TM.trade_review("01888", "buy", 0, 22.46, "认为把当前所有资金全部押注建滔积层板")
+ck(len(_FakeRequests.calls) == 1,
+   f"trade_review 同参重复只打一次 8686，实际 {len(_FakeRequests.calls)} 次")
+ck(r1 == r2, "重复调用返回同一份评审")
+
+# 8.2 价格变了 = 另一笔评审 → 重新打
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"ok": True, "verdict": "support"})]
+TM.trade_review("01888", "buy", 0, 23.0, "换个价")
+ck(len(_FakeRequests.calls) == 1, "价格变了就是另一笔评审，重新打")
+
+# 8.3 方向变了也是另一笔
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"ok": True})]
+TM.trade_review("01888", "sell", 0, 22.46, "改成卖")
+ck(len(_FakeRequests.calls) == 1, "方向变了也是另一笔评审")
+
+# 8.4 持仓/账户类同参重复 → 只打一次
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"rows": []})]
+TM.stock_positions()
+TM.stock_positions()
+ck(len(_FakeRequests.calls) == 1, "stock_positions 同参重复只打一次")
+
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"cash": 1})]
+TM.account_summary()
+TM.account_summary()
+ck(len(_FakeRequests.calls) == 1, "account_summary 同参重复只打一次")
+
+# 8.5 失败的调用不进缓存（错误不该被缓存住）
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = []
+_FakeRequests.next_resp = ConnectionError("refused")
+out1 = TM.stock_positions()
+_FakeRequests.next_resp = _FakeResp(payload={"rows": [1]})
+out2 = TM.stock_positions()
+ck(len(_FakeRequests.calls) == 2, "失败的调用不进缓存")
+ck("不可达" in out1 and "rows" in out2, "失败之后还能重试成功")
+
+# 8.6 TTL 过了就重新取（不吃过期数据）
+TM._CACHE.clear()
+TM._CACHE_TTL["stock_positions"] = 0.01
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={"n": 1}), _FakeResp(payload={"n": 2})]
+TM.stock_positions()
+import time as _t
+_t.sleep(0.05)
+TM.stock_positions()
+ck(len(_FakeRequests.calls) == 2, "TTL 过了就重新取")
+TM._CACHE_TTL["stock_positions"] = 15
+
 _FakeRequests.queue = []
 print()
 print(f"trading_mcp_test: {N}/{N} 全过")

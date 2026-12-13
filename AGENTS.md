@@ -9601,3 +9601,63 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 **101 部署提示**：新增 `trade_amend.py`；改 `app.py` / `mcp/trading_mcp.py` / `wx_chat.py`；
 叠层镜像 `stock-advisor:1.0.17`（FROM **1.0.16 运行镜像**，只 COPY 4 个文件）；
 **无新表无新列**（`sa_trades` 未动），DDL 无变更；留痕文件落在数据卷里，不用迁移。
+
+### 🩹 网页对话「agent 不可用」：其实是超时 + 工具循环（2026-12-13 21:24）
+
+**症状**：网页对话那条回复下面挂着「（agent 不可用，单轮 LLM 回答）」；用户等了 7 分钟才拿到回复，
+而且那条回答**一条工具数据都没用上**。
+
+**真因（三层，缺一不可）**：
+1. **那一轮 agent 没在 420s 内收敛** → 读超时 → 走单轮 LLM 兜底 → 页面按 `src=="llm"`
+   一律显示「agent 不可用」。
+   ⚠️ **那句文案本身是误导**：超时 ≠ 服务挂了。线上日志全是
+   `agent 调用失败: ReadTimeout ... (read timeout=420.0)`，而 nanobot 活着
+   （`/v1/models` 200；同一个会话现场实测 2.8s 就能答）。**排查时别再往「服务挂了」方向找。**
+2. **agent 在工具循环里打转**：21:31 那轮 42 秒内调了 **12 次**工具，其中
+   `trade-review` 4 次（reason 只是把用户那句话换着说法重写）、`holdings` 6 次、
+   `account-anchors` 5 次、`quotes` 3 次，还夹着两个畸形代码 `codes=00012` / `codes=1882`
+   （模型把 01888 读歪了）。
+   为什么打转：`AGENT_STYLE` 里「他一提到要买/要卖某只股票，**必须先调** trade_review」
+   +「**不许不调工具就凭印象劝他**」——模型于是反复评审同一笔、每次改写 reason，
+   既满足了「必须调工具」又永远不收敛。
+3. **每轮全量重发上下文**：实测同一个问题 fresh 会话跑出 **prompt_tokens 124,671**。
+   循环每多一轮，下一轮 prompt 就更大、更慢 ⇒ 越滚越慢 ⇒ 撞 420s 墙。
+
+**修法（用户裁决 2026-12-13 21:50：「去重 + 改文案」）**：
+
+| 位置 | 改动 |
+|---|---|
+| `mcp/trading_mcp.py` | **同参短 TTL 缓存**（`_cached_call` / `_cached_get`；TTL 分档：行情 5s / 持仓·账户 15s / 评审 120s / 自选 30s）。`trade_review` 的去重键**不含 reason** —— 评审判决只由 code/side/shares/price + 真实行情算出，reason 仅在输出里回显成「你的说法：…」（`trade_review.py` 的 `user_reason`），**不进判决** |
+| `wx_chat.py` | agent 失败**短码**（timeout/down/http/badjson/empty/upstream/placeholder/model/exception）：全局给状态页 + **线程本地**给调用方（并发不串号），`_set_fail()` / `agent_fail_code()` |
+| `web_chat.py` | 回退时落库 `src = "llm:<短码>"`（VARCHAR(16) 够用，**不改表**）；LLM 没配 → `llm:noconf` |
+| `static/index.html` | 按短码显示**真实原因**：「agent 超时未答完 / 连不上 / 上游报错…」，删掉那句写死的「agent 不可用」 |
+
+**验证（101，镜像 `stock-advisor:1.0.18`）**：
+- 离线：`mcp/trading_mcp_test.py` **93/93**（+9 条去重断言）、`wx_session_test.py` **65/65**
+  （+7 条短码分类）、`web_chat_async_test.py` **40/40**（+4 条 src/文案断言），
+  其余 12 个测试文件全绿（矫正 75/75、存证 54/54、读图 49/49、查重 36/36、风控 143/143、
+  仲裁 35/35、配置 16/16、前端 10/10 + 23/23）。
+- **真机端到端（同一个问题，走完整网页对话链路）**：
+
+  | | 修复前 | 修复后 |
+  |---|---|---|
+  | 落地用时 | 420s 超时 → 回退 | **228.6s** |
+  | 落库 src | `llm`（回退单轮 LLM，无工具数据） | **`agent`**（agent 自己答的） |
+  | 工具调用 | 12 次（评审 4 / holdings 6 / anchors 5 / quotes 3） | **5 次**（评审 2 / holdings 1 / anchors 1 / quotes 1） |
+  | 回答内容 | 泛泛而谈（没用工具数据） | 带真实数据：评审「劝住」、缺口 51.4 万、现金 2 万、01888 现价 22.46、MA20 24.08 / MA60 35.76、持仓 2000 股成本 25.0、花旗下调目标价到 53 |
+
+**⚠️ 还没做的（用户这轮选了「去重 + 改文案」，没选调超时）**：
+`agent_timeout` 仍是 **420s**（nanobot 侧 `api.timeout` 已 600s）。228.6s 虽然过了，
+但**离 420s 只剩不到一半余量**；再复杂一点的问题（更多工具、更长上下文）仍可能超时。
+下次再撞超时，优先考虑：① 420→900s；② nanobot 侧限制工具循环轮数；
+③ `AGENT_STYLE` 里把「必须调 trade_review」放宽成「同一笔只评审一次」。
+
+**坑**：
+① 🔴 **带语义参数的接口，缓存前必须先查证**：`trade_review.py` 里 `user_reason`
+   只在输出里回显（`:483`），判决是 pro/con 权重算出来的 —— 查证后才敢把 reason
+   排除在去重键外。**别凭直觉缓存带语义参数的接口。**
+② 🔴 **失败不能进缓存**：`_cached_call` 里 fn 抛异常就**不写缓存**，否则一次网络抖动
+   会被缓存住，agent 在 TTL 内一直拿到错答案。
+③ 🔴 **`src` 列只有 16 字符**：塞不下长文案 → 用**短码**（`llm:timeout`），文案在前端映射表里。
+④ 🔴 **PowerShell 文本管线会改字节流**：比对线上文件与仓库文件要走 Python `subprocess`
+   取 blob 再算 md5，`git cat-file | git hash-object` 这种管道在 PS 5.1 下会被重编码。

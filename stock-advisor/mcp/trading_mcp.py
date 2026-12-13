@@ -31,6 +31,7 @@
 
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -87,6 +88,56 @@ def _cap(obj, limit: int = _MAX_CHARS) -> str:
     return s[:limit] + f'…[截断，原 {len(s)} 字符]'
 
 
+# ---------------- 同一轮重复调用去重（2026-12-13） ----------------
+# 真机实测（101，21:31 那轮）：agent 问一句「全部钱买建滔积层板能不能回本」，
+# 42 秒内调了 12 次工具 —— trade_review 4 次（reason 只是把用户那句话换着说法
+# 重写）、holdings 6 次、account-anchors 5 次、quotes 3 次（还夹着两个畸形代码
+# 00012 / 1882）。每次工具调用之后模型都要再接一轮，整轮累计超 agent_timeout
+# （420s）→ 客户端先放弃 → 回退单轮 LLM → 页面显示「agent 不可用」
+# （**误导**：不是服务挂了，是这一轮没在时限内收敛）。
+# 这里按（工具, 参数）做短 TTL 复用：同一轮里的重复调用直接拿上次结果。
+# TTL 分档：行情类 5~15s（要新），评审/持仓/账户这类 30~120s
+# （trade_review 一次要取 240 根日K + 行情 + 持仓，最贵）。
+_CACHE = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL = {
+    "trade_review": 120,
+    "stock_positions": 15,
+    "account_summary": 15,
+    "market_quotes": 5,
+    "stock_watchlist": 30,
+    "paper_status": 10,
+    "paper_anchor": 10,
+    "t_log": 30,
+    "trade_summary": 30,
+    "market_context": 30,
+}
+
+
+def _cached_call(kind: str, key: str, fn):
+    """同参短 TTL 复用。fn 抛异常就**不缓存**（错误不该被缓存住）。"""
+    ttl = _CACHE_TTL.get(kind, 0)
+    if ttl <= 0:
+        return fn()
+    now = time.time()
+    with _CACHE_LOCK:
+        hit = _CACHE.get((kind, key))
+        if hit is not None and now - hit[0] < ttl:
+            return hit[1]
+    out = fn()
+    with _CACHE_LOCK:
+        _CACHE[(kind, key)] = (now, out)
+        if len(_CACHE) > 256:
+            for k in [k for k, (ts, _v) in list(_CACHE.items()) if now - ts > 600]:
+                _CACHE.pop(k, None)
+    return out
+
+
+def _cached_get(kind: str, key: str, path: str, timeout: float | None = None):
+    """同参短 TTL 复用（只缓存成功结果；HTTP 错误会抛出去，由调用方处理）。"""
+    return _cached_call(kind, key, lambda: _get(path, timeout))
+
+
 @mcp.tool()
 def position_size(
     mode: str,
@@ -130,7 +181,7 @@ def stock_positions() -> str:
     """查询真实持仓（只读）：代码/名称/股数/成本/现价/盈亏。用于回答「我亏得最多的是哪只」
     或为 position_size 提供 account_size（持仓页的总资产口径）。"""
     try:
-        data = _get("/api/holdings")
+        data = _cached_get("stock_positions", "", "/api/holdings")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)
@@ -150,7 +201,8 @@ def market_quotes(codes: str = "") -> str:
     字段：代码 / 名称 / 现价 / 涨跌幅% / 更新时间。
     """
     try:
-        data = _get(f"/api/quotes?codes={codes.strip()}")
+        data = _cached_get("market_quotes", codes.strip(),
+                           f"/api/quotes?codes={codes.strip()}")
     except Exception as exc:               # noqa: BLE001
         return f"行情查询失败：{type(exc).__name__}: {exc}"
     return _cap(data)
@@ -162,7 +214,8 @@ def stock_watchlist() -> str:
     try:
         # 专用 28s：/api/watchlist?with_quotes=1 实测 10.5s（54 行全量行情），
         # agent 并发调工具时 app（单 worker）会排队，默认 20s 偶尔被截断。
-        data = _get("/api/watchlist?with_quotes=1", timeout=28)
+        data = _cached_get("stock_watchlist", "",
+                           "/api/watchlist?with_quotes=1", timeout=28)
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)
@@ -473,7 +526,7 @@ def t_log(days: int = 1) -> str:
     days 取 1~7（近 N 天）。这是「建议引擎执行了什么」的事实记录，不含未来建议。"""
     days = max(1, min(int(days or 1), 7))
     try:
-        data = _get(f"/api/t/log?days={days}")
+        data = _cached_get("t_log", str(days), f"/api/t/log?days={days}")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
     return _cap(data)
@@ -484,7 +537,7 @@ def account_summary() -> str:
     """查账户真实锚点（只读）：真实现金、总参考收益、系统已录入累计盈亏与缺口。
     这是「账号实际值」口径（用户手工锚定），与系统按流水推算的值不同。"""
     try:
-        data = _get("/api/account-anchors")
+        data = _cached_get("account_summary", "", "/api/account-anchors")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
     return _cap(data)
@@ -495,7 +548,7 @@ def trade_summary() -> str:
     """查实盘操作胜率统计（只读）：择时胜率（对手盘=不动）、已实现胜率、按月分布。
     口径：买入 n×(现价−买价)、卖出 n×(卖价−现价)，>0 赢。不含投资建议。"""
     try:
-        data = _get("/api/trade-snapshots/summary")
+        data = _cached_get("trade_summary", "", "/api/trade-snapshots/summary")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
     # 胜率总览 + 最近 3 笔，防止全量 trades 撑爆上下文
@@ -507,18 +560,20 @@ def trade_summary() -> str:
 @mcp.tool()
 def paper_status() -> str:
     """查模拟盘运行状态（只读）：是否在跑/当前时段/下一轮/交易日判定/锚定策略状态。"""
-    try:
-        data = _get("/api/paper/status")
+    def _fetch():
+        data = _cached_get("paper_status", "", "/api/paper/status")
         anchor = None
         try:
-            anchor = _get("/api/paper/anchor")
+            anchor = _cached_get("paper_anchor", "", "/api/paper/anchor")
         except Exception:
             pass
         if isinstance(data, dict) and anchor:
             data["anchor"] = anchor
+        return _cap(data)
+    try:
+        return _cached_call("paper_status", "", _fetch)
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
-    return _cap(data)
 
 
 
@@ -752,8 +807,14 @@ def trade_review(code: str, side: str = "", shares: int = 0,
     qs += "&shares=%d&price=%s" % (max(0, int(shares or 0)), float(price or 0.0))
     if reason:
         qs += "&reason=" + requests.utils.quote(str(reason)[:200])
+    # 去重键**不含 reason**：评审判决只由 code/side/shares/price + 真实行情算出，
+    # reason 仅在输出里回显成「你的说法：…」（trade_review.py 的 user_reason），
+    # **不进判决** —— 所以同一笔被反复问时（模型常把用户那句话换着说法重写）
+    # 复用上一次的结论是对的，还省掉一次 240 根日K + 行情 + 持仓的远程取数。
+    key = "%s|%s|%d|%.4f" % (code, side, max(0, int(shares or 0)),
+                             float(price or 0.0))
     try:
-        data = _get("/api/trade-review?" + qs, timeout=20)
+        data = _cached_get("trade_review", key, "/api/trade-review?" + qs, timeout=20)
     except requests.HTTPError as exc:
         detail = ""
         if getattr(exc, "response", None) is not None:
@@ -801,9 +862,13 @@ def market_context() -> str:
     温度 = PE 十年分位映射的 band（cold/常温/hot 等，带中文建议）。
     ⚠ 温度只看估值分位，**不预测涨跌**；宏观利率带数据日，转述时必须带上日期；
     返回里的表格格式请改写成短句。"""
+    return _cached_call("market_context", "", _market_context_impl)
+
+
+def _market_context_impl() -> str:
     out: dict = {}
     try:
-        mt = _get("/api/market-temperature", timeout=12) or {}
+        mt = _cached_get("market_context_mt", "", "/api/market-temperature", timeout=12) or {}
         d = mt.get("data") or {}
         out["as_of"] = d.get("as_of")
         out["markets"] = [
@@ -816,7 +881,7 @@ def market_context() -> str:
     except Exception as exc:
         out["temperature_error"] = "%s: %s" % (type(exc).__name__, exc)
     try:
-        macro = _get("/api/macro/digest", timeout=8) or {}
+        macro = _cached_get("market_context_macro", "", "/api/macro/digest", timeout=8) or {}
         out["macro"] = macro.get("markdown") or ""
     except Exception as exc:
         out["macro_error"] = "%s: %s" % (type(exc).__name__, exc)

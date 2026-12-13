@@ -231,7 +231,33 @@ AGENT_STYLE = """\
 """
 
 _state_lock = threading.Lock()
-_state = {"last_reply": None, "last_error": None, "replies": 0, "skipped": 0}
+_state = {"last_reply": None, "last_error": None, "replies": 0, "skipped": 0,
+          "last_error_code": None}
+
+# agent 失败的短码（2026-12-13）：web 侧落库用 src="llm:<code>"，
+# 让页面说**真实原因**（超时 / 连不上 / 上游报错 / 空内容…），
+# 而不是笼统的「agent 不可用」——那句会把「超时」说成「服务挂了」，
+# 排查时容易走错方向（2026-12-13 21:24 那一轮就是这么被误读的）。
+#   timeout=读超时（agent 还在算，客户端先放弃）  down=连不上
+#   http=agent 返回非 200  badjson=响应解析不了  empty=回了空内容
+#   upstream=上游报错被当成回答  placeholder=连续两轮只回占位串
+#   model=模型名没问到  exception=调用抛异常
+_FAIL_CODES = ("timeout", "down", "http", "badjson", "empty", "upstream",
+               "placeholder", "model", "exception")
+_fail_local = threading.local()   # 线程本地：并发请求不串号
+
+
+def _set_fail(code: str, msg: str) -> None:
+    """记失败原因：全局给状态页，线程本地给调用方（并发不串）。"""
+    with _state_lock:
+        _state["last_error"] = msg
+        _state["last_error_code"] = code
+    _fail_local.code = code
+
+
+def agent_fail_code() -> str:
+    """本线程最近一次 agent 失败的短码（空串 = 没失败过）。"""
+    return str(getattr(_fail_local, "code", "") or "")
 
 # ---- 上游报错的识别（2026-12-06）----
 # nanobot 在上游失败时**仍回 HTTP 200**，把错误串当 assistant 内容返回：
@@ -469,14 +495,15 @@ def _agent_request(text: str, session_id: str, conf: dict,
                           timeout=float(conf.get("agent_timeout") or 180),
                           proxies={"http": None, "https": None})
     except Exception as exc:
-        with _state_lock:
-            _state["last_error"] = f"agent {type(exc).__name__}: {exc}"
+        # 超时单独一码：agent 还在算，客户端先放弃（不是服务挂了）
+        _set_fail("timeout" if type(exc).__name__ in
+                  ("ReadTimeout", "ConnectTimeout", "Timeout") else "down",
+                  f"agent {type(exc).__name__}: {exc}")
         print(f"[wx-chat] agent 调用失败: {type(exc).__name__}: {exc}", flush=True)
         return None, False
     if r.status_code != 200:
         msg = f"agent HTTP {r.status_code}: {str(r.text)[:200]}"
-        with _state_lock:
-            _state["last_error"] = msg
+        _set_fail("http", msg)
         print(f"[wx-chat] {msg}", flush=True)
         return None, False
     try:
@@ -488,13 +515,11 @@ def _agent_request(text: str, session_id: str, conf: dict,
         except (TypeError, ValueError):
             total_tokens = 0
     except Exception as exc:
-        with _state_lock:
-            _state["last_error"] = f"agent 响应解析失败: {type(exc).__name__}: {exc}"
+        _set_fail("badjson", f"agent 响应解析失败: {type(exc).__name__}: {exc}")
         print(f"[wx-chat] agent 响应解析失败: {type(exc).__name__}: {exc}", flush=True)
         return None, False
     if not out:
-        with _state_lock:
-            _state["last_error"] = "agent 返回空内容"
+        _set_fail("empty", "agent 返回空内容")
         print("[wx-chat] agent 返回空内容", flush=True)
         return None, False
     # 占位串：模型这一轮没接住 → 可重试（先于上游报错判断）。
@@ -503,8 +528,7 @@ def _agent_request(text: str, session_id: str, conf: dict,
     # 上游报错被当成回答 → 当失败处理（判据见 _looks_like_upstream_error）。
     if _looks_like_upstream_error(out, total_tokens):
         msg = f"agent 上游报错: {out[:200]}"
-        with _state_lock:
-            _state["last_error"] = msg
+        _set_fail("upstream", msg)
         print(f"[wx-chat] {msg}", flush=True)
         return None, False
     return out, False
@@ -526,8 +550,7 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         return None
     model = _agent_model(conf)
     if not model:
-        with _state_lock:
-            _state["last_error"] = f"agent 模型名未知（{url}/v1/models 没问到）"
+        _set_fail("model", f"agent 模型名未知（{url}/v1/models 没问到）")
         print(f"[wx-chat] agent 模型名未知，跳过：{url}", flush=True)
         return None
     for attempt in (1, 2):
@@ -539,8 +562,7 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
             if attempt == 1:
                 print("[wx-chat] agent 只回了占位串，换 session 重试一次", flush=True)
                 continue
-            with _state_lock:
-                _state["last_error"] = "agent 连续两轮只回占位串（模型没给出最终答案）"
+            _set_fail("placeholder", "agent 连续两轮只回占位串（模型没给出最终答案）")
             print("[wx-chat] agent 连续两轮只回占位串", flush=True)
             return None
         return out

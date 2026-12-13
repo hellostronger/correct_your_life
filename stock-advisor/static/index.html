@@ -6780,6 +6780,26 @@ async function jsonDelete_(url) {
   return api(url, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
 }
 
+// 2026-12-13：src 带真实原因（llm:timeout / llm:down / llm:empty…）。
+// 别再一律写「agent 不可用」—— **超时 ≠ 服务挂了**，混为一谈会把排查带偏
+// （2026-12-13 21:24 那一轮就是超时，被显示成「agent 不可用」）。
+function chatFallbackNote(src) {
+  const map = {
+    'llm:timeout':    '（agent 超时未答完，已回退单轮 LLM 回答）',
+    'llm:down':       '（agent 连不上，已回退单轮 LLM 回答）',
+    'llm:http':       '（agent 返回异常，已回退单轮 LLM 回答）',
+    'llm:badjson':    '（agent 响应异常，已回退单轮 LLM 回答）',
+    'llm:empty':      '（agent 没给出内容，已回退单轮 LLM 回答）',
+    'llm:upstream':   '（agent 上游报错，已回退单轮 LLM 回答）',
+    'llm:placeholder':'（agent 只回了占位内容，已回退单轮 LLM 回答）',
+    'llm:model':      '（agent 模型名没问到，已回退单轮 LLM 回答）',
+    'llm:exception':  '（agent 调用异常，已回退单轮 LLM 回答）',
+    'llm:noconf':     '（单轮 LLM 没配置）',
+    'llm:unknown':    '（agent 没答成，已回退单轮 LLM 回答）',
+  };
+  return map[src] || '（已回退单轮 LLM 回答）';
+}
+
 function chatMsgHTML(m, domId) {
   const user = m.role === 'user';
   let inner = esc(m.text || '') || '<span class="muted">（无文字）</span>';
@@ -6789,7 +6809,8 @@ function chatMsgHTML(m, domId) {
     // 2026-12-13：对话里传进来的截图可以直接带去「记一笔」当存证
     if (user) inner += `<div class="chat-src"><button class="btn ghost sm" onclick='useChatImageForTrade(${JSON.stringify(m.img_name)})'>📎 带去记一笔</button></div>`;
   }
-  if (!user && m.src === 'llm') inner += '<div class="chat-src">（agent 不可用，单轮 LLM 回答）</div>';
+  if (!user && m.src && m.src.indexOf('llm') === 0) inner += '<div class="chat-src">' + chatFallbackNote(m.src) + '</div>';
+  if (!user && m.src === 'error') inner += '<div class="chat-src">（agent 与单轮 LLM 都没能生成回复）</div>';
   if (m.created_at) inner += '<div class="chat-src">' + fmtTs(m.created_at) + '</div>';
   return `<div class="chat-msg ${user ? 'user' : 'ai'}"${domId ? ` id="${domId}"` : ''} data-msg="1">
     <div class="chat-bubble">${inner}</div>
