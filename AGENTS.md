@@ -9282,3 +9282,67 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 `_conf_section` 每轮重读配置（改 `config.yaml` 不用重启），但**代码**改动**必须重启 8686**。
 重启验收仍是三条：① 监听 8686 的 PID `CreationDate` **晚于** `app.py` mtime 峰值；
 ② `GET /api/paper/status` 200；③ 日志三 marker 齐全且块内无 `Traceback` / `[Errno 10048]`。
+
+### 🩹 交易记录「矫正」：改已记的那一笔，不删了重记（2026-12-13，用户「除了记账，还要包含矫正……负责修正」）
+
+**背景**：agent 记账是从**截图 / 口述**里读数字的，必然有偏差 —— 最常见就是**成交时刻差几十秒**。
+已经落库之后必须有**改**的通道，而不是「删了重记」：
+- 删了重记会丢**截图存证**（`sa_trades.img_name` 指向的文件跟着删行一起清掉）；
+- 打乱 id（id 已经报给用户了）；
+- 丢掉原始时点（事后对账看不到「当时记的是几点」）。
+
+**红线**：
+- 改的是**已经成交的事实** → 必须用户明确指令触发 + 写清理由（进留痕）；
+- 改完必须**重放账本**：份额 / 方向 / 时刻变了，卖出不能超过持股 → 非法就拒绝（与 `add_trade` 同一把尺子）；
+- 改完不能和该股另一笔撞成重复（同日 + 同向 + 同股数 + 同价）；
+- **股票代码不可改**：把一笔成交搬到另一只票等于两笔不同的成交语义；代码错了只能删了重记（截图原件仍在 `data/wx_media/`，可重新 adopt 挂存证）；
+- **不建表**：改 schema 按 AGENTS.md §0 要先问用户 → 留痕走侧车 `data/trade_amends.jsonl`（append-only，与 `paper_deposits.jsonl` 同款先例）。
+
+| 位置 | 改动 |
+|---|---|
+| `trade_amend.py`（新） | 规则本体：纯逻辑、**不 import app**。`ts_str/split_ts/merge_ts/shift_ts`（成交时刻四种形态）、`normalize_patch`（校验 + 算出最终要写的值）、`describe_changes`（中文复述）、`find_duplicate`（撞重）、`append_audit/read_audit`（侧车留痕） |
+| `app.py` | `import trade_amend` + `TradeAmendIn` + **`PATCH /api/trades/{trade_id}`**（取行 → 校验 → 回放账本 → 写库 → 留痕 → `daily_pnl.invalidate`） |
+| `mcp/trading_mcp.py` | 新增 **`trade_amend`**（改）与 **`trade_list`**（查最近几笔、找 id）两个 MCP 工具 + `_patch` helper；模块头红线清单同步 |
+| `wx_chat.py` | `AGENT_STYLE` 加「记错要**改**、不要删了重记」硬规则（含失败时如实转告） |
+
+**成交时刻的四种写法**（缺的半边沿用原记录，正对「时分秒有差距」这个场景）：
+整串 `2026-12-11 13:05:25` ／ 只给日期 `2026-12-11` ／ 只给时刻 `13:05:25`（或 `13:05`）／
+相对偏移 `delta_seconds=+40`。时间归一复用 `broker_cash.norm_ts`（**不写第二份正则**）。
+
+**坑（本轮真踩的）**：
+① 🔴 **补丁脚本把插入点插错了，函数被劈成两半**：用「字符串 replace」把新端点插到
+   `remove_trade` 函数体中间（`daily_pnl.invalidate` 之前），缩进层级一变，`remove_trade`
+   **提前 `return None`**。**是 `trade_evidence_test.py` 逮到的**（`remove_trade` 返回 `None` → TypeError）。
+   → 插端点必须以「**下一个顶层 def / @app 路由**」为锚点，别拿函数体中间的行当锚点。
+② 🔴 **`split()` 把分隔符本身吃掉了**：`ANCHOR.split('@app.delete("/api/holdings/{code}")\n')`
+   的分隔符在**末尾** → `tail` 是空串 → 拼接时那行装饰器**整个消失** → 清账端点
+   `@app.delete("/api/holdings/{code}")` 从 API 里凭空不见了（`def remove_holding` 还在，成了没人调用的孤儿）。
+   → 拆分后要**显式把分隔符拼回去**。
+③ 🔴 **部署基底要用「线上那份」而不是「仓库 HEAD 那份」**：线上 `app.py` 与 HEAD 差一段 docstring
+   （上一轮部署的是新版、提交的却是旧版）。本轮改成**拿线上那份打补丁** → git 与生产**逐字一致**。
+④ 🔴 **`wx_media_test.py` 有一条过期断言**：断言话术含「视觉模型读出图片内容」，但上一轮话术
+   已改成「他发来的截图系统会自动读出内容附在你上下文里」→ 断言比实现旧，一直红。
+   **改断言，不改实现**（新说法才是真的）。
+⑤ **MCP 测试的注册集断言长期没跟**：上一轮加了 `trade_add/trade_delete` 却没同步 `expect`，
+   断言还写着「恰好 17 个工具」→ 一直红。本轮改成 21，并把「无任何写操作」的静态断言换成
+   「**只有被裁决放开的工具能写**」（AST 级：按函数归属判定写动词白名单）。
+
+**验证**：
+- 离线：`trade_amend_test.py` **75/75**（AST 抽真实端点 + 迷你假表；假表的 UPDATE 按
+  「占位符顺序 = 列」真赋值，不喂答案）；`mcp/trading_mcp_test.py` **84/84**；
+  `trade_evidence_test.py` 54/54、`wx_media_test.py` 49/49、`mcp/trade_recorder_test.py` 36/36、
+  `trade_evidence_render_test.js` 10/10。
+- 真机（101，镜像 `stock-advisor:1.0.17`）：
+  - `PATCH /api/trades/386 {"trade_date":"13:06:05"}` → 200，库里时刻真的变成 `13:06:05`，
+    **截图存证 `t1797151895-14b83323.jpg` 原样还在**（这正是「改」比「删了重记」强的地方）；
+  - 再 `PATCH` 回 `13:05:25` → 200，**数据与改前逐字一致**（自检不污染台账）；
+  - 失败路径全部如实报错：价=0 → 400「价格必须大于 0」；同值 → 400「这些值跟原来一样，没有要改的东西」；
+    不存在的 id → 404；方向乱写 → 400；改成 99999 股 → 400「改完账本不合法：卖出 99999 股超过当前持股 20 股」；
+    **试图改代码 → 被直接忽略**（`TradeAmendIn` 里压根没有 `code` 字段）；
+  - 留痕 `data/trade_amends.jsonl` 真落盘（宿主机 `/opt/stock-advisor-data/`），含 before/after/摘要/理由/来源/时间戳；
+  - **MCP 工具层**（容器内 nanobot venv 真 import）：注册 **21** 个工具（含 `trade_amend`/`trade_list`），
+    `trade_list` 返回真实流水、`trade_amend` 改→改回成功、方向乱写**本地就拒、不发请求**。
+
+**101 部署提示**：新增 `trade_amend.py`；改 `app.py` / `mcp/trading_mcp.py` / `wx_chat.py`；
+叠层镜像 `stock-advisor:1.0.17`（FROM **1.0.16 运行镜像**，只 COPY 4 个文件）；
+**无新表无新列**（`sa_trades` 未动），DDL 无变更；留痕文件落在数据卷里，不用迁移。

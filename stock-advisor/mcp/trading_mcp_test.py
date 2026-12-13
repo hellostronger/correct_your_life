@@ -72,6 +72,14 @@ class _FakeRequests(types.ModuleType):
     def post(url, json=None, timeout=None, proxies=None):
         return _FakeRequests._record("post", url, body=json, timeout=timeout, proxies=proxies)
 
+    @staticmethod
+    def delete(url, timeout=None, proxies=None):
+        return _FakeRequests._record("delete", url, timeout=timeout, proxies=proxies)
+
+    @staticmethod
+    def patch(url, json=None, timeout=None, proxies=None):
+        return _FakeRequests._record("patch", url, body=json, timeout=timeout, proxies=proxies)
+
 
 _fake_requests = _FakeRequests("requests")
 _utils = types.ModuleType("requests.utils")
@@ -115,9 +123,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           "trade_summary", "paper_status",
           # 2026-12-09：选股/行业/评审（微信里问"买什么"必须有工具可用）
           "sector_rank", "stock_screen", "stock_candidates", "trade_review",
-          "inst_signals", "market_context"}
+          "inst_signals", "market_context",
+          # 2026-12-13：机器人自己记账 + 矫正（写操作，都由用户裁决放开）
+          "trade_add", "trade_delete", "trade_amend", "trade_list"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 17 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 21 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -170,26 +180,45 @@ ck(m is not None and int(m.group(1)) > TM._MAX_CHARS and "截断" in out,
 src = (BASE / "trading_mcp.py").read_text(encoding="utf-8-sig")
 tree = ast.parse(src)
 
-write_attrs = set()
 app_imports = set()
 for node in ast.walk(tree):
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr in {"delete", "put", "patch", "request"}:
-            write_attrs.add(node.func.attr)
     if isinstance(node, (ast.Import, ast.ImportFrom)):
         names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
         app_imports |= {n for n in names if n == "app" or n.startswith("app.")}
 
-ck(not write_attrs, f"无 delete/put/patch/request 调用，实际 {write_attrs or '无'}")
 ck(not app_imports, f"不 import app，实际 {app_imports or '无'}")
 
-post_sites = [n for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_post"]
-ck(len(post_sites) == 1, f"全文件只有 1 处 _post 调用点（watchlist_add），实际 {len(post_sites)}")
+# 写动词必须**只**出现在被用户裁决放开的那几个工具里（AST 级：按函数归属判定）
+WRITE_BY_FN = {"watchlist_add": {"post"}, "trade_add": {"post"},
+               "trade_delete": {"delete"}, "trade_amend": {"patch"}}
+NAME2VERB = {"_post": "post", "_patch": "patch", "_delete": "delete"}
+fn_of = {}
+for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+    verbs = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                    "delete", "put", "patch", "post", "request"}:
+                verbs.add(node.func.attr)
+            elif isinstance(node.func, ast.Name) and node.func.id in NAME2VERB:
+                verbs.add(NAME2VERB[node.func.id])
+    fn_of[fn.name] = verbs
+offenders = {n: sorted(v) for n, v in fn_of.items()
+             if v and not n.startswith("_") and n not in WRITE_BY_FN}
+ck(not offenders, f"只有被裁决放开的工具能写，实际越权 {offenders or '无'}")
+for fn, allowed in WRITE_BY_FN.items():
+    ck(fn in fn_of, f"{fn} 工具存在")
+    ck(fn_of.get(fn, set()) <= allowed,
+       f"{fn} 只用允许的写动词 {sorted(allowed)}，实际 {sorted(fn_of.get(fn, set()))}")
+all_verbs = set().union(*fn_of.values())
+ck("put" not in all_verbs, "没有 put 写操作")
+ck("request" not in all_verbs, "没有裸 requests.request 写操作")
 
 mod_doc = ast.get_docstring(tree) or ""
-ck("唯一写操作" in mod_doc and "watchlist_add" in mod_doc, "模块头声明唯一写操作")
+ck("写操作只有这几处" in mod_doc and "watchlist_add" in mod_doc and "trade_amend" in mod_doc,
+   "模块头如实声明写操作清单")
 ck("不下单" in mod_doc and "不 import app" in mod_doc, "红线其余部分保持")
+ck("仍然不下单" in mod_doc, "模块头明说仍然不下单")
 
 tool_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "watchlist_add")
 tool_doc = ast.get_docstring(tool_fn) or ""
@@ -309,6 +338,97 @@ _FakeRequests.calls.clear()
 _FakeRequests.queue = [ConnectionError("refused")]
 out = json.loads(TM.sector_rank(24))
 ck("error" in out and "板块数据取不到" in out["error"], "sector_rank 失败给 JSON 错误")
+
+# ---------------- 7. 记账 / 矫正 / 查流水（2026-12-13） ----------------
+print("7. 记账与矫正")
+
+# 7.1 trade_add：查重命中 → skipped，不重复记
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [
+    _FakeResp(payload=[{"id": 386, "code": "00100", "trade_date": "2026-12-11 13:05:25",
+                        "side": "sell", "shares": 20, "price": 215.0}]),
+]
+out = json.loads(TM.trade_add("00100", "sell", 20, 215.0, "2026-12-11", "微信发图录入"))
+ck(out.get("skipped") is True, "trade_add 查重命中 → skipped（别重复记）")
+ck(out.get("id") == 386, "trade_add skipped 带回已有那笔的 id")
+ck(len(_FakeRequests.calls) == 1, "查重只发一次 GET")
+
+# 7.2 trade_add：正常记账 → 返回 id
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [
+    _FakeResp(payload=[]),
+    _FakeResp(payload={"ok": True, "id": 387}),
+]
+out = json.loads(TM.trade_add("00100", "卖出", 20, 215.0, "2026-12-11", "微信发图录入"))
+ck(out.get("ok") is True and out.get("id") == 387, "trade_add 记账成功返回 id")
+ck(_FakeRequests.calls[0]["kind"] == "get", "先查重再写")
+ck(_FakeRequests.calls[1]["kind"] == "post" and _FakeRequests.calls[1]["url"].endswith("/api/trades"),
+   "再 POST /api/trades")
+ck(_FakeRequests.calls[1]["body"]["side"] == "sell", "中文「卖出」归一成 sell")
+ck(_FakeRequests.calls[1]["body"]["code"] == "00100", "代码归一后传上去")
+
+# 7.3 trade_delete
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"ok": True, "removed": 385})
+out = json.loads(TM.trade_delete(385))
+ck(_FakeRequests.calls[0]["kind"] == "delete", "trade_delete 走 DELETE")
+ck(_FakeRequests.calls[0]["url"].endswith("/api/trades/385"), "DELETE /api/trades/{id}")
+ck(out.get("removed") == 385, "trade_delete 带回删除结果")
+
+# 7.4 trade_amend：改成交时刻（只给时刻，日期沿用原记录）
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={
+    "ok": True, "id": 386,
+    "summary": "成交时刻：2026-12-11 13:05:25 → 2026-12-11 13:07:00",
+    "before": {"trade_date": "2026-12-11 13:05:25"},
+    "after": {"trade_date": "2026-12-11 13:07:00"},
+    "img_name": "t1797151895-14b83323.jpg"})
+out = json.loads(TM.trade_amend(386, trade_date="13:07:00", reason="截图看错分钟"))
+ck(out.get("ok") is True, "trade_amend 成功")
+c = _FakeRequests.calls[0]
+ck(c["kind"] == "patch" and c["url"] == "http://127.0.0.1:8686/api/trades/386",
+   "trade_amend PATCH /api/trades/{id}")
+ck(c["body"]["trade_date"] == "13:07:00", "只把时刻传上去（日期沿用原记录）")
+ck(c["body"]["reason"] == "截图看错分钟", "带改的理由")
+ck("code" not in c["body"], "**不传 code**（代码不可改）")
+ck(c["proxies"] == {"http": None, "https": None}, "本地直连不走系统代理")
+ck(out.get("evidence_kept") is True, "截图存证还在（改，不是删了重记）")
+
+# 7.5 trade_amend：方向非法 / 什么都没给 → 本地就拒，不发请求
+_FakeRequests.calls.clear()
+out = json.loads(TM.trade_amend(386, side="乱写"))
+ck("error" in out and len(_FakeRequests.calls) == 0, "方向非法本地就拒，不发请求")
+_FakeRequests.calls.clear()
+out = json.loads(TM.trade_amend(386))
+ck("error" in out and len(_FakeRequests.calls) == 0, "没说要改什么 → 本地就拒")
+
+# 7.6 trade_amend：后端 400 原因原文透传（不编造）
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(status_code=400, payload={
+    "detail": "改完账本不合法：卖出 200 股超过当前持股 100 股（2026-12-11 那笔）"})
+out = json.loads(TM.trade_amend(386, shares=200))
+ck("改完账本不合法" in out.get("error", ""), "400 detail 原文透传")
+ck(out.get("trade_id") == 386, "错误带回 id")
+
+# 7.7 trade_list：查最近几笔（找要改的那笔 id）
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload=[
+    {"id": 386, "code": "00100", "side": "sell", "shares": 20, "price": 215.0,
+     "trade_date": "2026-12-11 13:05:25", "note": "微信发图录入", "img_name": "x.jpg"},
+])
+out = json.loads(TM.trade_list("00100", 5))
+ck(len(_FakeRequests.calls) == 1 and "/api/trades?" in _FakeRequests.calls[0]["url"],
+   "trade_list 打 /api/trades")
+ck("code=00100" in _FakeRequests.calls[0]["url"], "trade_list 带代码过滤")
+ck(out[0]["id"] == 386 and out[0]["has_evidence"] is True, "trade_list 带 id 与存证标记")
+ck("note" in out[0] and "img_name" not in out[0], "trade_list 精简字段（不泄露文件名）")
+
+# 7.8 trade_list：默认不传代码 → 查全部
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload=[])
+out = json.loads(TM.trade_list())
+ck("code=" not in _FakeRequests.calls[0]["url"], "trade_list 不传代码就不加过滤")
+ck(out == [], "trade_list 空结果给空数组")
 
 _FakeRequests.queue = []
 print()

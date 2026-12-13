@@ -82,6 +82,7 @@ import project_api
 import skill_api
 import trade_snapshot
 import trade_evidence
+import trade_amend
 
 import demands
 import broker_cash
@@ -3045,10 +3046,13 @@ def trade_evidence_upload(body: EvidenceUploadIn):
 
 @app.post("/api/trades/evidence/adopt")
 def trade_evidence_adopt(body: EvidenceRefIn):
-    """把已经上传过的图片（聊天附件）复制一份进存证目录。
+    """把已经上传过的图片复制一份进存证目录。
 
-    聊天附件是一次性的、随时可能被清理；交易存证要长期跟着交易行，
-    所以复制一份而不是直接引用。
+    聊天附件（chat_uploads）和微信入站原件（wx_media）都是临时的、随时可能被清理；
+    交易存证要长期跟着交易行，所以复制一份而不是直接引用。
+
+    source=chat（默认）取聊天附件；source=wx 取微信入站图片
+    （2026-12-13：微信发图记账时，bot 把用户发来那张截图顺手挂成存证）。
     """
     src = None
     if (body.source or "chat").strip().lower() == "wx":
@@ -3190,6 +3194,109 @@ def remove_trade(trade_id: int):
         trade_evidence.delete_image(row[0])
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": trade_id}
+
+
+# ---------------- 交易记录「矫正」（2026-12-13 用户「除了记账，还要包含矫正」） ----------------
+# agent 从截图/口述里读数字必然有偏差（最常见的是成交时刻差几十秒），已经落库之后
+# 必须能**改**，而不是「删了重记」：删了会丢掉这笔挂着的成交截图存证、打乱已经
+# 报给用户的 id、丢掉原始时点。
+# 规则本体在 trade_amend.py（纯逻辑、不 import app、可离线单测）；
+# 这里只做「取行 → 校验 → 回放账本 → 写库 → 留痕」这层接线。
+
+class TradeAmendIn(BaseModel):
+    trade_date: str = Field(default="",
+        description="新的成交时刻 YYYY-MM-DD[ HH:MM[:SS]]；也可只给时刻或只给日期（缺的那半沿用原记录）")
+    delta_seconds: int = Field(default=0, description="相对原时刻偏移的秒数（与 trade_date 二选一）")
+    price: float | None = Field(default=None, description="新成交价（不改就别传）")
+    shares: int | None = Field(default=None, description="新股数（不改就别传）")
+    side: str | None = Field(default=None, description="新方向 buy / sell（不改就别传）")
+    note: str | None = Field(default=None, description="新备注（不改就别传）")
+    reason: str = Field(default="", max_length=255, description="改的理由（写进留痕）")
+    source: str = Field(default="api", max_length=40, description="来源标记：api / wx / agent")
+
+
+@app.patch("/api/trades/{trade_id}")
+def amend_trade(trade_id: int, body: TradeAmendIn):
+    """矫正已记的那一笔（改成交时刻 / 价 / 股数 / 方向 / 备注）。
+
+    三道闸门（缺一不可）：
+      1. 合法性 + **必须真的改到东西**（trade_amend.normalize_patch）；
+      2. 改完**重放账本**：卖出不能超过持股（与 add_trade 同一把尺子）；
+      3. 改完不能和该股另一笔撞成重复（同日 + 同向 + 同股数 + 同价）。
+
+    **股票代码不可改**：把一笔成交搬到另一只票等于两笔不同的成交语义，
+    代码错了只能删了重记（截图原件仍在 data/wx_media/，可重新 adopt 挂存证）。
+
+    截图存证（img_name）**不动** —— 这正是「改」比「删了重记」强的地方。
+    每次修改都留痕 data/trade_amends.jsonl（append-only，不建表）。
+    """
+    with LOCK:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id, code, trade_date, side, shares, price, note, img_name "
+                        "FROM sa_trades WHERE id = %s", (trade_id,))
+            row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        before = {"id": int(row[0]), "code": str(row[1]),
+                  "trade_date": trade_amend.ts_str(row[2]),
+                  "side": str(row[3] or ""), "shares": int(row[4] or 0),
+                  "price": float(row[5] or 0), "note": str(row[6] or ""),
+                  "img_name": str(row[7] or "")}
+        changes, err = trade_amend.normalize_patch(before, body.model_dump())
+        if err:
+            raise HTTPException(400, err)
+
+        # 闸门②：改完重放账本（卖出不能超过持股）—— 与记账同一把尺子
+        code = before["code"]
+        existing = _query_trades(code)
+        replay = []
+        for t in existing:
+            t2 = dict(t)
+            if int(t2.get("id") or 0) == trade_id:
+                t2.update(changes)
+            replay.append(t2)
+        try:
+            calc_position(replay)
+        except ValueError as exc:
+            raise HTTPException(400, f"改完账本不合法：{exc}")
+
+        # 闸门③：不能和该股另一笔撞成重复
+        target = {"code": code,
+                  "day": (changes.get("trade_date") or before["trade_date"])[:10],
+                  "side": changes.get("side") or before["side"],
+                  "shares": changes.get("shares", before["shares"]),
+                  "price": changes.get("price", before["price"])}
+        dup = trade_amend.find_duplicate(existing, trade_id, target)
+        if dup:
+            raise HTTPException(409, f"改完会和 #{dup.get('id')} 那笔撞成重复"
+                                      f"（同日同向同股数同价），先处理掉那一笔")
+
+        sets = []
+        params = []
+        for k in ("trade_date", "price", "shares", "side", "note"):
+            if k in changes:
+                sets.append(f"{k} = %s")
+                params.append(changes[k])
+        params.append(trade_id)
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE sa_trades SET " + ", ".join(sets) + " WHERE id = %s", params)
+
+        after = dict(before)
+        after.update(changes)
+        summary = trade_amend.describe_changes(before, changes)
+        trade_amend.append_audit({
+            "trade_id": trade_id, "code": code,
+            "before": {k: before[k] for k in ("trade_date", "price", "shares", "side", "note", "img_name")},
+            "after": {k: after[k] for k in ("trade_date", "price", "shares", "side", "note", "img_name")},
+            "changes": changes, "summary": summary,
+            "reason": (body.reason or "").strip(),
+            "source": (body.source or "api").strip(),
+        })
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
+    return {"ok": True, "id": trade_id, "code": code, "changes": changes,
+            "summary": summary, "before": before, "after": after,
+            "img_name": before["img_name"],
+            "img_url": (f"/api/trades/evidence/{before['img_name']}" if before["img_name"] else "")}
 
 
 @app.delete("/api/holdings/{code}")

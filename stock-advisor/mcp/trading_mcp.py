@@ -1,9 +1,12 @@
 """trading MCP server（stdio）—— nanobot 对话 agent 的交易查询工具。
 
-红线：只读为主。写操作有两处，都由用户裁决放开：
+红线：只读为主。写操作只有这几处，都由用户裁决放开：
   - watchlist_add  写 sa_watchlist 自选表（2026-11-21 放开）
   - trade_add      写 sa_trades 实盘流水（2026-12-13 用户裁决「机器人就是要实现记账」）
   - trade_delete   删 sa_trades 的一行（撤销刚记错的那笔）
+  - trade_amend    **改** sa_trades 已有那一行（2026-12-13 用户裁决「除了记账还要
+                   包含矫正」：agent 从截图读出的成交时刻常差几十秒，要能**改**，
+                   而不是删了重记 —— 删了会把这笔挂着的截图存证一起删掉）
   **仍然不下单**（不碰券商）、不改配置、不 import app，其余工具全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
@@ -66,6 +69,13 @@ def _get(path: str, timeout: float | None = None) -> dict | list:
 def _post(path: str, payload: dict) -> dict | list:
     r = requests.post(SA_BASE + path, json=payload, timeout=_TIMEOUT,
                       proxies={"http": None, "https": None})
+    r.raise_for_status()
+    return r.json()
+
+
+def _patch(path: str, payload: dict) -> dict | list:
+    r = requests.patch(SA_BASE + path, json=payload, timeout=_TIMEOUT,
+                       proxies={"http": None, "https": None})
     r.raise_for_status()
     return r.json()
 
@@ -295,6 +305,110 @@ def trade_delete(trade_id: int) -> str:
         return json.dumps({"ok": False, "error": "撤销失败：%s" % exc},
                           ensure_ascii=False)
     return _cap(data)
+
+
+@mcp.tool()
+def trade_list(code: str = "", limit: int = 20) -> str:
+    """查最近的实盘交易流水（只读），用来找到要**矫正**或撤销的那一笔 id。
+
+    code 可留空（留空=所有股票）；limit 默认 20 笔，最多 200。
+    按成交时间**新→旧**排。返回每笔的 id / 代码 / 方向 / 股数 / 价 / 成交时刻 /
+    备注 / 有没有挂截图存证。
+    **要改哪一笔，先查 id**，别凭印象填 trade_id。
+    """
+    try:
+        q = "/api/trades?limit=%d" % max(1, min(int(limit or 20), 200))
+        if str(code or "").strip():
+            q += "&code=" + str(code).strip()
+        data = _get(q)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "查交易流水失败：%s" % exc}, ensure_ascii=False)
+    rows = data.get("items") if isinstance(data, dict) else data
+    out = []
+    for r in (rows or []):
+        if not isinstance(r, dict):
+            continue
+        out.append({"id": r.get("id"), "code": r.get("code"),
+                    "side": r.get("side"), "shares": r.get("shares"),
+                    "price": r.get("price"), "trade_date": r.get("trade_date"),
+                    "note": (r.get("note") or "")[:60],
+                    "has_evidence": bool(r.get("img_name"))})
+    return _cap(out)
+
+
+@mcp.tool()
+def trade_amend(trade_id: int, trade_date: str = "", delta_seconds: int = 0,
+                price: float = None, shares: int = None, side: str = None,
+                note: str = None, reason: str = "") -> str:
+    """**矫正**已经记下的那一笔（改成交时刻/价/股数/方向/备注）——改，不是删了重记。
+
+    什么时候用：他说「时间记错了，应该是 13:05:25」「价看错了，是 215.3 不是 215」
+    「股数是 30 不是 20」「方向记反了」。
+    **不要用 trade_delete 撤了再记**：删了会把这笔挂着的成交截图存证一起删掉，
+    还会打乱已经报给他的 id。trade_amend 只改字段，**截图存证原样保留**。
+
+    trade_id = 要改的那笔 id（刚记完的话就在你上一条 trade_add 的返回里；
+    记不清就用 trade_list 按代码查最近几笔，别凭印象填）。
+    trade_date = 新的成交时刻，四种写法都行：
+        "2026-12-11 13:05:25"（整串）／"2026-12-11"（只换日期，时刻沿用原来的）
+        ／"13:05:25"（只换时刻，日期沿用原来的）／"13:05"（同上）。
+    delta_seconds = 相对原时刻偏移的秒数（正=往后，负=往前；与 trade_date 二选一）。
+    price / shares / side / note = 要改的字段，**不改就别传**。
+    reason = 改的理由（会写进留痕 data/trade_amends.jsonl）。
+
+    系统替你把关：改完账本不合法（比如改成卖出但没那么多持股）、或和另一笔撞成
+    重复（同日同向同股数同价）→ **改不动**，会把原因如实返回 —— 这时候别硬改、
+    别自己编，把原因念给用户听。
+    改完返回「原来 → 现在」的对照和一句中文摘要，念给用户确认。
+    """
+    payload = {}
+    if trade_date:
+        payload["trade_date"] = str(trade_date).strip()
+    if delta_seconds:
+        payload["delta_seconds"] = int(delta_seconds)
+    if price is not None:
+        payload["price"] = float(price)
+    if shares is not None:
+        payload["shares"] = int(shares)
+    if side:
+        sd = trade_recorder.norm_side(side)
+        if not sd:
+            return json.dumps({"ok": False,
+                               "error": "方向不对：buy（买入）或 sell（卖出）"},
+                              ensure_ascii=False)
+        payload["side"] = sd
+    if note is not None:
+        payload["note"] = str(note)
+    if reason:
+        payload["reason"] = str(reason).strip()
+    payload["source"] = "agent"
+    if not any(k in payload for k in ("trade_date", "delta_seconds", "price",
+                                      "shares", "side", "note")):
+        return json.dumps({"ok": False,
+                           "error": "没说要改什么：trade_date / delta_seconds / price / "
+                                    "shares / side / note 至少给一个"},
+                          ensure_ascii=False)
+    try:
+        data = _patch("/api/trades/%d" % int(trade_id), payload)
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(exc.response, "status_code", "?")),
+                           "trade_id": trade_id},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "矫正失败：%s" % exc,
+                           "trade_id": trade_id}, ensure_ascii=False)
+    return _cap({"ok": True, "trade_id": trade_id,
+                 "summary": data.get("summary") if isinstance(data, dict) else None,
+                 "before": data.get("before") if isinstance(data, dict) else None,
+                 "after": data.get("after") if isinstance(data, dict) else None,
+                 "evidence_kept": bool(data.get("img_name")) if isinstance(data, dict) else False})
 
 
 # ---------------- 数据查询类工具（全部只读 GET 8686） ----------------
