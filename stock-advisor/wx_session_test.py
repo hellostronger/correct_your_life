@@ -186,6 +186,59 @@ ck(wx_chat.agent_fail_code() == "empty", "空内容 → 短码 empty")
 ck(wx_chat.get_status().get("last_error_code") in wx_chat._FAIL_CODES,
    "状态页也带上了短码（last_error_code）")
 
+# B3. 会话轮换 / 上下文压缩（2026-12-13，MiniMax Code compaction 等效）
+print("B3. 会话轮换 / 上下文压缩")
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+sid, payload = wx_chat._session_rotate("今天的问题", "web:test")
+ck(sid == "web:test" and payload == "今天的问题", "未到阈值：不轮换、原样发")
+for i in range(6):
+    wx_chat._session_remember("web:test", "问%d" % i, "答%d" % i)
+sid, payload = wx_chat._session_rotate("新问题", "web:test")
+ck(sid == "web:test~1", "用满 6 轮后轮换到新 session")
+ck("已压缩" in payload and "新问题" in payload, "轮换时带压缩摘要且不丢本轮问题")
+ck("问4" in payload and "答5" in payload, "摘要里带最近两轮")
+ck("问0" not in payload, "更早的轮次不再带（那些数据让模型自己用工具重查）")
+ck(wx_chat._SESSION_TURNS["web:test"] == 6, "轮数被记账")
+
+# B3-b. usage anchor：真实 prompt token 超阈值也要轮换（不等轮数用满）
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+wx_chat._session_remember("web:tok", "问A", "答A")
+_orig_usage = wx_chat._state.get("last_usage")
+wx_chat._state["last_usage"] = {"prompt_tokens": 120000, "total_tokens": 121000}
+try:
+    sid, payload = wx_chat._session_rotate("新问题", "web:tok",
+                                          {"session_compact_tokens": 60000})
+    ck(sid == "web:tok~1", "prompt token 超阈值：立刻轮换（不等轮数用满）")
+    ck("120000 token" in payload, "摘要里写明是 token 超阈值触发的")
+    sid2, payload2 = wx_chat._session_rotate("新问题", "web:tok",
+                                             {"session_compact_tokens": 60000})
+    ck(sid2 == "web:tok~1", "同一代内继续用轮换后的 session（不会每次都换新）")
+    wx_chat._state["last_usage"] = {"prompt_tokens": 1000, "total_tokens": 2000}
+    sid3, _ = wx_chat._session_rotate("新问题", "web:tok",
+                                      {"session_compact_tokens": 60000})
+    ck(sid3 == "web:tok", "token 回落：不再强制轮换")
+finally:
+    if _orig_usage is None:
+        wx_chat._state.pop("last_usage", None)
+    else:
+        wx_chat._state["last_usage"] = _orig_usage
+
+# B3-c. 失败也计轮（请求超时不代表 nanobot 没存下这轮）
+wx_chat._SESSION_TURNS.clear()
+wx_chat._session_remember("web:fail", "问X", None)
+ck(wx_chat._SESSION_TURNS["web:fail"] == 1, "失败也计轮")
+ck(not wx_chat._SESSION_CARRY.get("web:fail"), "失败不进摘要（没有可带的答案）")
+
+# B3-d. conf 覆盖轮数阈值
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+for i in range(3):
+    wx_chat._session_remember("web:cfg", "问%d" % i, "答%d" % i)
+sid, _ = wx_chat._session_rotate("q", "web:cfg", {"session_turns_max": 3})
+ck(sid == "web:cfg~1", "conf 可覆盖轮数阈值（3 轮就轮换）")
+
 wx_chat._agent_model = _orig_agent_model
 
 # build_reply：agent 不可用 + 单轮 LLM 也失败 → 干净文案，不带内部报错

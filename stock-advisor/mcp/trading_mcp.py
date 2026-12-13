@@ -176,6 +176,59 @@ def position_size(
     return _cap(result)
 
 
+# ---------------- 工具结果瘦身（MiniMax Code 的 ToolResultArchiver 等效物） ----------------
+# 实测：/api/holdings 返回 **55,668 字节**（57 行 × ~1.3KB，每行塞了整块 quote 明细），
+# 原样进上下文 ≈ 18.5k token；/api/watchlist?with_quotes=1 29,538 字节 ≈ 9.8k。
+# 工具结果**每轮都重发**（nanobot 把整段历史带上），一次多轮的工具循环就能把
+# prompt 顶到 12 万 token → 越聊越慢、越聊越贵，最后撞 agent_timeout。
+# MiniMax Code 的做法是：工具输出过大就归档/裁剪，只留模型真正要用的字段。
+# 这里按工具做**字段级瘦身**（只动给模型看的那一份，网页持仓页不受影响）。
+_POS_KEEP = ("code", "name", "net_shares", "avg_cost", "price", "currency",
+             "market_value", "pnl", "pnl_pct", "market_value_cny", "pnl_cny",
+             "breakeven_price", "recover_pct")
+
+
+def _slim_positions(data):
+    """持仓瘦身：每行只留模型真会引用的十几个字段 + 一个总计。"""
+    rows_in = data if isinstance(data, list) else (data.get("rows") or [])
+    rows = []
+    mv_cny = pnl_cny = 0.0
+    for r in rows_in:
+        if not isinstance(r, dict):
+            continue
+        row = {k: r.get(k) for k in _POS_KEEP}
+        q = r.get("quote") or {}
+        if isinstance(q, dict):
+            row["change_pct"] = q.get("change_pct")
+        rows.append(row)
+        v = row.get("market_value_cny")
+        if isinstance(v, (int, float)):
+            mv_cny += v
+        v = row.get("pnl_cny")
+        if isinstance(v, (int, float)):
+            pnl_cny += v
+    return {"summary": {"count": len(rows),
+                        "market_value_cny": round(mv_cny, 2),
+                        "pnl_cny": round(pnl_cny, 2)},
+            "rows": rows,
+            "note": "字段已精简（不含逐笔盈亏/策略明细）；要明细用网页持仓页。"}
+
+
+def _slim_watchlist(data):
+    """自选瘦身：每行只留 代码/名称/现价/涨跌幅（原来每行还带整块 quote）。"""
+    rows_in = (data if isinstance(data, list)
+               else (data.get("items") or data.get("rows") or []))
+    rows = []
+    for r in rows_in:
+        if not isinstance(r, dict):
+            continue
+        q = r.get("quote") or {}
+        rows.append({"code": r.get("code"), "name": r.get("name"),
+                     "price": q.get("price") if isinstance(q, dict) else r.get("price"),
+                     "change_pct": q.get("change_pct") if isinstance(q, dict) else None})
+    return {"count": len(rows), "rows": rows}
+
+
 @mcp.tool()
 def stock_positions() -> str:
     """查询真实持仓（只读）：代码/名称/股数/成本/现价/盈亏。用于回答「我亏得最多的是哪只」
@@ -185,7 +238,7 @@ def stock_positions() -> str:
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)
-    return _cap(data)
+    return _cap(_slim_positions(data))
 
 
 @mcp.tool()
@@ -219,7 +272,7 @@ def stock_watchlist() -> str:
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
                           ensure_ascii=False)
-    return _cap(data)
+    return _cap(_slim_watchlist(data))
 
 
 @mcp.tool()

@@ -494,6 +494,55 @@ TM.stock_positions()
 ck(len(_FakeRequests.calls) == 2, "TTL 过了就重新取")
 TM._CACHE_TTL["stock_positions"] = 15
 
+# ---------------- 9. 工具结果瘦身（2026-12-13，MiniMax Code archiver 等效） ----------------
+print("9. 工具结果瘦身")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+# 载荷按**真实 /api/holdings 单行量级**造（约 1KB/行），
+# 否则比例断言会被「小样本」骗过去（早期版本只造了 568B，瘦身后 400B，比例 0.70）。
+_RAW_POS = [
+    {"code": "00100", "name": "MINIMAX-W", "net_shares": 20, "avg_cost": 25.0,
+     "price": 22.46, "currency": "HKD", "market_value": 449.2, "pnl": -50.8,
+     "pnl_pct": -10.16, "market_value_cny": 410.0, "pnl_cny": -46.4,
+     "breakeven_price": 27.0, "recover_pct": 20.2,
+     "quote": {"code": "00100", "name": "MINIMAX-W", "price": 22.46,
+               "change_pct": -3.52, "prev_close": 23.28, "open": 23.1,
+               "high": 23.6, "low": 22.1, "volume": 100, "amount": 7e9,
+               "turnover": 0.8, "pe": 30.1, "pb": 4.2,
+               "market_cap": 900, "float_cap": 500, "eps": 0.75,
+               "week52_high": 28.0, "week52_low": 15.2,
+               "quote_time": "2026-12-11 16:00:00",
+               "source": "tencent", "intraday": [{"t": "09:30", "p": 23.0}] * 8},
+     "position_strategies": [{"ladder": i, "price": 20.0 + i,
+                              "shares": 100 * i, "note": "第%d档加仓" % i}
+                             for i in range(1, 6)],
+     "advice": "很长的建议" * 60}]
+_FakeRequests.queue = [_FakeResp(payload=_RAW_POS)]
+out = json.loads(TM.stock_positions())
+ck("summary" in out and out["summary"]["count"] == 1, "持仓瘦身：带 summary 总计")
+ck(out["rows"][0]["code"] == "00100" and out["rows"][0]["change_pct"] == -3.52,
+   "持仓瘦身：保留代码与涨跌幅")
+ck("quote" not in out["rows"][0], "持仓瘦身：整块 quote 明细已剔除")
+ck("advice" not in out["rows"][0] and "position_strategies" not in out["rows"][0],
+   "持仓瘦身：建议/策略明细已剔除")
+# 体积断言用**相对口径**（瘦身 vs 原始载荷），不写死绝对字符数：
+# 绝对阈值随字段增减漂移，只有「瘦身后明显更小」才是这个工具该守住的性质。
+_raw_len = len(json.dumps(_RAW_POS, ensure_ascii=False))
+_slim_len = len(json.dumps(out, ensure_ascii=False))
+ck(_slim_len < _raw_len * 0.6,
+   f"持仓瘦身：体积明显变小（{_slim_len} < {_raw_len}*0.6）")
+
+TM._CACHE.clear()
+_FakeRequests.queue = [_FakeResp(payload=[
+    {"code": "600519", "name": "贵州茅台", "note": "x", "keywords": "y",
+     "added_at": "2026-09-05", "volume": 1,
+     "quote": {"price": 1542.0, "change_pct": 1.08, "volume": 1, "pe": 23.4,
+               "amount": 7e9, "market_cap": 19276.26}}])]
+out = json.loads(TM.stock_watchlist())
+ck(out["count"] == 1 and out["rows"][0]["price"] == 1542.0, "自选瘦身：保留现价")
+ck("quote" not in out["rows"][0], "自选瘦身：整块 quote 已剔除")
+
 _FakeRequests.queue = []
 print()
 print(f"trading_mcp_test: {N}/{N} 全过")

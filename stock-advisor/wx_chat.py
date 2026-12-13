@@ -47,6 +47,11 @@ DEFAULT_CHAT_CONF = {
     # 单轮 LLM（2026-11-16 评测 A02/C01/C05/C09 全是这个根因）。
     "agent_timeout": 420,
     "history_turns": 6,     # 带最近几轮历史进上下文（仅回退路径用；agent 自己存历史）
+    # 会话轮换 / 上下文压缩（MiniMax Code compaction 等效物）：
+    # 一个 nanobot session 带满 session_turns_max 轮，或真实 prompt token
+    # 超过 session_compact_tokens，就换一个新 session 并带一段压缩摘要。
+    "session_turns_max": 6,
+    "session_compact_tokens": 60000,
     "merge_seconds": 60,    # 同一用户 N 秒内的消息合并成一次调用
     "max_chars": 2000,      # 单条入站字数上限（超了截断，防超长拖垮上下文）
     "max_reply_chars": 1200,
@@ -514,6 +519,18 @@ def _agent_request(text: str, session_id: str, conf: dict,
             total_tokens = int(usage.get("total_tokens") or 0)
         except (TypeError, ValueError):
             total_tokens = 0
+        # 2026-12-13：把 usage 记下来（MiniMax Code 的 usage anchor 思路）：
+        # 本地估算与 provider 的真实计数可能有差异，锚点只能来自真实 usage。
+        # 有了它才能判断「这个会话是不是该压缩/轮换了」。
+        try:
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        except (TypeError, ValueError):
+            prompt_tokens = 0
+        with _state_lock:
+            _state["last_usage"] = {"prompt_tokens": prompt_tokens,
+                                    "total_tokens": total_tokens}
+        print("[wx-chat] agent usage: prompt=%d completion=%d"
+              % (prompt_tokens, max(0, total_tokens - prompt_tokens)), flush=True)
     except Exception as exc:
         _set_fail("badjson", f"agent 响应解析失败: {type(exc).__name__}: {exc}")
         print(f"[wx-chat] agent 响应解析失败: {type(exc).__name__}: {exc}", flush=True)
@@ -532,6 +549,73 @@ def _agent_request(text: str, session_id: str, conf: dict,
         print(f"[wx-chat] {msg}", flush=True)
         return None, False
     return out, False
+
+
+# ---------------- 会话轮换 / 上下文压缩（MiniMax Code 的 compaction 等效物） ----------------
+# nanobot 每个 session 每轮都把整段历史重发一遍，而工具结果动辄几十 KB
+# （持仓一次 55KB ≈ 18.5k token）。实测一个网页问题就把 prompt 顶到 124,671
+# token —— 越聊越慢、越聊越贵，最后撞 agent_timeout（420s）回退单轮 LLM。
+# MiniMax Code 的做法是：请求前算 token 预算，到阈值先压缩再发请求。
+# 这里做等效物：**同一会话用满 N 轮就换一个 nanobot session**，并把最近两轮
+# 压成一小段带过去 —— 保住「在聊什么」，工具原文让模型自己用工具重查。
+_SESSION_TURNS = {}      # 原 session -> 已用轮数
+_SESSION_CARRY = {}      # 原 session -> [(用户话, 助手答)] 最近两轮
+_SESSION_TURNS_MAX = 6   # 一个 nanobot session 带几轮后轮换（默认值，conf 可覆盖）
+_CARRY_TURNS = 2
+_CARRY_CHARS = 300
+
+
+def _session_rotate(text: str, session_id: str, conf: dict | None = None) -> tuple[str, str]:
+    """这一轮该用哪个 nanobot session + 实际发出去的内容（轮换时带压缩摘要）。
+
+    触发条件有两个（**或**关系），照抄 MiniMax Code 的 usage anchor 思路：
+      1. 轮数：用满 session_turns_max 轮（上下文只涨不跌，早晚要压）；
+      2. **真实 prompt token**：上一次请求 provider 回的 prompt_tokens
+         超过 session_compact_tokens —— 拿本地估算当锚点不可靠，只有
+         provider 的真实计数才能说明「这个会话该压缩了」。
+    """
+    conf = conf or {}
+    turns_max = int(conf.get("session_turns_max") or _SESSION_TURNS_MAX)
+    compact_at = int(conf.get("session_compact_tokens") or 0)
+    n = _SESSION_TURNS.get(session_id, 0)
+    with _state_lock:
+        used = int((_state.get("last_usage") or {}).get("prompt_tokens") or 0)
+    over_tokens = compact_at > 0 and used >= compact_at
+    if n < turns_max and not over_tokens:
+        return session_id, text
+    gen = max(1, n // max(1, turns_max))
+    carry = _SESSION_CARRY.get(session_id) or []
+    if not carry:
+        return "%s~%d" % (session_id, gen), text
+    why = "本会话已聊 %d 轮" % n
+    if over_tokens:
+        why += "、上一轮上下文已达 %d token" % used
+    lines = ["（%s，前面的对话已压缩，只保留最近 %d 轮；"
+             "更早的数据可以用工具重查）" % (why, min(_CARRY_TURNS, len(carry)))]
+    for u, a in carry[-_CARRY_TURNS:]:
+        lines.append("用户：%s" % str(u or "")[:_CARRY_CHARS])
+        lines.append("助手：%s" % str(a or "")[:_CARRY_CHARS])
+    lines.append("")
+    lines.append(text)
+    return "%s~%d" % (session_id, gen), "\n".join(lines)
+
+
+def _session_remember(session_id: str, user_text: str, reply: str | None) -> None:
+    """记一轮对话，供下次轮换时压缩带过去。
+
+    轮数**失败也要记**：请求超时不代表 nanobot 没存下这轮（它可能已经
+    写进 session 了），不记会让 session 悄悄涨到失控。
+    """
+    with _state_lock:
+        _SESSION_TURNS[session_id] = _SESSION_TURNS.get(session_id, 0) + 1
+        if reply:
+            c = (_SESSION_CARRY.get(session_id) or []) + [(user_text, reply)]
+            _SESSION_CARRY[session_id] = c[-_CARRY_TURNS:]
+        # 会话数无上限会慢慢涨；只留最近 200 个会话的计数
+        if len(_SESSION_TURNS) > 200:
+            for k in list(_SESSION_TURNS)[:-200]:
+                _SESSION_TURNS.pop(k, None)
+                _SESSION_CARRY.pop(k, None)
 
 
 def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
@@ -553,10 +637,12 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         _set_fail("model", f"agent 模型名未知（{url}/v1/models 没问到）")
         print(f"[wx-chat] agent 模型名未知，跳过：{url}", flush=True)
         return None
+    eff_sid, payload = _session_rotate(text, session_id, conf)
     for attempt in (1, 2):
-        sid = session_id if attempt == 1 else f"{session_id}-r2"
-        out, placeholder = _agent_request(text, sid, conf, model)
+        sid = eff_sid if attempt == 1 else f"{eff_sid}-r2"
+        out, placeholder = _agent_request(payload, sid, conf, model)
         if out is None:
+            _session_remember(session_id, text, None)  # 失败也计轮（见函数说明）
             return None
         if placeholder:
             if attempt == 1:
@@ -564,7 +650,9 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
                 continue
             _set_fail("placeholder", "agent 连续两轮只回占位串（模型没给出最终答案）")
             print("[wx-chat] agent 连续两轮只回占位串", flush=True)
+            _session_remember(session_id, text, None)
             return None
+        _session_remember(session_id, text, out)
         return out
     return None
 

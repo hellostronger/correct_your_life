@@ -4,6 +4,107 @@
 
 ---
 
+### 🪙 token 效率改造：参考开源 MiniMax Code 的 harness（2026-12-13，用户「你能不能参考开源的minimaxcode,优化token效率」）
+
+**背景**：网页对话一题就把 prompt 顶到 **124,671 token**，agent 一轮 228.6s（改文案前更是 420s 超时回退）。
+用户点名参考开源的 **github.com/MiniMax-AI/minimax-code**（MIT, v0.4.12+）与官方技术博客
+`agent.minimax.io/docs/techblog/minimax-code-harness`。
+
+**开源那套的 4 个机制，我们只抄了 2 个**（其余**故意不抄**，理由见下）：
+
+| 机制 | 出处 | 我们做不做 | 理由 |
+|---|---|---|---|
+| MCP 延迟披露（工具说明超窗口 15% 收进搜索索引） | 技术博客「能力装配」 | **不抄** | 按其自身 15% 阈值算：我们的工具 schema 28 个（trading 21 + config 4 + demand 3）共 **23,463 B ≈ 6.8k token**，而 nanobot 配的 `contextWindowTokens=1000000` → 阈值 150k token，**差 20 倍，根本触发不了**；硬抄只会引入「模型找不到工具」的风险，收益为负 |
+| 每轮能力装配 | 同上 | 不抄 | 我们是单 agent 固定 28 工具，没有动态能力视图可言 |
+| 上下文预算公式 `L=max(1,min(floor(0.95C),C−R,C−O−S))`、`T=min(L,max(1,C−min(2R,C/4)))` | 同上 | **抄（换算成实现）** | 它的本质是「到顶前就压缩」，我们落成会话轮换 + usage anchor |
+| ToolResultArchiver（大工具输出归档成凭据）+ usage anchor | 同上 | **抄（换算成实现）** | 我们落成**字段级瘦身**（工具结果）+ **会话轮换**（历史） |
+
+**量化后定的两个杠杆**（改前实测）：
+
+| 东西 | 体积 | ≈token |
+|---|---|---|
+| 固定开销（AGENT_STYLE 5,627 字符 + 28 个工具 schema 23,463 B） | — | ~3.4k（fresh 会话实测固定 prompt 12,721） |
+| `/api/holdings`（一次工具结果） | **60,880 B** | ~20.3k |
+| `/api/watchlist?with_quotes=1` | 32,837 B | ~10.9k |
+| `/api/trade-review` | 6,699 B | ~2.2k |
+| **同一问题的 prompt_tokens** | — | **124,671** |
+
+→ 固定开销只占 2.7%，**大头是工具结果与历史膨胀**。所以只做「延迟披露」等于没做。
+
+#### 改动一：工具结果瘦身（ToolResultArchiver 等效物）
+
+| 文件 | 改动 |
+|---|---|
+| `mcp/trading_mcp.py` | 新增 `_slim_positions()`（每行只留 `_POS_KEEP` 13 个字段 + `change_pct` + `summary` 总计 + 精简说明）、`_slim_watchlist()`（只留 code/name/price/change_pct）；`stock_positions` / `stock_watchlist` 改用瘦身输出 |
+
+🔴 **只动给模型看的那一份**：网页持仓页/自选页仍读 `/api/holdings`、`/api/watchlist` 原接口，**页面一个字都没变**。
+
+#### 改动二：会话轮换 / 上下文压缩（compaction 等效物）
+
+| 文件 | 改动 |
+|---|---|
+| `wx_chat.py` | `_SESSION_TURNS`/`_SESSION_CARRY`/`_session_rotate()`/`_session_remember()`；`_agent_call` 改用轮换后的 sid 与 payload；`_agent_request` 记录真实 usage 到 `_state['last_usage']` |
+| 配置项走 `wx_chat` 段（生产 config.yaml **没有** wx_chat 段 → 走默认值） | `session_turns_max=6`、`session_compact_tokens=60000` |
+
+**双触发**（或关系，照抄 usage anchor 思路）：
+1. **轮数**：一个 nanobot session 带满 6 轮 → 换 `web:<sid>~1`；
+2. **真实 prompt token**：上一次 provider 回的 `prompt_tokens` ≥ 60,000 → 立刻轮换。
+   拿本地估算当锚点不可靠，**只有 provider 的真实计数才能说明该压缩了**。
+
+轮换时把**最近 2 轮**压成一小段带过去（每条截 300 字），提示「更早的数据可以用工具重查」。
+
+#### 验证（真机，101 生产，同一个问题）
+
+问题：「如果我将当前所有钱放入建滔积层板，double就能回本了，这样可以吗」
+
+| 指标 | 改前（1.0.18） | 改后（1.0.19） |
+|---|---|---|
+| 持仓工具输出 | 57,948 字符 | **15,762 字符（-72.8%）** |
+| 自选工具输出 | 32,837 B | **4,458 B（-86.4%）** |
+| **单次请求 prompt_tokens**（同一段会话做 A/B 重放） | 42,617 | **23,124（-45.7%，省 19,493）** |
+| 端到端耗时 | 228.6s | **159s（-30%）** |
+| 端到端 prompt_tokens（nanobot 自己记的 usage） | — | 68,387 |
+| 工具调用 | 5 次 | 6 次 |
+| 落库 src | agent | agent（没回退） |
+| 回复质量 | — | 带真实数据：现金 21,003、账户总资产 58.9 万、亏损 51.4 万、MA20 24.08/MA60 35.76、止损线 22.50、卖 2000 股信号、1096 股非整手按 1000 股、花旗目标价 53 |
+
+**A/B 重放怎么做的**（比「部署前后各跑一次」干净得多）：把 nanobot 会话库里的**真实消息序列**
+（`/home/svc/.nanobot/sessions/*/sessions.sqlite3` 的 `messages` 表）+ 三个 MCP server 的
+`tools/list` 原样重放给 provider，**只把 stock_positions 那条工具结果换回未瘦身的原始 JSON**，
+两次的 `usage.prompt_tokens` 一比就出来了（42,617 → 23,124）。同一台机器、同一段会话、同一批工具，唯一变量就是瘦身。
+
+**会话轮换真机验证**（连发 7 轮短消息，同一 sid）：
+nanobot 里出现了新 session `api:web:c3d5e7f9a1b3~1`（第 7 轮才出现），
+`usage.prompt_tokens` 逐轮 **15,779 → 15,779 → 18,900 → 22,021 → 25,142 → 28,263 → 18,967**：
+前 6 轮每轮 +3,121，第 7 轮轮换后**从 28,263 掉回 18,967（-33%）**，且仍高于全新会话的 15,779（差的那部分正是带过去的压缩摘要）。
+
+**离线**：`mcp/trading_mcp_test.py` 100/100、`wx_session_test.py` 78/78、
+其余 10 个测试文件全绿；`py_compile` 通过。
+
+#### 坑（本轮真踩的）
+
+① 🔴 **宿主机 127.0.0.1:8686 不是我们的 app**：101 宿主机自己有个 WSGI 服务占着 8686，
+   从宿主机 curl 8686 拿到的是 Not found 的 JSON（**看起来像接口坏了，其实是打错机器**）。
+   正解：**容器内** `docker exec stock-advisor curl 127.0.0.1:8686/...`，或走公网 `18686`。
+② 🔴 **`docker cp` 源路径必须带容器名**：`docker cp stock-advisor:<path> /tmp/x`；
+   写成 `docker cp <path> /tmp/x` 会被当成本地路径，报 must specify at least one container source。
+③ 🔴 **断言别写死绝对字符数**：本轮 `#98 持仓瘦身后体积很小` 写成 `len(...) < 400`，
+   而瘦身后**恰好是 400 字符**（差 0 就红）。根因是测试载荷只造了 568 B（真实一行约 1 KB）。
+   正解：**按真实行量级重造载荷 + 用相对口径**（瘦身后 < 原始 × 0.6），别让阈值迁就实现、也别让实现迁就阈值。
+④ 🔴 **失败轮次也要计轮**：请求超时不代表 nanobot 没把这一轮写进 session；
+   不记的话 session 会悄悄涨到失控，轮换永远等不到。
+⑤ 🔴 **`_state['last_usage']` 是全局的**：多会话并发时锚点会互相干扰（已知局限，暂不修：
+   真要修得把 usage 按 session 存，改动更大；当前阈值 60,000 远高于并发噪声）。
+⑥ ⚠️ **MCP server 是 nanobot 拉起的子进程**：`/opt/nanobot-venv/bin/python /opt/stock-advisor/mcp/trading_mcp.py`
+   → **改完 MCP 文件必须重启容器**才生效；而且容器里 nanobot venv **没有 psycopg2**，
+   MCP 侧只能走 HTTP，不能 import 应用模块。
+
+**101 部署提示**：本轮叠层镜像 **`stock-advisor:1.0.20`**（1.0.19 是中途版，
+建完 1.0.19 后又整理了一处 usage 读取 → 补了 1.0.20，**部署镜像必须与仓库字节一致**，
+否则「本地能跑、生产不能复现」；FROM **运行中镜像 id** 打的 pin，再 COPY 两个文件）
+——只 COPY `mcp/trading_mcp.py` + `wx_chat.py`，**无新表无新列**。
+生产 `config.yaml` 无需改（`wx_chat` 段不存在 → 走默认值）；要调阈值再加 `wx_chat.session_turns_max` / `wx_chat.session_compact_tokens`。
+
 ### 📸 微信发图真解析 + MiniMax 订阅端点补齐（2026-12-13，用户「加 cryptography 依赖」+「应该要用我给的 minimax 的订阅地址」）
 
 **背景（两个问题）**：
