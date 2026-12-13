@@ -163,9 +163,10 @@ def _image_block(images: list) -> str:
             parts.append("[用户发来一张图片，但这次没能取到内容：%s]"
                          % str(exc)[:100])
             continue
+        fname = ""
         try:
             import wx_media
-            wx_media.save_image(raw)
+            fname = wx_media.save_image(raw)
         except Exception as exc:          # noqa: BLE001
             print(f"[wx-in] 图片落盘失败（不影响识别）: {exc}", flush=True)
         note, vmodel = None, None
@@ -175,9 +176,10 @@ def _image_block(images: list) -> str:
         except Exception as exc:          # noqa: BLE001
             print(f"[wx-in] 图片识别失败: {type(exc).__name__}: {exc}", flush=True)
         if note:
-            parts.append("[用户发来的一张图片，视觉模型 %s 识别如下"
+            # 把落盘文件名一并给出 —— bot 记账时要靠它把截图挂成存证
+            parts.append("[用户发来的一张图片（原件 %s），视觉模型 %s 识别如下"
                          "（可能看错，仅供参考，不要当事实复述）]:\n%s"
-                         % (vmodel or "?", note))
+                         % (fname or "未落盘", vmodel or "?", note))
         else:
             parts.append("[用户发来的一张图片，但这次没能识别出内容"
                          "（你看不到图）——请如实告诉用户识别失败，"

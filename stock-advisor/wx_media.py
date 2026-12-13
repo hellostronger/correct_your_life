@@ -55,6 +55,9 @@ CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 ITEM_TYPE_IMAGE = 2          # MessageItemType.IMAGE
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 _HEX32_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+# 文件名白名单（和 trade_evidence.py 同一套口径）：只允许字母数字下划线点横线，
+# 不含路径分隔符 → 挡掉 ../ 穿越。
+_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,160}$")
 
 
 # ---------------- 依赖（cryptography） ----------------
@@ -167,6 +170,19 @@ def download_image(img: dict, timeout: int = 25) -> bytes:
     if not key_b64:
         return data                      # 没有密钥 = 明文 CDN（官方 downloadPlainCdnBuffer）
     return aes_ecb_decrypt(data, parse_aes_key(key_b64))
+
+
+# ---------------- 取回已落盘的文件 ----------------
+
+def image_path(name: str):
+    """按文件名找回已落盘的微信入站图片；不合法/不存在返回 None。
+
+    给 app 的存证领用接口用（把微信原件复制进存证目录）。
+    """
+    if not _NAME_RE.fullmatch(str(name or "")) or ".." in str(name or ""):
+        return None
+    p = MEDIA_DIR / str(name)
+    return p if p.is_file() else None
 
 
 # ---------------- 落盘 ----------------

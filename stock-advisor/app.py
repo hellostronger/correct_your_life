@@ -3021,6 +3021,8 @@ class EvidenceUploadIn(BaseModel):
 
 class EvidenceRefIn(BaseModel):
     name: str = Field(max_length=160, description="存证目录下的文件名")
+    # 来源：chat=网页对话附件（默认） / wx=微信入站图片（bot 记账时挂存证）
+    source: str = Field(default="chat", description="来源：chat=聊天附件 / wx=微信入站图片")
 
 
 @app.post("/api/trades/evidence/upload")
@@ -3048,7 +3050,12 @@ def trade_evidence_adopt(body: EvidenceRefIn):
     聊天附件是一次性的、随时可能被清理；交易存证要长期跟着交易行，
     所以复制一份而不是直接引用。
     """
-    src = web_chat.upload_path(body.name)
+    src = None
+    if (body.source or "chat").strip().lower() == "wx":
+        import wx_media
+        src = wx_media.image_path(body.name)
+    else:
+        src = web_chat.upload_path(body.name)
     if src is None:
         raise HTTPException(404, f"图片不存在：{body.name}")
     try:

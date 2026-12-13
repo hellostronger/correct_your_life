@@ -4,6 +4,44 @@
 
 ---
 
+### 🤖 机器人自己记账（MCP 写操作 + 查重 + 截图存证）（2026-12-13，用户「机器人就是要实现记账呀」）
+
+**背景**：bot 读完微信发来的成交截图后，回的是「记账我不能代劳，你去网页『记一笔』填…」——
+用户直接回「机器人就是要实现记账呀」。于是把写能力开给 agent。
+
+| 位置 | 改动 |
+|---|---|
+| `mcp/trade_recorder.py`（新） | 记账的纯逻辑：方向归一（卖出/sell/SELL→sell）、代码归一（去 HK./SH 前缀）、参数校验、查重、复述。**不依赖 fastmcp/requests**，可离线单测 |
+| `mcp/trading_mcp.py` | 新增两个工具（**本工具集第二、第三个写操作**）：`trade_add`（写 sa_trades）、`trade_delete`（撤销刚记错的那笔）。红线仍是「不下单」 |
+| `app.py` | `EvidenceRefIn` 加 `source` 字段；`/api/trades/evidence/adopt` 支持 `source=wx`（把微信入站原件复制进存证目录） |
+| `wx_inbound.py` | 图片块里带上**原件文件名** —— bot 记账时靠它把截图挂成存证 |
+| `wx_chat.py` | AGENT_STYLE 第 4 条改写：能读图 / 改配置 / **记账**，但**不能下单**；给全记账规矩（查重、缺字段就问、记完复述、错了能撤、成交时间别丢） |
+
+**三条硬规矩（别绕过）**：
+1. **查重**：同日 + 同方向 + 同股数 + 同价已存在 → 工具返回 `skipped` + 那笔 id，
+   bot 要回「系统里已经有了」而不是硬写第二遍（那会让持仓/盈亏算错）。
+2. **缺字段就问**：代码/股数/价/日期看不清 → 工具报错，bot 必须问他，**不猜**。
+3. **记账 ≠ 下单**：买卖评审硬规则照旧 —— 他说要买/要卖，仍要先给评审、再让他自己去下单。
+
+**验证（真机真调用，不是断言）**：
+- 走**真实 MCP 工具函数** `trade_add(code='00100', side='卖出', shares=20, price=215.0,
+  trade_date='2026-12-11 13:05:25', wx_img='1797151438-0b33168f.jpg')`
+  → `{"ok":true,"id":386,"img_attached":true,"img_name":"t1797151895-14b83323.jpg"}`
+- 再调一次 → `{"ok":false,"skipped":true,"reason":"系统里已经有这一笔了，别重复录","id":386}`
+- `trade_delete(385)` → `{"ok":true,"removed":385}`（撤销链路；带截图的行删掉时文件也清掉）
+- 存证图 GET `/api/trades/evidence/t1797151895-14b83323.jpg` → 200 / image/jpeg / 372648 字节
+- 记完后持仓：00100 `net_shares=0`、市值 0 —— 与 bot 事前预判一致
+- 离线 `mcp/trade_recorder_test.py` **36/36**；`wx_media_test.py` **48/48**
+
+**⚠️ app.py 只打补丁、不整份部署**：并发会话正在改 app.py（风控那套），工作区版本比线上
+多 242 行、且依赖**未部署**的 `risk_rules.py` —— 整份覆盖会让 app 起不来（import 失败）。
+所以部署时是在**线上那份** app.py 上只打自己的两个补丁（`EvidenceRefIn.source` +
+`adopt` 的 wx 分支），提交入库时也只把这 2 个 hunk 放进去。
+
+**101 部署提示**：本轮叠层镜像 `stock-advisor:1.0.16`（FROM 1.0.15 → 1.0.14 → 1.0.13，
+含 cryptography 层）；1.0.15 起新增 MCP 记账工具（改 `mcp/trading_mcp.py` 要重启容器，
+nanobot 才会重新拉起 MCP server）。磁盘只剩 1.2G，**禁止全量重建**。
+
 ### 📸 微信发图真解析 + MiniMax 订阅端点补齐（2026-12-13，用户「加 cryptography 依赖」+「应该要用我给的 minimax 的订阅地址」）
 
 **背景（两个问题）**：

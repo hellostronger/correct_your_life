@@ -1,7 +1,10 @@
 """trading MCP server（stdio）—— nanobot 对话 agent 的交易查询工具。
 
-红线（2026-11-21 用户裁决放开一处）：只读为主，**唯一写操作 = watchlist_add**
-  （写 sa_watchlist 自选表）。不下单、不改配置、不 import app，其余工具仍全只读。
+红线：只读为主。写操作有两处，都由用户裁决放开：
+  - watchlist_add  写 sa_watchlist 自选表（2026-11-21 放开）
+  - trade_add      写 sa_trades 实盘流水（2026-12-13 用户裁决「机器人就是要实现记账」）
+  - trade_delete   删 sa_trades 的一行（撤销刚记错的那笔）
+  **仍然不下单**（不碰券商）、不改配置、不 import app，其余工具全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
                     纯计算，不联网。**输出是参考不是指令**。
@@ -45,6 +48,10 @@ _MAX_CHARS = 400000
 # position_sizer.py 与本文件同目录（vendor 自 claude-trading-skills，纯标准库）
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from position_sizer import SizingParameters, calculate_position, validate_parameters  # noqa: E402
+
+# trade_recorder.py 同目录（记账的纯逻辑：归一/校验/查重，可离线单测）
+from trade_recorder import build_payload, describe, find_duplicate  # noqa: E402
+import trade_recorder  # noqa: E402
 
 mcp = FastMCP("trading")
 
@@ -182,6 +189,110 @@ def watchlist_add(code: str, note: str = "", keywords: str = "",
                            "code": payload["code"]}, ensure_ascii=False)
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}: {exc}"},
+                          ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def trade_add(code: str, side: str, shares: int, price: float,
+              trade_date: str = "", note: str = "", wx_img: str = "") -> str:
+    """把一笔成交记进实盘流水（写 sa_trades）。
+
+    用户裁决（2026-12-13）：**机器人要能自己记账**，不要只让他去网页点。
+    code=股票代码（A股 6 位 / 港股 4-5 位数字，HK. 前缀会自动去掉）；
+    side=buy（买入）或 sell（卖出）；shares=股数；price=成交价；
+    trade_date=成交日期 YYYY-MM-DD（**截图上有成交时间就带 HH:MM:SS**，别丢时刻；
+    留空=今天）；note=备注（建议写来源，如「微信发图录入（成交明细截图）」）；
+    wx_img=微信发来的那张截图的文件名（图片块里给的那串），记账时顺手挂成存证，
+    留空就不挂。
+
+    **重复的不会记第二遍**：同日 + 同方向 + 同股数 + 同价已存在时，直接返回
+    「已存在」和那笔的 id —— 告诉用户别重复录，不要硬写。
+    字段看不清/缺了就报错（error 里写了缺什么），**别猜**。
+
+    记完返回这笔的 id 与内容。把「代码/方向/股数/价/日期 + 截图已挂存证」复述给
+    用户就算完成；记错了用 trade_delete 撤。
+    """
+    payload, err = trade_recorder.build_payload(code, side, shares, price,
+                                                trade_date, note)
+    if err:
+        return json.dumps({"ok": False, "error": err}, ensure_ascii=False)
+    # 查重：已记过的那笔别再记一遍（那会让持仓/盈亏算错）
+    try:
+        rows = _get("/api/trades?code=%s&limit=100" % payload["code"])
+    except Exception as exc:      # noqa: BLE001
+        return json.dumps({"ok": False, "error": "查重失败：%s" % exc},
+                          ensure_ascii=False)
+    if isinstance(rows, dict):
+        rows = rows.get("items") or []
+    dup = trade_recorder.find_duplicate(rows, payload)
+    if dup:
+        return json.dumps({"ok": False, "skipped": True,
+                           "reason": "系统里已经有这一笔了，别重复录",
+                           "id": dup.get("id"),
+                           "trade": trade_recorder.describe(payload)},
+                          ensure_ascii=False)
+    # 截图挂存证：把微信入站那张复制进存证目录（app 那边统一管目录与校验）
+    if wx_img:
+        try:
+            ad = _post("/api/trades/evidence/adopt",
+                       {"name": wx_img, "source": "wx"})
+            payload["img_name"] = ad.get("name") or ""
+        except requests.HTTPError as exc:
+            detail = ""
+            if exc.response is not None:
+                try:
+                    detail = exc.response.json().get("detail", "")
+                except Exception:
+                    detail = (exc.response.text or "")[:200]
+            return json.dumps({"ok": False, "error": "截图挂存证失败：%s"
+                               % (detail or getattr(exc.response, "status_code", "?")),
+                               "note": "截图没挂上，这笔没记；可以先不带图记账"},
+                              ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"ok": False, "error": "截图挂存证失败：%s" % exc,
+                               "note": "截图没挂上，这笔没记；可以先不带图记账"},
+                              ensure_ascii=False)
+    try:
+        data = _post("/api/trades", payload)
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(exc.response, "status_code", "?")),
+                           "trade": trade_recorder.describe(payload)},
+                          ensure_ascii=False)
+    except Exception as exc:      # noqa: BLE001
+        return json.dumps({"ok": False, "error": "主应用 8686 不可达：%s" % exc},
+                          ensure_ascii=False)
+    out = {"ok": True, "trade": trade_recorder.describe(payload),
+           "id": data.get("id") if isinstance(data, dict) else None,
+           "img_attached": bool(payload.get("img_name"))}
+    if isinstance(data, dict):
+        out["detail"] = data
+    return _cap(out)
+
+
+@mcp.tool()
+def trade_delete(trade_id: int) -> str:
+    """撤销刚记错的那一笔（删 sa_trades 的一行）。
+
+    只在用户明确说「撤销/删掉刚才那笔」时调用，trade_id 用你自己刚记下的那个 id
+    （trade_add 的返回值里有）。删掉的如果是带截图的记录，截图文件也会一并清掉。
+    返回删除结果；id 不存在会返回 error，如实转告。
+    """
+    try:
+        r = requests.delete(SA_BASE + "/api/trades/%d" % int(trade_id),
+                            timeout=_TIMEOUT,
+                            proxies={"http": None, "https": None})
+        r.raise_for_status()
+        data = r.json()
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "撤销失败：%s" % exc},
                           ensure_ascii=False)
     return _cap(data)
 
