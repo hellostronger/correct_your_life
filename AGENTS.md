@@ -99,9 +99,9 @@ nanobot 里出现了新 session `api:web:c3d5e7f9a1b3~1`（第 7 轮才出现）
    → **改完 MCP 文件必须重启容器**才生效；而且容器里 nanobot venv **没有 psycopg2**，
    MCP 侧只能走 HTTP，不能 import 应用模块。
 
-**101 部署提示**：本轮叠层镜像 **`stock-advisor:1.0.20`**（1.0.19 是中途版，
-建完 1.0.19 后又整理了一处 usage 读取 → 补了 1.0.20，**部署镜像必须与仓库字节一致**，
-否则「本地能跑、生产不能复现」；FROM **运行中镜像 id** 打的 pin，再 COPY 两个文件）
+**101 部署提示**：本轮叠层镜像 **`stock-advisor:1.0.21`**（1.0.19 是中途版，
+建完 1.0.19 后又整理了一处 usage 读取 → 补了 1.0.20；push 后按仓库 HEAD 重新构建 → 1.0.21，
+**部署镜像必须与仓库字节一致**，否则「本地能跑、生产不能复现」；FROM **运行中镜像 id** 打的 pin，再 COPY 两个文件）
 ——只 COPY `mcp/trading_mcp.py` + `wx_chat.py`，**无新表无新列**。
 生产 `config.yaml` 无需改（`wx_chat` 段不存在 → 走默认值）；要调阈值再加 `wx_chat.session_turns_max` / `wx_chat.session_compact_tokens`。
 
