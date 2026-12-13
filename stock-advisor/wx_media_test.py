@@ -154,10 +154,27 @@ try:
     ck((tmp / name).is_file() and (tmp / name).read_bytes() == raw_png,
        "图片落到 MEDIA_DIR 且内容一致")
     ck(name.endswith(".png") and ".." not in name, "文件名安全")
-    ck(wx_media.save_image(raw_png, "jpg").endswith(".jpg"),
-       "合法扩展名原样保留（jpg）")
+    ck(wx_media.save_image(raw_png, "jpg").endswith(".png"),
+       "字节优先于调用方给的扩展名（PNG 字节就是 .png）")
     ck(wx_media.save_image(raw_png, "exe").endswith(".png"),
        "非法扩展名兜底成 .png")
+    # 微信发来的图绝大多数是 JPEG —— 扩展名必须跟字节一致，
+    # 否则 trade_evidence 的魔数校验（按扩展名核对文件头）会拒收。
+    jpeg = b"\xff\xd8\xff\xe1" + b"Exif" + b"\x00" * 20
+    ck(wx_media.save_image(jpeg).endswith(".jpg"),
+       "JPEG 字节存成 .jpg（不按调用方瞎给的 .png）")
+    ck(wx_media.save_image(b"\x89PNG\r\n\x1a\n" + b"x" * 8).endswith(".png"),
+       "PNG 字节存成 .png")
+    ck(wx_media.save_image(b"GIF89a" + b"x" * 8).endswith(".gif"),
+       "GIF 字节存成 .gif")
+    ck(wx_media.save_image(b"RIFF" + b"\x00\x00\x00\x00WEBP" + b"x" * 8).endswith(".webp"),
+       "WEBP 字节存成 .webp")
+    ck(wx_media.save_image(b"BM" + b"x" * 8).endswith(".bmp"),
+       "BMP 字节存成 .bmp")
+    ck(wx_media.save_image(b"not-an-image").endswith(".png"),
+       "认不出的字节兜底 .png（宁可后缀猜错也别丢图）")
+    ck(wx_media.sniff_ext(jpeg) == ".jpg" and wx_media.sniff_ext(b"") == ".png",
+       "sniff_ext 直接可用")
 finally:
     wx_media.MEDIA_DIR = _orig_dir
 

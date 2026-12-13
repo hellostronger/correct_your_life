@@ -73,11 +73,24 @@ session 未过期；容器内 `cryptography 51.0.1` + `crypto_ready True`。
 「深蓝色方形背景中央有一个大黄色圆形」，落盘字节与原图 sha256 **完全一致**，
 测试文件已清。出站也通：`ilink_client.send_message` 返回 message_id（通道自检消息已推给用户）。
 
-**⚠️ 微信运输段当时没验成**：盯盘 20 分钟，poll_count 11→47 正常轮询，但 `msg_count` **恒为 0**，
-游标 `sa_wx_ilink.get_updates_buf` **自 15:20 起没动过** —— 用户那段时间没往 bot 发消息，
-**不是取图代码的问题**（新代码路径根本没被触发，连 `data/wx_media/` 目录都没创建）。
+**⚠️ 微信运输段一度验不成**：盯盘 20 分钟，poll_count 11→47 正常轮询，但 `msg_count`
+**恒为 0**，游标 `sa_wx_ilink.get_updates_buf` **自 15:20 起没动过** —— 那段时间用户没往 bot
+发消息，**不是取图代码的问题**（新代码路径根本没被触发，连 `data/wx_media/` 目录都没创建）。
 出站单独验过是通的。**下次要验，先确认用户真的发了一条**（盯盘脚本每 5 秒查 msg_count 与
 wx_media 目录，有动静立刻停）。
+
+**✅ 微信真图端到端已验（16:43，用户在微信里真发了一张成交明细截图）**：
+iLink 消息体里确实带 `image_item`（`aeskey` 32 位 hex + `media.encrypt_query_param`）→
+下载 → AES-128-ECB 解密 → 落盘 372KB **JPEG** → MiniMax-M3.1-Flash 读出「成交明细」页面与
+两笔 00100 成交（12-08 买 20股@169.1 / 12-11 卖 20股@215）→ agent 结合**真实持仓数据**回复：
+「12-08 那笔系统里已经有了、别重复录；缺 12-11 卖出这笔，去网页记一笔并用 📎 挂图存证」，
+并给出买卖评审结论（卖价 215 vs 当日均价 201.4 vs 现价 227.6）。**这才是这条链路该有的样子。**
+
+**🔴 微信发来的图是 JPEG，不是 PNG**：`save_image` 原先固定存 `.png`，而
+`trade_evidence._looks_like_image()` 是**按扩展名核对文件头**的 → JPEG 存成 .png 会被拒收，
+挂存证时直接 422。已修：`wx_media.sniff_ext()` 按字节魔数定扩展名（微信图绝大多数是带
+EXIF 的 JPEG；认不出才回落 .png），线上那张真图已改名 .jpg。**存证与微信入站图片分两个目录**：
+`data/trade_evidence/`（交易存证，表里存文件名）vs `data/wx_media/`（微信入站原件）。别混。
 
 **存证与微信入站图片分两个目录**：`data/trade_evidence/`（交易存证，表里存文件名）
 vs `data/wx_media/`（微信入站原件）。别混。

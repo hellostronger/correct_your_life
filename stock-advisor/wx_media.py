@@ -171,9 +171,38 @@ def download_image(img: dict, timeout: int = 25) -> bytes:
 
 # ---------------- 落盘 ----------------
 
-def save_image(data: bytes, ext: str = ".png") -> str:
-    """存到 data/wx_media/，返回文件名。存证/聊天目录都别混：这是微信入站原件。"""
-    ext = ("." + ext.lstrip(".")) if ext else ".png"
+# 文件头魔数 → 扩展名。微信发来的图**绝大多数是 JPEG**（还带 EXIF），
+# 扩展名骗人、字节骗不了 —— 存成 .png 会让下游 trade_evidence 的魔数校验
+# 直接拒收（它是按扩展名核对文件头的），挂存证时 422。
+_MAGIC_EXT = (
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+    (b"RIFF", ".webp"),
+    (b"BM", ".bmp"),
+)
+
+
+def sniff_ext(data: bytes) -> str:
+    """按文件头猜扩展名；认不出来就给 .png（宁可后缀猜错也别丢图）。"""
+    if not data:
+        return ".png"
+    for magic, ext in _MAGIC_EXT:
+        if data.startswith(magic):
+            if ext == ".webp" and data[8:12] != b"WEBP":
+                continue
+            return ext
+    return ".png"
+
+
+def save_image(data: bytes, ext: str = "") -> str:
+    """存到 data/wx_media/，返回文件名。存证/聊天目录都别混：这是微信入站原件。
+
+    扩展名**以字节为准**（sniff_ext）；调用方传的 ext 只在认不出格式时兜底。
+    """
+    ext = ("." + ext.lstrip(".")) if ext else ""
+    ext = sniff_ext(data) if data else (ext or ".png")
     if ext not in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
         ext = ".png"
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
