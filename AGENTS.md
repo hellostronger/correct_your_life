@@ -4,6 +4,263 @@
 
 ---
 
+### 📲 微信主动推送 API 速查 + 公网无鉴权（已知风险，2026-12-15）
+
+**背景**：用户问「101 上的微信机器人有无 api 可以直接调用就可以推消息」。查证 + 真机实测，
+结论：**有，而且不用改代码**（下述接口早就在，只是没被当成「对外 API」用过）。
+
+**Base**：`http://101.43.25.101:18686`（公网） / `http://127.0.0.1:8686`（容器内；
+宿主机自己的 8686 是**另一个 WSGI 服务**，别打错）。
+
+#### A. 推消息（核心，三个）
+
+**1) `POST /api/notify/send` —— 直接推任意文本，不走 LLM，秒级（最常用）**
+
+请求体：`{"title": str 必填, "content": str 默认"", "channels": [str]|null, "event": str|null}`
+
+实测返回（2026-12-15 00:38:08 真实送达）：
+```json
+{"sent": true, "event": null, "channels": ["wx"],
+ "results": [{"ok": true, "channel": "wx",
+               "results": [{"uid": "o9cq804Ef51OmxTRz07opyQGbloo@im.wechat", "ok": true}]}]}
+```
+
+**2) `POST /api/notify/test?channel=wx`** —— 发一条固定文案「微信通知配置成功 ✓」。
+无请求体。返回 `notifier.send_wx()` 的结果；失败时**抛 400**，detail 里带真实底层报错
+（如 `sendmessage ret=-2 errmsg=prepare failed`）+ 处置建议（这是 2026-09-30 修的，别再吞错）。
+
+**3) `POST /api/notify/wx/chat`** —— 让 bot **先想再推**（走 agent，几十秒~几分钟）。
+请求体：`{"text": str 必填 ≤20000, "user_id": str 默认"", "push": bool 默认false, "dry_run": bool 默认false}`
+返回 `{"reply": "..."}`；`push=true` 时同时推给 `user_id`（空则推给绑定者），`dry_run=true` 只生成不推。
+
+**四条语义**（照抄 `notifier.send_wx` / `resolve_channels`）：
+1. **收件人不用传**：优先 `sa_wx_users` 里给 bot 发过消息的用户（有 `context_token`，最稳），
+   没有就回落到绑定者的 `ilink_user_id`。⚠️ **有多个用户发过消息时是每个人各推一条**。
+2. **纯文本**：微信不渲染 Markdown；`title` + `content` 拼成 `title\n\ncontent`，content 空则只发 title。
+3. **`event` 传了就走事件矩阵的渠道开关，不传就广播给所有启用渠道** —— 手工发消息建议**不传 event**
+   （`event_default()` 对未登记事件是全开，但已登记事件被关掉的渠道会被跳过）。
+4. `channels: ["wx"]` 可显式指定，避免误发邮件（邮件通道当前未启用）。
+
+#### B. 查状态（只读，随时可打）
+
+| 端点 | 看什么 |
+|---|---|
+| `GET /api/notify/config` | 渠道开关 + 微信绑定状态 + 事件矩阵 |
+| `GET /api/notify/wx/inbound` | 轮询/回复/出站会话健康度（`last_ok_at`、`prepare_failed_count`、`last_usage`） |
+| `GET /api/notify/wx/chat?limit=N` | 最近对话留档（in/out 方向） |
+| `GET /api/notify/wx/bind` | 扫码绑定状态 |
+| `GET /api/notify/events` | 事件矩阵（`PUT /api/notify/events/{event}` 可改） |
+| `POST /api/notify/events/{event}/test` | 按该事件当前路由发一条（不发也会告诉你为什么没发） |
+| `POST /api/notify/wx/session` | 重建 iLink 会话（notifystart） |
+
+`GET /api/notify/wx/inbound` 真实返回（2026-12-15 00:40）：
+```json
+{"inbound": {"last_poll": "2026-12-15 00:40:31", "last_error": null, "poll_count": 778,
+            "msg_count": 1, "reply_count": 1, "paused_until": 0,
+            "last_inbound": {"user": "o9cq…@im.wechat", "text": "四川长虹属于华为概念的吗",
+                             "ts": "12-15 00:32:18"}, "paused": false, "paused_left_s": 0},
+ "chat": {"last_reply": {"user": "o9cq…@im.wechat", "text": "算。按东方财富的题材标签…",
+                          "ts": "12-15 00:34:02"}, "last_error": null, "replies": 1, "skipped": 0,
+          "last_error_code": null,
+          "last_usage": {"prompt_tokens": 121069, "total_tokens": 123892}, "pending_users": 1},
+ "commands": {"last_cmd": null, "last_error": null, "runs": 0, "confirm_needed": 0,
+              "confirm_done": 0, "pending_confirms": 0},
+ "session": {"session_expired": false, "expired_for_s": 0, "prepare_failed_since": "",
+             "last_prepare_failed_at": "2026-12-15 00:05:24", "prepare_failed_count": 10,
+             "last_ok_at": "2026-12-15 00:38:08", "heal_attempts": 8,
+             "last_heal_at": "2026-12-14 23:57:02", "recover": ""},
+ "supported": ["帮助", "持仓", "状态", "盘前简报", "盘后复盘", "自选"]}
+```
+
+#### C. 调用方式（三套，照环境选）
+
+```bash
+# Linux / 101 宿主机 / 容器内
+curl -s -X POST http://127.0.0.1:8686/api/notify/send \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"标题","content":"正文","channels":["wx"]}'
+```
+```powershell
+# Windows PowerShell：注意 curl 是 Invoke-WebRequest 的别名，必须写 curl.exe
+curl.exe -s -X POST http://101.43.25.101:18686/api/notify/send `
+  -H "Content-Type: application/json" `
+  -d '{"title":"标题","content":"正文","channels":["wx"]}'
+```
+```python
+# Python
+import requests
+requests.post("http://101.43.25.101:18686/api/notify/send",
+              json={"title": "标题", "content": "正文", "channels": ["wx"]}, timeout=30)
+```
+
+#### 复核：`prepare failed` 的现象与解法（与 2026-10-22 那节同源）
+
+实测推送**之前** `GET /api/notify/wx/inbound` 显示：
+`prepare_failed_count: 10`、`session_expired: true`、`last_ok_at: ""`（**从没成功出过站**）、`heal_attempts: 8`。
+调用 `POST /api/notify/send` 后立刻变成 `last_ok_at: "2026-12-15 00:38:08"`、
+`prepare_failed_since: ""`、`session_expired: false`。
+
+**根因与解法见「🔔 实盘建议通知接线 + 🔴 微信 `prepare failed` 根因链（2026-10-22）」那节**：
+出站侧缓存的 `context_token` 会过期，**必须用户先在微信里给 bot 发一条**（入站刷新 ctx）
+才推得动；`notifystart` 自愈补不回那个交互（已自动补 8 次仍失败）。
+
+⚠️ **推论：长时间没人给 bot 发消息时，主动推送会失败**（推之前先看 `last_ok_at` /
+`prepare_failed_count`，或先请用户在微信里发一句）。
+
+#### 🔴 已知风险：公网 `/api/*` **没有任何鉴权**
+
+- `app.py` 里 `app = FastAPI(...)` 之后**没挂任何 `add_middleware`**，没有全局 Bearer/Token 校验。
+- 公网 `18686` 直接暴露：实测从外网 `GET /api/notify/config` → **200**（拿得到配置与绑定状态）。
+- 后果：任何知道这个地址的人**都能给你微信发消息**；且不只推送接口，
+  `/api/config`、`/api/trades` 等**写接口同样裸奔**。
+- **2026-12-15 用户裁决：暂不补鉴权**（本轮不改代码）。
+- 将来要补的做法（供下个会话直接用）：加一个**可选** Bearer token 中间件 ——
+  默认放行 `127.0.0.1`/`::1` 回环（容器内 MCP、微信轮询、守护线程都走回环，不受影响），
+  公网请求必须带对 token；前端登录后把 token 存 localStorage 并加到 `fetch` 头。
+  **别一上来就全站强制鉴权** —— 会把网页、微信轮询、内部脚本一起打死。
+
+#### 顺带
+
+微信侧 2026-12-15 00:32 那轮对话 `last_usage.prompt_tokens` 又到 **121,069**
+（单轮内多工具累加 + 每轮全量重发）。按 2026-12-13 做的会话轮换改造，
+**下一轮微信消息就会因 usage ≥ 60,000 触发轮换**（换 nanobot session + 压缩摘要）。
+
+### 🎯 选股打分机制：净值+政策+前景+板块轮动（2026-12-15，用户「帮我开发一个选股机制，高胜率的，结合净值，政策，前景，板块轮动等等，作为当前迷茫期的一个选择，可以建议用户买入」）
+
+**背景**：用户处在「迷茫期」，要一个能给出**可执行**建议的选股机制。
+
+**先说结论（用户最关心的「高胜率」）**：这套规则在真实数据上的胜率是 **52.4%（105 笔卖出样本）** ——
+**它不是高胜率策略**。它的 edge 来自**赔率**：平均盈利 +18.7% / 平均亏损 -9.9%（1.9:1），
+信号曲线复合 +148.9% vs **池内等权基准** +58.8%（超额 +90.1 个百分点），最大回撤 -23.0%。
+用法应该是「赔率占优 + 门槛严」的打分器，**不是**「胜率高就能买」的策略。
+
+| 文件 | 改动 |
+|---|---|
+| `stock-advisor/stock_picker.py`（新） | 机制本体：纯计算层（5 个分项打分 / 合成 / 闸门 / 结论 / 回测 / 历史选股）+ 编排层（collect / scan）。**零 IO 可离线测**，不 import app |
+| `stock-advisor/stock_picker_test.py`（新） | 114 项离线测试（含用 AST 校验 app.py 的 deps 接线） |
+| `stock-advisor/app.py` | 新增 `/api/stock-picker/scan`、`/api/stock-picker/backtest` 两个只读端点 + `_picker_deps` / `_picker_run_backtest` |
+| `stock-advisor/config_schema.py` / `config.example.yaml` | 新增顶层 `stock_picker:` 段（权重/阈值/回测参数全部后端下发） |
+| `stock-advisor/static/index.html` | 新增「🎯 选股打分」tab 与卡片（**不给持仓表加列**） |
+| `stock-advisor/_picker_probe.py`（新） | 真数据探针：101 只读 API + 直连云库跑一遍完整打分与回测（**不 import app**） |
+
+#### 五个分项与权重（后端下发，前端不硬编）
+
+| 分项 | 权重 | 数据来源 | 数据缺失/过期时 |
+|---|---|---|---|
+| 净值/胜率证据 | 30 | 该票实盘卖出笔数胜负（`compute_trade_wins`，口径同 `sandbox_runner._trade_stats`）+ 因子合成方向（`factor_zoo`，样本内 rank IC） | **missing**（样本 <30 笔**不给胜率数字**） |
+| 政策面 | 25 | `sa_news` + `sa_news_related` + 候选池原文（研报评级模块支持，app 侧**未接线**） | **missing**（没有证据 ≠ 没有政策） |
+| 板块轮动 | 20 | `sector.build_overview` 的官方评分（涨幅40+资金30+涨停20+动量10） | 过期 → **degraded**（打折 + 写明过期天数） |
+| 前景/基本面 | 15 | `watch_fundamental`（盈利/同比/PE/PB/股息） | 缺失项按可用项归一；**亏损票直接 0 分** |
+| 技术面 | 10 | 均线排列 + 现价位置 + 量比 | **missing** |
+
+#### 三条口径纪律（这轮最要紧的东西）
+
+1. **「高胜率」是数字，不是形容词**：任何出现胜率的地方，数字都来自真实回测
+   （`backtest_score`），并附样本量、胜率定义、样本区间、是否含成本；
+   样本 < `min_trades_for_rate`（默认 30，**同 `strategy_gate` 口径**）时只写
+   「样本不足以谈胜率」；压根没回测 → 状态 `待验证`。
+   接口与页面输出里**搜不到「高胜率」三个字**（测试有断言）。
+2. **缺数据 ≠ 中性分**：拿不到就标 `missing`（不占权重、不进分母），
+   **绝不拿 50 分充数** —— 否则页面看起来每只票都有模有样的分数，实际是编的。
+3. **建议 ≠ 下单**：只产出分数与建议文本，**绝不下单、绝不写账户数据**；
+   页面与接口都带「仅供建议，不构成下单指令」。
+
+#### 新增的概念：系统性缺失 vs 个股缺失
+
+板块快照停更 4 天时，**每只票**都缺板块项 —— 那是数据事故，不是选股结论。
+如果照「缺一项扣一截」处理，整池会被一起压死，谁都拿不到「买」。
+所以 `build_result` 先做一遍覆盖面统计：**所有票都缺的分项**判为系统性缺失，
+把它从置信度分母里剔除（但整体置信度乘 `systemic_penalty`），并在
+`data_health.systemic_missing` / `systemic_note` 里写明，页面显红字提示。
+个股缺失照旧扣置信度（实测：一只票有板块 vs 没有，置信度差 0.2）。
+
+#### 闸门（复用 risk_rules，不自创规则）
+
+- R1 单票上限 / R2 浮亏禁加仓 → 直接调 `risk_rules.gate_add`，**why 文案用它的原文**
+- R1 主题敞口 → `risk_rules.theme_exposure`
+- 市场温度 → `market_temperature` 的 band：**hot 才拦**（不可提高仓位），
+  cold（低温=偏便宜，可逐步买入）**不拦**
+- 只提示不拦截的 R4/R5 不进这个模块（那是持仓页的事）
+
+#### 回测口径（真实数字怎么来的）
+
+- **选股规则也要可复现**：`build_historical_picks` 按月截面，用**当时可得**的数据
+  （60 日动量 z + 截面低 PE z，各 50%）取前 5 只 —— point-in-time，不许用未来数据
+- 买入 = 截面日收盘；卖出 = 持有 10 个交易日后的收盘；净收益扣双边 30bps
+- 胜率 = **盈利卖出笔数 / 总卖出笔数**（同 `sandbox_runner._trade_stats`）
+- **基准用池内等权平均**（同一截面日 / 同一持有期 / 同样成本）：
+  库里**没有沪深300日线**（实测 `sa_market_kline` 里 000300/399300 都是 0 行），
+  拿某只票当基准是误导，池内等权至少是同口径的对照组
+- 曲线口径必须写明：**信号质量**指标，不是真实组合收益（未含冲击成本与容量限制）
+
+#### 坑（本轮真踩的）
+
+① 🔴 **市场温度的冷热极易写反**：温度 = PE 十年分位，
+   `cold(<30)` = 偏便宜 → advice「可逐步买入」，`hot(≥50)` = 偏贵 → 「不可提高仓位」。
+   本轮第一版把 cold 当成该拦，**审阅时被接口契约报告纠正**（`market_temperature.BANDS`）。
+   教训：复用别人的阈值语义前，先去读它的 `BANDS`/advice 原文，别按字面猜。
+② 🔴 **反引号会在写回时丢一个**：页面里用多行模板字符串拼接表格行，
+   写回后 ``return `<tr>`` 的**行尾反引号没了** → 整个 `<script>` 语法错误，
+   连带**两个前端渲染测试红**（frozen_cols / risk_audit 的「主脚本语法自检」）。
+   正解：拼表格行用**数组 + join('')**，不用跨行模板字符串；改完必须跑
+   `node *_render_test.js`（它们会做 `node --check`）。
+③ 🔴 **本地 import app.py 会拉起守护线程**（微信长轮询、公众号抓取…）——
+   在本机做真机验证**绝对不能** `import app`。
+   正解：真数据探针走「101 只读 HTTP API + 直连云库」，不碰 app 模块；
+   接线正确性用 **AST 静态校验**（`_picker_deps` 返回的键 vs 模块契约）。
+④ 🔴 **`sa_market_kline` / `sa_stock_valuation` 最新只到 2026-09-30**：
+   回测数据区间必须按库里实际有的写（输出里有 `data_range`），
+   别拿「今天」当数据截止日。
+⑤ ⚠️ **板块采集连续失败**（2026-12-15 实测 `consec_fail=7`、快照停在 2026-12-11、
+   stale 4 天）→ 板块维度本轮**系统性缺失**，机制如实降级并在页面写明。
+⑥ ⚠️ **`sector.stock_board_exposure` 一次最多 30 只**：不分批的话，
+   后面的票会静默没有板块（会被当成「没有板块数据」）→ 现在按 30 只分批。
+⑦ ⚠️ **`factor_zoo.load_latest_all` 的面板只覆盖 108 只**（不是全池），
+   面板外的票「证据」项天然缺 —— 这是真实状态，**不要把「因子没数据」当负面信号**。
+
+#### 验证
+
+- 离线：`stock_picker_test.py` **114/114**；`py_compile` 通过；
+  前端 4 个 `*_render_test.js` 全过（`risk_audit` 23 项、`frozen_cols` 12 组、
+  `watch_anchor` 12 组、`watch_fluct` 全过）
+- 既有测试**没有被我弄坏**：仓库原有 5 个红文件（`chat_transfer_test`、
+  `daily_pnl_test`、`watch_anchor_test`、`hk_alert_test`、`model_watch_test`）
+  在 **git HEAD 上同样是红的** —— 逐条用 `git show HEAD:<file>` 核对过
+- 真机（本地直连云库 + 101 只读 API，115 只真实标的）：
+  - 可买 3（01816 中广核电力 69.7 / 601398 工商银行 67.0 / 06658 溜溜梅 65.4）
+  - 观望 5、不建议 2 —— **拦截是真的**：09696 天齐锂业（主题「ai」占持仓 72.7% 超限）、
+    600839 四川长虹（R2 浮亏 17.6%）
+  - 系统性缺失维度：板块轮动（数据停更 4 天）→ 已在页面写明
+  - 回测：105 笔，胜率 **52.4%**，均笔 +5.06%，超额 +90.1 个百分点，最大回撤 -23.0%
+
+#### 101 部署提示
+
+- 本轮**未部署生产**（生产 config.yaml 不在 git 且含密钥，需手工补）
+- 叠层镜像需 COPY：`stock_picker.py`、`app.py`、`config_schema.py`、`static/index.html`
+  （`stock_picker_test.py` 不用进镜像；`config.example.yaml` 不用进镜像）
+- 生产 `config.yaml` 手工补一段（**别用仓库版覆盖整份**）：
+
+```yaml
+stock_picker:
+  enabled: true
+  weights:
+    evidence: 30
+    policy: 25
+    sector: 20
+    fundamental: 15
+    technical: 10
+  top_n: 10
+  buy_score: 65
+  watch_score: 45
+  min_trades_for_rate: 30
+```
+
+  （不写也能跑 —— `stock_picker.conf_of` 走模块默认值）
+- **无需新表新列**（复用 sa_news / sa_news_related / sa_discover_candidates /
+  sa_factor_code / sa_sector_snapshots / sa_market_kline / sa_stock_valuation / sa_trades）
+- 本次**没改** `mcp/trading_mcp.py` → 不需要为 MCP 重启容器；
+  但改了 app.py 就**必须**重启容器
+
 ### 🪙 token 效率改造：参考开源 MiniMax Code 的 harness（2026-12-13，用户「你能不能参考开源的minimaxcode,优化token效率」）
 
 **背景**：网页对话一题就把 prompt 顶到 **124,671 token**，agent 一轮 228.6s（改文案前更是 420s 超时回退）。
