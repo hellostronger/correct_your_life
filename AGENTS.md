@@ -4,6 +4,87 @@
 
 ---
 
+### 🧠 人工交易理由 + 理由蒸馏「交易自进化」闭环（2026-12-15，用户「每条交易记录多加一条人工交易理由，我可以通过跟微信机器人对话更新这个理由，后续能根据理由蒸馏，实现交易自进化」）
+
+**背景**：用户处在「迷茫期」，要的是**知道自己当时为什么那么做**，并且能把这批理由变成可复用的教训。所以这条链路的终点不是「记下来」，而是「理由 → 蒸馏 → 采纳 → 回注 agent 上下文 → 影响下一次判断」。
+
+**四个决策（用户当面选定的，不是猜的）**：
+
+| 决策点 | 用户的选法 | 为什么这么定 |
+|---|---|---|
+| 存哪 | **加新列 `sa_trades.reason`**（TEXT） | 不复用 `note`：生产 310 笔里 174 笔已被自动备注占用，人工/自动混一起就再也分不清哪些是「人说的」 |
+| 微信里怎么指定哪一笔 | **id 或代码都能说，agent 自己判断** | 代码多笔时取最近一笔 + 回告提醒，不卡住也不默默贴错 |
+| 蒸馏产物落哪 | **新建 `sa_trade_lessons` 表** | 不复用模拟盘的 `sa_paper_reflections`（它 trade_id 指模拟盘单笔，语义不同，混用会算出错的胜率） |
+| 什么时候蒸馏 | **每天定时自动跑**（默认 18:10） | 每天收盘后拿当天的理由做一次全量提炼 |
+
+#### 文件改动
+
+| 文件 | 改动 |
+|---|---|
+| `stock-advisor/trade_reason.py`（新） | 机制本体：DDL / `normalize_reason` / `pick_target` / `pair_trades`（FIFO 配对算已实现盈亏）/ `build_samples` / 蒸馏 prompt / `parse_lessons` / `lessons_for_prompt` / `set_reason` / `save_lessons` / `set_lesson_status` / `distilled_today` / `distil_now`。**不 import app**（app 一 import 就连库建表 + 起守护线程），DB 访问走延迟 import 或外部传入的 conn |
+| `stock-advisor/trade_reason_test.py`（新） | 离线单测 **57/57** |
+| `stock-advisor/trade_reason_llm_test.py`（新） | 蒸馏链路的 LLM 调用回归测试 **14 项**（见坑 ①） |
+| `stock-advisor/app.py` | `init_db` 并入 `trade_reason.DDL`；新增 `PATCH /api/trades/{trade_id}/reason`、`POST /api/trades/reason`、`GET /api/trade-reasons`、`GET /api/trade-lessons`、`PATCH /api/trade-lessons/{id}`、`POST /api/trade-lessons/distill`；`_query_trades` 的 SELECT 加 `t.reason`；`_trade_distill_loop()` 定时线程 |
+| `stock-advisor/mcp/trading_mcp.py` | 新增 4 个工具 `trade_set_reason` / `trade_reason_list` / `trade_lessons` / `trade_distill`（21 → **25** 个），模块头红线清单同步更新 |
+| `stock-advisor/wx_chat.py` | AGENT_STYLE 加「人工交易理由」规则段；`_lessons_block(deps)` 把**已采纳**的教训拼到用户消息前（10 分钟 TTL 缓存） |
+| `stock-advisor/web_chat.py` | `wx_chat.agent_chat(agent_text, sid, deps=deps)` |
+| `stock-advisor/notify_events.py` | 登记 `trade_reason` 事件（组「交易提醒」，默认只推微信） |
+| `stock-advisor/config_schema.py` / `config.example.yaml` | 新增顶层 `trade_reason:` 段（`enabled` / `distill_time` 默认 `'18:10'`） |
+| `stock-advisor/static/index.html` | 交易流水表加「理由」列 + `tradeReasonCell(t)` |
+
+#### 三条口径纪律
+
+1. **改理由 ≠ 改成交事实**：`trade_amend` 改成交事实（时刻/价/股数/方向）要重放账本、查重复；写理由**只写 reason 一列**，不回放账本、不碰成交事实、不下单。
+2. **理由原文不改写**：只去空白 / 限长 1000 / 去控制字符，**不替用户润色** —— 蒸馏要学的是当时的真实判断，替他改词等于伪造样本。AGENT_STYLE 里明确写死「reason=他的原话，照抄，别替他润色」。
+3. **没配对就不给结果**：没平仓的交易标「未平仓」，不给浮盈；卖出超出持股标 oversold。蒸馏需要「理由 + 结果」才有意义，所以用 FIFO 配对算已实现盈亏（买入笔收益率按配对份额加权）。
+
+**教训只有 adopted 才回注 agent 上下文**（`_lessons_block` 只取 `status='adopted'`）—— 未采纳/已否决的只是躺在库里，否则等于让模型自己给自己发号施令。
+
+#### 微信里怎么用
+
+```
+「给 #386 补个理由：因为花旗下调目标价」   → mcp_trading_trade_set_reason(reason=原话, trade_id=386)
+「给建滔那笔卖出补理由…」               → 不传 trade_id，传 code（+必要时 side），工具取最近一笔并回 notice
+「蒸馏一下」                            → mcp_trading_trade_distill
+「看看我的理由」                        → mcp_trading_trade_reason_list
+「我的教训」                            → mcp_trading_trade_lessons
+```
+
+#### 坑（本轮真踩的）
+
+① 🔴 **`llm_advisor.ask(system, user, ...)` 的第一个位置参数是 `system`**：本轮写成 `ask(prompt, conf=conf, system=DISTILL_SYSTEM)` → 运行时 `TypeError: ask() got multiple values for argument 'system'`。**离线测试全绿、生产才炸** —— 因为纯逻辑测试注入的是 `ask_fn(prompt)`，**根本走不到那行**。
+   正解：新增 `trade_reason_llm_test.py`，注入一个**签名与真 `llm_advisor.ask` 完全一致**的桩模块（`ask(system, user, conf=None, max_tokens=0, thinking=True, task="")`），再走 `distil_now(ask_fn=None)` 的默认分支 —— 参数绑错当场 TypeError。
+② 🔴 **生产 `config.yaml` 被烤进镜像、挂载被去掉 → 配置退回旧副本**：镜像里那份是旧副本，`llm.tiers` 还是**已下线的 nvidia 模型**（`nvidia/nemotron-3-ultra-550b-a55b`），而 `llm.model` 早就是 MiniMax。于是**所有用 `task=` 档位的 LLM 功能全部 400**（`analysis_learn` / `notice_parser` / `technique_judge` / 本轮的蒸馏）。
+   根因：叠层构建 `FROM` 旧镜像 → 继承旧 config.yaml；而部署命令又不再 `-v .../config.yaml:/opt/stock-advisor/config.yaml`，网页里改的配置写在容器可写层、**重建即丢**。
+   正解：① 恢复 config 挂载（容器重建后仍是宿主文件，改配置即生效）；② **把当前生产配置也 COPY 进镜像**（双保险：即便后续部署漏了挂载，也不会退回旧副本）；③ 合并时把镜像里缺的 `stock_picker` / `hk_sector` 两段补进宿主那份（别覆盖整份）。
+③ 🔴 **Docker 层数硬上限 125 层**：镜像链已经 117 层（1.0.21 起就是逐层叠的债），本轮按文件逐个 COPY（+11 层）→ 128 层 → `docker run` 直接报 **`max depth exceeded`**，镜像建得出来却跑不起来。
+   正解：**单次 COPY**（把要覆盖的文件放进 `payload/` 目录结构，一次 `COPY payload/ /opt/stock-advisor/`），层数回到 119。以后每次叠层都这么写。
+④ ⚠️ **`lesson_date` 不能交给库的 `CURRENT_DATE`**：库在 UTC、服务器在 +08:00，凌晨跑的蒸馏会被打上「昨天」，而「今天跑过没有」用本地日期判定 → 凌晨那几个小时会**每 5 分钟重复跑一遍、反复写库**。正解：落库时**显式写本地日期**（`save_lessons` 里 `today = datetime.now().strftime("%Y-%m-%d")`）。
+⑤ ⚠️ **并发会话同时在部署 101**：本轮部署期间，生产被连续换成 1.0.25 → 1.0.31，**我建的 `1.0.28` 标签被覆盖**、容器在我跑 E2E 中途被换掉（长请求被掐断 → 响应为空体，不是接口坏了）。
+   正解：① 叠层用**独立标签**别用顺序号（我最后用 `1.0.29`）；② 每次换容器后**重新核对运行态**（`docker inspect` 的 image id / 挂载 / 容器内文件），别假设「我刚部署的就是在跑的」；③ 对方镜像若 `FROM` 我的镜像，我的代码与配置会**沿镜像链自动继承**（实测对方 1.0.30/1.0.31 里我的功能与正确配置都在）；④ 不再为「把挂载加回去」反复重建容器 —— 双方都在 `docker rm -f` + `docker run --name stock-advisor`，撞车会把服务搞停，这个取舍交给用户定。
+⑥ 🔴 **前端函数名冲突**：`static/index.html` 里模拟盘**已有** `reasonCell`，本轮的列渲染函数若也叫 `reasonCell` 会静默覆盖 → 模拟盘理由列变空白。正解：新函数叫 `tradeReasonCell(t)`；且拼表格行用**数组 + join('')**，不用跨行模板字符串（反引号写回会丢，`<script>` 直接语法错误）。
+⑦ 🔴 **教训注入必须走 deps，不能 import app**：`_lessons_block(deps)` 在没有 deps 时直接返回 `""` —— 绝不为了读教训去 `from app import get_conn`（import app 会连库建表 + 起守护线程，单测里 import app 是禁止的，实测会让 `wx_session_test` 从 0.3s 涨到 10.3s，还会去连生产库）。
+
+#### 验证
+
+- **离线**：`trade_reason_test.py` **57/57**、`trade_reason_llm_test.py` **14/14**、`mcp/trading_mcp_test.py` **104/104**（工具数断言 21→25、WRITE_BY_FN 白名单加 `trade_set_reason`/`trade_distill`）、`wx_session_test.py` 78/78、`web_chat_async_test.py` 40/40、`trade_amend_test.py` 75/75、`trade_evidence_test.py` 54、`wx_media_test.py` 49、`mcp/trade_recorder_test.py` 36、`risk_rules_test.py` 143、`risk_arbitrator_test.py` 35、`mp_retrieval_conf_test.py` 16；前端 `trade_evidence_render_test.js` 10/10、`risk_audit_render_test.js` 23/23；`py_compile` OK
+- **真机（101，镜像 1.0.29 → 被并发会话继承进 1.0.31）**：
+  - `POST /api/trades/reason` 写理由 → `GET /api/trade-reasons?code=600737` 能看到 **FIFO 配对后的已实现盈亏**（买笔 +1.75%、卖笔 +3.36%）；同代码多笔时返回 notice「已按最近的一笔（#359）处理」
+  - `POST /api/trade-lessons/distill` 真实调 LLM：4 个样本 → 2 条教训（含 pattern / rule / evidence / sample_count / win_count），**lesson_date = 本地日期**
+  - `PATCH /api/trade-lessons/{id}` 采纳 → 走微信 agent 通道（`POST /api/notify/wx/chat`，dry_run）能**只列出已采纳的那条**（证明 MCP 25 工具 + 教训注入在生产可用）
+  - 自检数据已清空：`sa_trades.reason` 全空、`sa_trade_lessons` 0 行
+- **DB**：`sa_trades.reason TEXT NOT NULL DEFAULT ''`、`sa_trade_lessons` 表已建（含 status: new/adopted/rejected）
+
+#### 101 部署提示
+
+- 叠层镜像需 COPY：`trade_reason.py`、`app.py`、`wx_chat.py`、`web_chat.py`、`notify_events.py`、`config_schema.py`、`mcp/trading_mcp.py`、`static/index.html`（**外加并发会话的 `stock_picker.py` / `hk_sector.py`**，app.py 会 import 它们，缺了 app 起不来）
+- **必须单次 COPY**（`COPY payload/ /opt/stock-advisor/`），逐文件 COPY 会撞 125 层上限
+- **必须带 config 挂载**：`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`；并且把当前生产配置 COPY 进镜像做双保险
+- 生产 `config.yaml` 无需改（`trade_reason` 段缺省走默认值）；要调时间就加 `trade_reason.distill_time`
+- **无需新表新列**之外无需改生产配置；改 `mcp/trading_mcp.py` 或 `wx_chat.py` **必须重启容器**（MCP server 是 nanobot 拉的子进程）
+- 重启前先 `pg_terminate_backend` 掉 PG 的 idle-in-transaction（脚本 /tmp/kill_idle.sql，SQL 走文件避免引号炸）
+- 磁盘只剩 1.2G / 97%，101 上已堆 25+ 个 `stock-advisor` 镜像 —— **层数与磁盘都是债**，叠层前先看清空间
+
 ### 🇭🇰 港股进回测池 + 港股板块评分口径 + 市场规则闸门（2026-12-15，用户「1，2都做了，做完推送代码到远程，101部署起来」）
 
 **背景**：上一轮做完了「选股打分机制」（五分项），但两个硬伤：
@@ -10173,3 +10254,114 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 ③ 🔴 **`src` 列只有 16 字符**：塞不下长文案 → 用**短码**（`llm:timeout`），文案在前端映射表里。
 ④ 🔴 **PowerShell 文本管线会改字节流**：比对线上文件与仓库文件要走 Python `subprocess`
    取 blob 再算 md5，`git cat-file | git hash-object` 这种管道在 PS 5.1 下会被重编码。
+
+### 🎲 筹码分布（成本分布）接入：三角分布 + 换手率衰减（2026-12-15，用户「我看别人能分析一个股票的筹码的价格分布区间，具体是怎么做的，我们系统当前没有，优化接入」）
+
+**背景**：用户看到别家的选股工具能给出「筹码价格分布区间」，本系统没有。
+本轮补齐：① 说清别人是怎么做的（口径）② 在本系统实现并接入（HTTP 端点 + MCP 工具 + 微信路由）。
+
+#### 一、别人是怎么做「筹码价格分布区间」的（口径，不是官方数据）
+
+筹码分布**不是交易所给的官方数据**，是用成交量 + 换手率把「谁在什么价位买过」反推出来的
+统计模型。业界（通达信/东财/同花顺）口径基本一致，三步：
+
+1. **摊薄**：每个交易日的成交量按**三角密度**摊到当日 [最低价, 最高价] 价带上，
+   峰值在 (最高+最低+收盘)/3。
+2. **衰减**：当日换手率 tr = 这一天换手的流通盘比例 → 旧筹码整体乘 (1-tr) 衰减，
+   衰减掉的部分由当日新成交的筹码（按第 1 步的密度）接替：
+   `chips = chips * (1 - tr) + tr * 当日三角密度`
+3. **读数**：获利比例（现价下方筹码占比）、平均成本、90%/70% 成本区间（分位数）、
+   集中度 `(上沿-下沿)/(上沿+下沿)`、筹码峰（密度局部极大值）。
+
+**为什么自算而不是调东财官方接口**：官方口径不可解释、不可离线复现、依赖外部接口可用性
+（本轮实测 101 上官方筹码接口**不通**，见坑④）；自算口径透明、能用离线断言钉死。
+
+#### 二、数据面（101 实测，不是推测）
+
+| 问题 | 实测结论 |
+|---|---|
+| 库里能不能直接算 | **不能**：`sa_market_kline` 的 `turnover_rate` **100% 为 NULL**（同 `pct`/`amount`，见 `bt_data.py` docstring）→ 衰减模型没有输入 |
+| 换手率从哪来 | 101 `data_service /kline` 的 **f61**。101 出口东财 push2his 不通 → `source=auto` 自动退**腾讯** `newfqkline`（`source=tx`），f61 取腾讯第 8 字段 |
+| f61 真的是换手率吗 | 是（%）。用「成交量 ÷ 流通股」反算校验：600519 0.22% → 12.5 亿股（茅台 12.56 亿 ✓）；600839 15.01% → 46.2 亿股（四川长虹 ✓）；港股 02513 也有（6.01%） |
+| 港股能不能算 | 能，腾讯源同样给换手率（02513 实测 231 根，换手率无缺失） |
+| 官方口径能不能交叉校验 | **不能**：`akshare.stock_cyq_em` 与东财 `push2his .../stock/cyq/get` 从 101 都是 `RemoteDisconnected` / **404**。⇒ 本轮只有自算 + 口径写明，**没有官方对照** |
+
+#### 三、改动
+
+| 文件 | 改动 |
+|---|---|
+| `stock-advisor/chip_distribution.py`（新） | 纯计算层（零 IO）：三角 CDF、每日摊薄、换手率衰减循环、分位区间/集中度/筹码峰/密集区。**输入契约：`turnover` 是分数（0.02=2%），f61 的百分数由采集层 /100** |
+| `stock-advisor/chip_distribution_test.py`（新） | **49 项**离线断言（网格/退化/单调/拒绝路径/坏数据/一口价/全换手/零换手） |
+| `stock-advisor/app.py` | 新增 `GET /api/chip-distribution?code=&days=`（只读）：日K经 101 → 换手率转分数 → 计算 → 附 `source/notes/caveats/disclaimer` |
+| `stock-advisor/mcp/trading_mcp.py` | 新增工具 `chip_distribution`（只读，17→**26** 个工具）：打 `/api/chip-distribution`，**剥掉 curve**（120 点是给前端画的，别塞进模型上下文），后端拒绝原因原文透传 |
+| `stock-advisor/wx_chat.py` | `AGENT_STYLE` 加工具说明 + 路由硬规则「筹码/成本分布/获利比例/套牢盘/成本区间 → 先调 chip_distribution」+ 口径提醒（**模型估算、不是真实持仓，转述要带数据区间**） |
+
+#### 四、口径纪律（别让人误用）
+
+- **前复权价**：日 K 是前复权序列，分红送权会把历史成本整体平移，**与不复权口径不同**（同一只票能差几个百分点）→ 接口 `caveats` 与页面都写明。
+- **模型估算 ≠ 真实持仓成本**：密集区是概率密度。接口带 `disclaimer`，微信话术也要求转述时说清。
+- **缺数据 ≠ 填 0**：换手率缺失 > 20% 的 bar 直接**拒绝计算**并说明原因；少量缺失按「无换手」处理且在 `warnings` 点名。**不拿中位数悄悄填**。
+- **turnover 只认分数**：百分数/分数混用是静默口径错误，所以采集层负责 /100，计算层只认分数。
+- **美股不支持**：没有换手率口径 → 明确 400 报错，不给假数字。
+
+#### 五、真机数字（101，容器内直连 data_service，窗口 250 交易日 ≈ 273 根日 K）
+
+| 标的 | 现价 | 获利比例 | 平均成本 | 90% 成本区间 | 70% 成本区间 | 集中度 | 密集区 |
+|---|---|---|---|---|---|---|---|
+| 600519 贵州茅台 | 1539.80 | **99.79%** | 1361.54 | 1227.29~1471.28 | 1292.33~1418.60 | 0.090 | 1234.65~1482.05（90.9%） |
+| 600839 四川长虹 | 7.19 | **18.00%** | 8.00 | 5.75~9.19 | 7.09~9.01 | 0.230 | 8.52~9.28 / 7.89~8.26 / 6.93~7.70 |
+| 000158 常山药业 | 25.18 | **83.50%** | 23.30 | 13.08~25.87 | 23.12~25.24 | 0.328 | 主峰 24.44（76.9%） |
+| 02513 智谱（港） | 453.00 | **70.14%** | 486.35 | 303.93~1098.89 | 341.70~646.82 | 0.567 | 325~448（61.7%） |
+
+自检：600839 现价 7.19 低于均价 8.00 → 只有 18% 的筹码在现价下方（获利比例低）✓ 方向自洽；
+智谱集中度 0.567 明显比茅台 0.090 离散 ✓（新股上市不久，筹码从 300 一直换手到 1100 再回落）。
+
+#### 六、验证
+
+- 离线：`chip_distribution_test.py` **49/49**、`mcp/trading_mcp_test.py` **110/110**（+10 条筹码断言）、
+  `wx_session_test.py` **78/78**、`py_compile` 通过；容器内再跑一次 **48/48**（当时的版本）。
+- 真机（101，镜像 `stock-advisor:1.0.32`）：`GET /api/chip-distribution?code=600519` 返回真数据；
+  公网 `http://101.43.25.101:18686/api/chip-distribution?code=600839` 同；
+  **MCP stdio 握手**：`TOOLS(26)` 含 `chip_distribution`，实调返回 `获利=99.79% 均价=1361.54 90%=[1227.29,1471.28]`；
+  微信入站轮询正常（`poll_count=2, last_error=null`）。
+
+#### 七、坑（本轮真踩）
+
+① 🔴 **`run_code` 默认 120s 会把远程脚本掐断**：`docker stop` 本身就可能占十几秒，脚本被砍在中间 →
+   容器停在旧镜像上、看起来「什么都没发生」。**长任务要把 `timeout_ms` 传给 `run_code` 本身**（不是只传给 `tools.bash`）。
+② 🔴 **101 上有并发会话在部署**：本轮期间对方连出 1.0.27~1.0.30（几分钟一个）并**重建了容器**。
+   叠层前必须 `diff` 运行容器里的文件与仓库文件（只差我这轮的改动才安全），
+   否则一 COPY 就把别人的新工作冲掉。本轮实测：我的 app.py/wx_chat.py/trading_mcp.py 与运行容器**只差筹码改动** ✓。
+③ ⚠️ **密集区会互相重叠**：茅台三个峰（1296/1304/1376）的带宽互相套着，第一条就占 90.89%，
+   另外两条是它的子集 —— 看着像三个密集区，其实是一大片。**已改成「重叠区间合并」**，
+   合并后 600839 给出三个互不重叠的密集区。
+④ ⚠️ **官方筹码接口从 101 不通**（`stock_cyq_em` → RemoteDisconnected；东财 cyq 接口 → 404）。
+   ⇒ 本轮**没有官方对照**，口径只能自证 + 写明。想交叉校验得另找出口或改走本机（但本机不通东财）。
+⑤ ⚠️ **全程同价（一字板）→ 价格网格只剩 1 层** → 插值/分位全部失去意义。
+   正解：把区间撑开一格重建网格，而不是报错或让插值静默退化。
+⑥ 🔴 **写文件时别用 JS 模板字符串包 Python 源码**：源码里的反引号会**截断模板字符串**，
+   表现为 `expecting '}'`。改用「行数组 + join('\n')」。
+⑦ ⚠️ **PowerShell 5.1 的转义**：`\_`、反引号、`&&` 都会咬人；远程脚本统一走 `_remote.py`（base64 传输）。
+
+#### 八、部署（101）
+
+- `stock-advisor:1.0.31`（FROM **1.0.30**，COPY 4 个文件：chip_distribution.py / app.py / wx_chat.py / mcp/trading_mcp.py）
+  → `stock-advisor:1.0.32`（FROM **1.0.31**，只换 chip_distribution.py）→ **当前运行中，healthy，restarts=0**。
+- 容器参数**照抄**现有容器（restart unless-stopped / log 10m×3 / health-cmd / -p 18686:8686 -p 8900:8900 /
+  两个卷 / TZ / PYTHONPATH / NO_PROXY），**只换镜像 tag**。
+- **重建前先清 PG 残留 `idle in transaction`**（本轮清掉 1 个攥 `sa_mp_articles` 的后端）：
+  容器被 `rm -f` 后残留后端会攥表锁，把下一个实例的启动拖死（上次踩过）。
+- **改了 app.py → 必须重启容器**；本轮没改 `mcp/trading_mcp.py` 之外的东西 → nanobot 的 MCP 配置不用动
+  （MCP 是 stdio 拉起 `mcp/trading_mcp.py`，随容器重启自动加载新工具）。
+
+#### 九、遗留 / 待用户裁决
+
+- ⚠️ **生产的容器内存上限没了**：当前容器 `HostConfig.Memory=0`，即 2026-12-10 定的
+  `--memory 2400m --memory-swap 2400m`（OOM 加固）**已被并发会话的重建冲掉**。
+  本轮**故意没改**（不是我的范围，且突然加内存上限可能把对方新代码打成 OOM 循环）→ 需要时再加回。
+- ⚠️ **1.0.30 把生产 `config.yaml`（含明文密钥）烤进了镜像层**（`COPY payload/ ... config.yaml`）。
+  不在 git 里，但镜像层里有 → 轮换密钥时要连镜像一起清。
+- **未推 git**（AGENTS.md §0：推送/提交到远端必须先问）。
+- **网页端还没做可视化入口**（900KB 单文件 `static/index.html`，27 个 tab；本轮只接了微信 + HTTP）。
+  需要的话再加一个「筹码分布」tab（分布曲线 + 密集区条形图）。
+

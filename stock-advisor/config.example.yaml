@@ -5,6 +5,13 @@
 #
 # 网页「新闻」标签页也可修改以下配置（保存后下一轮抓取生效）
 
+# 交易理由蒸馏（2026-12-15）：把你手写的交易理由（微信里补的那些）
+# 连同配对后的已实现盈亏一起蒸馏，产出可复用的交易教训。
+# 只有被采纳（adopted）的教训才会进入 agent 的上下文。
+trade_reason:
+  enabled: true
+  distill_time: '18:10'
+
 news:
   channels:
     eastmoney: {enabled: true, min_interval: 1.0}

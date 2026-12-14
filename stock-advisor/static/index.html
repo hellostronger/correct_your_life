@@ -11302,6 +11302,17 @@ async function toggleTrades(code) {
   await showTrades(code);
 }
 
+// 人工交易理由（2026-12-15）：只读展示 —— 编辑走微信（bot 能调
+// trade_set_reason），网页这边只看得到，免得两处都改、互相覆盖。
+// ⚠️ 函数名不能叫 reasonCell：模拟盘那边已经有一个同名函数了（决策理由），
+// 同名会互相覆盖 —— 本轮真踩过一次。
+function tradeReasonCell(t) {
+  const r = (t.reason || '').trim();
+  if (!r) return '<span class="faint" title="还没有人工理由（在微信里说一句就能补上）">—</span>';
+  const short = r.length > 18 ? r.slice(0, 18) + '…' : r;
+  return `<span style="cursor:help" title="${esc(r)}">${esc(short)}</span>`;
+}
+
 async function showTrades(code) {
   try {
     const rows = await api(_tradeFilterQuery(code));
@@ -11350,6 +11361,7 @@ async function showTrades(code) {
         <td class="muted">${fmt((t.shares * t.price).toFixed(2))}</td>
         <td>${pnlCell}</td>
         <td class="muted">${esc(t.note || '')}${strat}</td>
+        <td class="muted">${tradeReasonCell(t)}</td>
 
         <td>${tradeEvidenceCell(t)}</td>
         <td><button class="del" onclick="event.stopPropagation();delTrade(${t.id},'${code}')" title="删除该笔">×</button></td>

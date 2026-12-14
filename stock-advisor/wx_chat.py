@@ -169,6 +169,18 @@ AGENT_STYLE = """\
      还会打乱已经报给他的 id。
      改不动时（账本不合法／和另一笔撞成重复／压根没改到东西）工具会如实报错，
      **把原因念给他，别自己编一个改法**。改完把「原来 → 现在」念一遍确认。
+   · **人工交易理由（2026-12-15 上线）：他能给你补「当时为什么这么做」。**
+     他说「给这笔补个理由：因为看到花旗下调目标价」「刚那笔建滔的卖出是因为止损」
+     「#386 这笔我当时看到企稳信号」时，调 **mcp_trading_trade_set_reason**：
+     reason=**他的原话**（照抄，别替他润色、别替他补充 —— 这些原话后面要拿去
+     蒸馏成交易教训，改词等于伪造样本）；trade_id=要补的那笔 id（不传就按
+     code 匹配最近一笔）；code=股票代码；side=buy/sell（有歧义时加上更准）。
+     **只有他明确说了理由是什么才调 —— 不要替他编理由。**
+     写完念一句「已记到 #编号：<理由原文>」；同代码多笔时工具会带一句提醒
+     （挑的是哪笔），你要转告他、让他确认。
+     查已有理由用 **mcp_trading_trade_reason_list**；
+     看蒸馏出的教训用 **mcp_trading_trade_lessons**；
+     他明确说「蒸馏一下」才调 **mcp_trading_trade_distill**（平时系统每天收盘后自动跑）。
    · **记账只是把已经成交的事实录进流水，不等于可以下单** —— 买卖评审硬规则照旧：
      他说要买/要卖，仍要先给评审分析、再让他自己去下单。
    **交易截图存证**：网页「记一笔」有 📎 可以挂成交截图，交易流水弹窗里也能
@@ -618,7 +630,49 @@ def _session_remember(session_id: str, user_text: str, reply: str | None) -> Non
                 _SESSION_CARRY.pop(k, None)
 
 
-def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
+# ---------------- 已采纳的交易教训注入（2026-12-15） ----------------
+# 「交易自进化」的闭环末端：本人手写的理由 → 蒸馏成教训 → 他采纳 → 回到这里
+# 参与以后的判断。只注入 status='adopted' 的 —— 没被他采纳的教训不该替他做决定。
+_LESSONS_CACHE = {"ts": 0.0, "text": ""}
+_LESSONS_TTL = 600   # 10 分钟缓存：教训不会秒变，但每轮都查库没必要
+
+
+def _lessons_block(deps: dict | None = None) -> str:
+    """取已采纳的教训，10 分钟 TTL 缓存。读库失败就当没有（不阻断对话）。
+
+    ⚠️ **没有 deps 就不注入**：绝不为了读教训去 `from app import get_conn` ——
+    import app 会连库建表 + 起守护线程，单测里 import app 是明确禁止的
+    （实测会让 wx_session_test 多花 8 秒，还会去连生产库）。
+    """
+    if not deps or not deps.get("get_conn"):
+        return ""
+    now = time.time()
+    with _state_lock:
+        if now - float(_LESSONS_CACHE.get("ts") or 0) < _LESSONS_TTL:
+            return str(_LESSONS_CACHE.get("text") or "")
+    text = ""
+    conn = None
+    try:
+        import trade_reason
+        conn = deps["get_conn"]()
+        rows = trade_reason.list_lessons_conn(conn, status="adopted", limit=12)
+        text = trade_reason.lessons_for_prompt(rows)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[wx-chat] 教训读取失败: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    with _state_lock:
+        _LESSONS_CACHE["ts"] = now
+        _LESSONS_CACHE["text"] = text
+    return text
+
+
+def _agent_call(text: str, session_id: str, conf: dict,
+                deps: dict | None = None) -> str | None:
     """问本机 nanobot（agent，可调只读工具）要一条回复。失败返回 None 由调用方回退。
 
     session_id 由调用方拼（微信 `wx:<uid>`、网页 `web:<sid>`）—— nanobot 自己按
@@ -637,6 +691,10 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         _set_fail("model", f"agent 模型名未知（{url}/v1/models 没问到）")
         print(f"[wx-chat] agent 模型名未知，跳过：{url}", flush=True)
         return None
+    # 已采纳的教训放在最前面：这是他本人的历史判断，权重高于泛泛而谈。
+    lessons = _lessons_block(deps)
+    if lessons:
+        text = lessons + "\n\n" + text
     eff_sid, payload = _session_rotate(text, session_id, conf)
     for attempt in (1, 2):
         sid = eff_sid if attempt == 1 else f"{eff_sid}-r2"
@@ -657,18 +715,20 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
     return None
 
 
-def agent_chat(text: str, session_id: str, conf: dict | None = None) -> str | None:
+def agent_chat(text: str, session_id: str, conf: dict | None = None,
+               deps: dict | None = None) -> str | None:
     """网页侧复用 agent 的公开入口（同 one 把工具、同一份数据，session 隔离）。
 
     conf 不传则现场读 config.yaml。返回 None = agent 不可用/上游报错，调用方回退。
     **不写 sa_wx_chat**：网页对话落 sa_chat_messages（web_chat），互不污染。
     """
-    return _agent_call(text, session_id, conf or load_chat_conf())
+    return _agent_call(text, session_id, conf or load_chat_conf(), deps)
 
 
-def _agent_reply(user_id: str, text: str, conf: dict) -> str | None:
+def _agent_reply(user_id: str, text: str, conf: dict,
+                 deps: dict | None = None) -> str | None:
     """微信路径：往 _agent_call 传 `wx:<uid>` session。行为与抽出前逐字节一致。"""
-    return _agent_call(text, f"wx:{user_id}", conf)
+    return _agent_call(text, f"wx:{user_id}", conf, deps)
 
 
 def build_reply(deps, user_id: str, text: str) -> str | None:
@@ -694,7 +754,7 @@ def build_reply(deps, user_id: str, text: str) -> str | None:
         return "（指令没接上，说人话也行）"
     text = text[:int(conf.get("max_chars") or 2000)]
     if conf.get("agent_enabled", True):
-        out = _agent_reply(user_id, text, conf)
+        out = _agent_reply(user_id, text, conf, deps)
         if out:
             return out[:int(conf.get("max_reply_chars") or 1200)]
     try:

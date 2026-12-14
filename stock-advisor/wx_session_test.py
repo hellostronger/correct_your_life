@@ -248,7 +248,7 @@ _orig_match = wx_chat.match_command
 _orig_agent_call = wx_chat._agent_call
 wx_chat._history = lambda deps, uid, turns: "（这是第一次对话）"
 wx_chat.match_command = lambda text: None
-wx_chat._agent_call = lambda text, sid, conf: None
+wx_chat._agent_call = lambda text, sid, conf, deps=None: None
 
 import llm_advisor
 
@@ -281,7 +281,7 @@ llm_advisor.ask = lambda *a, **kw: "正常回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "正常回答", "单轮 LLM 正常时照常返回")
 
-wx_chat._agent_call = lambda text, sid, conf: "agent 回答"
+wx_chat._agent_call = lambda text, sid, conf, deps=None: "agent 回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "agent 回答", "agent 可用时优先用 agent")
 

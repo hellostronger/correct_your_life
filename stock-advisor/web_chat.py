@@ -147,7 +147,8 @@ def generate_reply(deps, conf: dict, sid: str, agent_text: str) -> None:
     import wx_chat  # 延迟导入：wx_chat 不依赖本模块，只防初始化顺序问题
     reply, src = None, "agent"
     try:
-        reply = wx_chat.agent_chat(agent_text, sid)
+        # deps 传下去：wx_chat 用它读「已采纳的交易教训」回注进上下文。
+        reply = wx_chat.agent_chat(agent_text, sid, deps=deps)
     except Exception as exc:
         print(f"[web-chat] agent 调用异常: {type(exc).__name__}: {exc}", flush=True)
         reply = None

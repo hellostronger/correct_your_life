@@ -83,6 +83,7 @@ import skill_api
 import trade_snapshot
 import trade_evidence
 import trade_amend
+import trade_reason
 import risk_rules
 import stock_picker
 import hk_sector
@@ -772,6 +773,12 @@ def init_db():
         ddl += daily_pnl.DDL
     except Exception as exc:
         print(f"[init_db] 盈亏日历 DDL 跳过: {exc}", flush=True)
+    # 人工交易理由 + 理由蒸馏（2026-12-15）：sa_trades 加 reason 列、新建 sa_trade_lessons。
+    # ⚠️ 改 schema 需用户授权：本次已获用户明确同意（他要「每条交易记录加一条人工交易理由」）。
+    try:
+        ddl += trade_reason.DDL
+    except Exception as exc:
+        print(f"[init_db] 交易理由 DDL 跳过: {exc}", flush=True)
     # 分钟级蜡烛K线（2026-11-23 用户裁决「必须经 101 取数、获取过的落库」）：
     # sa_kline_minute，kline_candle.py 自带 DDL（幂等）；新浪源经 101，
     # 历史日期库命中即回、当天重拉覆盖。
@@ -1890,7 +1897,10 @@ def calc_position(trades: list[dict]) -> dict:
 
 def _query_trades(code: str | None = None, start: str | None = None,
                   end: str | None = None) -> list[dict]:
+    # 2026-12-15：带出人工交易理由（trade_reason.DDL 在 init_db 里加的列，
+    # 启动时 ALTER ... IF NOT EXISTS 建好；这里直接 SELECT 即可）。
     sql = ("SELECT t.id, t.code, t.trade_date, t.side, t.shares, t.price, t.note, "
+           "t.reason, "
            "t.created_at, t.strategy_id, t.strategy_triggered_at, t.strategy_peak_price, "
            "t.img_name, "
            "t.strategy_ladder_step, "
@@ -3465,6 +3475,96 @@ def amend_trade(trade_id: int, body: TradeAmendIn):
             "summary": summary, "before": before, "after": after,
             "img_name": before["img_name"],
             "img_url": (f"/api/trades/evidence/{before['img_name']}" if before["img_name"] else "")}
+
+
+
+# ---------------- 人工交易理由 + 理由蒸馏（2026-12-15） ----------------
+# 每笔实盘交易挂一条「人工交易理由」：他在微信里说一句就记上，供后续蒸馏成教训。
+# ⚠️ 与 trade_amend 分工明确：trade_amend 改的是**成交事实**（时刻/价/股数/方向），
+# 要重放账本、要查重复；这里**只写 reason 一列**，不回放账本、不碰成交事实。
+# ⚠️ 不复用现有 note 列：生产 310 笔里 174 笔已被自动备注占用，人工/自动混一起
+# 就再也分不清哪些是「人说的」—— 而蒸馏要学的恰恰是人的判断。
+
+
+class TradeReasonIn(BaseModel):
+    reason: str = Field(default="", max_length=2000, description="人工交易理由（原文，不润色）")
+    trade_id: int | None = Field(default=None, description="交易 id；不传就按 code 匹配最近一笔")
+    code: str = Field(default="", description="股票代码（没给 id 时用）")
+    side: str = Field(default="", description="方向 buy/sell（辅助消歧）")
+    source: str = Field(default="api", max_length=40, description="来源标记：api / wx / agent")
+
+
+class LessonStatusIn(BaseModel):
+    status: str = Field(default="", description="adopted（采纳，会回注到 agent 上下文）/ rejected / new")
+
+
+@app.patch("/api/trades/{trade_id}/reason")
+def set_trade_reason(trade_id: int, body: TradeReasonIn):
+    """给**指定 id** 的那笔交易写/改人工交易理由。
+
+    只写 reason 一列：不重放账本、不校验持股、不碰价/股数/方向。
+    理由原文存，不替他改词 —— 蒸馏要学的是当时的真实判断。
+    """
+    res = trade_reason.set_reason(trade_id, body.reason)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "写理由失败")
+    return {"ok": True, **res}
+
+
+@app.post("/api/trades/reason")
+def set_trade_reason_auto(body: TradeReasonIn):
+    """**不指定 id**：按股票代码匹配最近一笔写理由。
+
+    同代码有多笔时按最近的一笔处理，并在 notice 里说清挑的是哪个 id
+    （用户裁决「id 或代码都能说，agent 自己判断」—— 但不默默贴错）。
+    """
+    trades = trade_reason.list_trades_with_reason(code=body.code, limit=200)
+    row, note = trade_reason.pick_target(trades, trade_id=body.trade_id,
+                                        code=body.code, side=body.side)
+    if row is None:
+        raise HTTPException(400, note or "没找到对应的交易")
+    res = trade_reason.set_reason(int(row["id"]), body.reason)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "写理由失败")
+    out = {"ok": True, **res}
+    if note:
+        out["notice"] = note
+    return out
+
+
+@app.get("/api/trade-reasons")
+def list_trade_reasons(code: str = "", limit: int = 100):
+    """带人工理由的交易流水 + 配对后的已实现结果（蒸馏的输入）。"""
+    trades = trade_reason.list_trades_with_reason(code=code, limit=limit)
+    samples = trade_reason.build_samples(trades)
+    return {"count": len(samples), "items": samples,
+            "trades": trades,
+            "note": "只列有理由的（无理由的不进蒸馏样本）"}
+
+
+@app.get("/api/trade-lessons")
+def list_trade_lessons(status: str = "", limit: int = 50):
+    """蒸馏出的教训。只有 status=adopted 的会回注到 agent 上下文。"""
+    rows = trade_reason.list_lessons(status=status, limit=limit)
+    return {"count": len(rows), "items": rows}
+
+
+@app.patch("/api/trade-lessons/{lesson_id}")
+def update_trade_lesson(lesson_id: int, body: LessonStatusIn):
+    """采纳 / 否决一条教训。采纳后才会进入 agent 的上下文。"""
+    res = trade_reason.set_lesson_status(lesson_id, body.status)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "更新失败")
+    return res
+
+
+@app.post("/api/trade-lessons/distill")
+def distill_trade_reasons():
+    """手动跑一次理由蒸馏（定时任务每天也会自动跑一次）。"""
+    res = trade_reason.distil_now()
+    if not res.get("ok") and not res.get("skipped"):
+        raise HTTPException(502, res.get("error") or "蒸馏失败")
+    return res
 
 
 @app.delete("/api/holdings/{code}")
@@ -14689,6 +14789,52 @@ if _BOOTSTRAP:
         print(f"[wx] notifystart 未成功（{_wx_session_state.get('error')}），"
               f"微信推送可能失败", flush=True)
 
+# ---------------- 交易理由蒸馏（每日自动，2026-12-15 用户裁决「每天定时自动跑」） ----------------
+# 输入：每笔实盘交易**人工手写**的理由 + FIFO 配对后的已实现盈亏。
+# 输出：sa_trade_lessons 里的交易教训；**只有被采纳（adopted）的才回注到 agent 上下文**。
+# 不自动下单、不自动采纳 —— 教训只是建议层，采纳与否由本人决定。
+
+
+def _trade_distill_conf() -> dict:
+    """trade_reason 段（config.yaml 顶层）。缺段/坏值 → 走默认。"""
+    c = _conf_section("trade_reason")
+    return {"enabled": bool(c.get("enabled", True)),
+            "distill_time": str(c.get("distill_time") or "18:10")}
+
+
+def _trade_distill_loop():
+    """每天到点跑一次「人工理由 → 交易教训」蒸馏。
+
+    每 5 分钟醒一次：**到点**且**今天还没蒸馏过**才跑。
+    「今天跑过没有」看 sa_trade_lessons 的 lesson_date —— 所以重启容器不会重复跑，
+    错过了点（容器当时没开）当天晚些时候会补跑一次。
+    """
+    while True:
+        try:
+            conf = _trade_distill_conf()
+            if conf.get("enabled"):
+                hhmm = _parse_hhmm(conf.get("distill_time"))
+                now = datetime.now()
+                if hhmm and (now.hour, now.minute) >= hhmm:
+                    if not trade_reason.distilled_today():
+                        try:
+                            res = trade_reason.distil_now()
+                            print("[trade-reason] 蒸馏: %s" % res, flush=True)
+                            if res.get("ok") and res.get("titles"):
+                                notifier.notify(
+                                    "交易理由蒸馏完成",
+                                    "新提炼 %d 条教训（采纳后才会进 agent 上下文）：\n%s"
+                                    % (len(res["titles"]),
+                                       "\n".join("- %s" % t for t in res["titles"])),
+                                    event="trade_reason")
+                        except Exception as exc:  # noqa: BLE001
+                            print("[trade-reason] 蒸馏失败: %s: %s"
+                                  % (type(exc).__name__, exc), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(300)
+
+
 # 自动新闻抓取后台线程（fetch_interval_minutes=0 时轮内直接跳过）
 _start_daemon(_auto_fetch_loop, "sa_auto_fetch")
 
@@ -14704,6 +14850,9 @@ _start_daemon(_xhs_auto_loop, "sa_xhs")
 # 模型发布监控后台线程（GitHub releases + HuggingFace 上传 → sa_news；
 # 多主体：zai→02513、minimax→00100；model_watch.interval_minutes=0 时轮内直接跳过）
 _start_daemon(_model_watch_loop, "sa_model_watch")
+
+# 交易理由蒸馏后台线程（每天一次，跑到点且今天没跑过才执行）
+_start_daemon(_trade_distill_loop, "sa_trade_distill")
 
 # 止盈策略监控后台线程（交易时段每 60s 扫一次，触发即通知）
 _start_daemon(_strategy_loop, "sa_strategy")

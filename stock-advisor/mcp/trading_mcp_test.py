@@ -125,9 +125,12 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           "sector_rank", "stock_screen", "stock_candidates", "trade_review",
           "inst_signals", "market_context",
           # 2026-12-13：机器人自己记账 + 矫正（写操作，都由用户裁决放开）
-          "trade_add", "trade_delete", "trade_amend", "trade_list"}
+          "trade_add", "trade_delete", "trade_amend", "trade_list",
+          # 2026-12-15：人工交易理由 + 理由蒸馏
+          "trade_set_reason", "trade_reason_list", "trade_lessons",
+          "trade_distill"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 21 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 25 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -189,8 +192,12 @@ for node in ast.walk(tree):
 ck(not app_imports, f"不 import app，实际 {app_imports or '无'}")
 
 # 写动词必须**只**出现在被用户裁决放开的那几个工具里（AST 级：按函数归属判定）
+# 2026-12-15：用户裁决放开 trade_set_reason（补人工理由，写 sa_trades.reason 一列）
+# 与 trade_distill（跑蒸馏，写 sa_trade_lessons）—— 两者都不碰成交事实、不下单。
 WRITE_BY_FN = {"watchlist_add": {"post"}, "trade_add": {"post"},
-               "trade_delete": {"delete"}, "trade_amend": {"patch"}}
+               "trade_delete": {"delete"}, "trade_amend": {"patch"},
+               "trade_set_reason": {"post", "patch"},
+               "trade_distill": {"post"}}
 NAME2VERB = {"_post": "post", "_patch": "patch", "_delete": "delete"}
 fn_of = {}
 for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
@@ -215,8 +222,9 @@ ck("put" not in all_verbs, "没有 put 写操作")
 ck("request" not in all_verbs, "没有裸 requests.request 写操作")
 
 mod_doc = ast.get_docstring(tree) or ""
-ck("写操作只有这几处" in mod_doc and "watchlist_add" in mod_doc and "trade_amend" in mod_doc,
-   "模块头如实声明写操作清单")
+ck("写操作只有这几处" in mod_doc and "watchlist_add" in mod_doc and "trade_amend" in mod_doc
+   and "trade_set_reason" in mod_doc,
+   "模块头如实声明写操作清单（含新增的 trade_set_reason）")
 ck("不下单" in mod_doc and "不 import app" in mod_doc, "红线其余部分保持")
 ck("仍然不下单" in mod_doc, "模块头明说仍然不下单")
 

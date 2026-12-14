@@ -7,6 +7,9 @@
   - trade_amend    **改** sa_trades 已有那一行（2026-12-13 用户裁决「除了记账还要
                    包含矫正」：agent 从截图读出的成交时刻常差几十秒，要能**改**，
                    而不是删了重记 —— 删了会把这笔挂着的截图存证一起删掉）
+  - trade_set_reason 给 sa_trades 已有那一行补「人工交易理由」（2026-12-15 用户裁决
+                   「每条交易记录多加一条人工交易理由，我可以通过跟微信机器人对话
+                   更新这个理由」）—— **只写 reason 一列**，不改成交事实
   **仍然不下单**（不碰券商）、不改配置、不 import app，其余工具全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
@@ -19,6 +22,10 @@
   - stock_candidates GET /api/discover/candidates      挖掘候选池 + 新股（带证据）
   - trade_review   GET /api/trade-review               拟执行买卖的只读评审
   - inst_signals   GET /api/inst/signals/{code}         研报评级 + 机构/社保持仓
+  - trade_set_reason PATCH /api/trades/{id}/reason      给某笔写人工交易理由
+  - trade_reason_list GET /api/trade-reasons            查有理由的交易（蒸馏原料）
+  - trade_lessons  GET /api/trade-lessons               查蒸馏出的交易教训
+  - trade_distill  POST /api/trade-lessons/distill      立刻跑一次理由蒸馏
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
@@ -941,6 +948,168 @@ def _market_context_impl() -> str:
     out["note"] = ("温度=PE十年分位，不是涨跌预测；宏观摘要带数据日，转述要带日期；"
                    "表格格式自己改写成短句")
     return json.dumps(out, ensure_ascii=False)
+
+
+
+# ---------------- 人工交易理由 + 理由蒸馏（2026-12-15） ----------------
+
+@mcp.tool()
+def trade_set_reason(reason: str, trade_id: int = None, code: str = "",
+                     side: str = "") -> str:
+    """**给已记的某笔成交补上「当时为什么这么做」**（人工交易理由）。
+
+    什么时候用：他说「给这笔补个理由：因为看到花旗下调目标价」
+    「刚那笔建滔的卖出，理由是止损」「#386 这笔是因为看到企稳信号」。
+    **只在他明确说了理由是什么时才调** —— 不要替他编理由。
+
+    reason = 理由原文。**照抄他的话，别替他润色、别替他补充**：
+    这些原话后面要拿去蒸馏成交易教训，替他改词就等于伪造样本。
+    trade_id = 要补的那笔 id。**不传就按 code 匹配最近一笔**；
+    同代码有多笔时返回里会带一句提醒（挑的是哪笔），念给他听、让他确认。
+    code = 股票代码（没给 id 时用它匹配）。
+    side = buy / sell（有歧义时加上更准）。
+
+    ⚠️ 这**只写理由一列**，不改成交价/股数/时刻 —— 那些用 trade_amend。
+    写完把「已记到 #编号」和理由原文念给他确认，别默默吞掉。
+    """
+    text = str(reason or "").strip()
+    if not text:
+        return json.dumps({"ok": False, "error": "没说他为什么这么做，别替他编"},
+                          ensure_ascii=False)
+    payload = {"reason": text, "source": "agent"}
+    if trade_id:
+        try:
+            data = _patch("/api/trades/%d/reason" % int(trade_id), payload)
+        except requests.HTTPError as exc:
+            detail = ""
+            if exc.response is not None:
+                try:
+                    detail = exc.response.json().get("detail", "")
+                except Exception:
+                    detail = (exc.response.text or "")[:200]
+            return json.dumps({"ok": False,
+                               "error": detail or ("HTTP %s" % getattr(
+                                   exc.response, "status_code", "?"))},
+                              ensure_ascii=False)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"ok": False, "error": "%s: %s"
+                               % (type(exc).__name__, exc)}, ensure_ascii=False)
+        return json.dumps({"ok": True, "trade_id": int(trade_id),
+                           "reason": data.get("reason") or text}, ensure_ascii=False)
+    payload["code"] = str(code or "").strip()
+    if side:
+        payload["side"] = str(side).strip()
+    try:
+        data = _post("/api/trades/reason", payload)
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(
+                               exc.response, "status_code", "?"))},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    out = {"ok": True, "trade_id": data.get("trade_id"),
+           "reason": data.get("reason") or text}
+    if data.get("notice"):
+        out["notice"] = data.get("notice")
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
+def trade_reason_list(code: str = "", limit: int = 20) -> str:
+    """查**已经写了人工理由**的交易记录（带配对后的已实现盈亏）。
+
+    什么时候用：他说「我之前给哪些单写过理由」「这票我为什么买过」
+    「看看我的理由有没有用」。
+    code = 只看某只票（留空看全部）。
+    返回里 closed=false 的表示还没平仓（**没有已实现结果**）。
+    """
+    try:
+        q = "/api/trade-reasons?limit=%d" % max(1, min(int(limit or 20), 200))
+        if str(code or "").strip():
+            q += "&code=" + str(code).strip()
+        data = _get(q)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "查交易理由失败：%s" % exc}, ensure_ascii=False)
+    items = data.get("items") if isinstance(data, dict) else []
+    out = []
+    for r in items or []:
+        if not isinstance(r, dict):
+            continue
+        out.append({"id": r.get("id"), "code": r.get("code"),
+                    "side": r.get("side"), "shares": r.get("shares"),
+                    "price": r.get("price"), "trade_date": r.get("trade_date"),
+                    "reason": (r.get("reason") or "")[:200],
+                    "closed": r.get("closed"),
+                    "realized_pct": r.get("realized_pct")})
+    return _cap({"count": len(out), "items": out})
+
+
+@mcp.tool()
+def trade_lessons(status: str = "", limit: int = 20) -> str:
+    """查**蒸馏出来的交易教训**（从他自己手写的理由里提炼的模式）。
+
+    什么时候用：他说「我最近学到什么」「总结一下我的交易教训」
+    「之前蒸馏出来的东西还在吗」。
+    status = 只看某个状态（adopted=已采纳、new=待定、rejected=已否决；留空看全部）。
+    ⚠️ 只有 adopted 的会进 agent 的上下文；new/rejected 只是躺在库里。
+    """
+    try:
+        q = "/api/trade-lessons?limit=%d" % max(1, min(int(limit or 20), 200))
+        if str(status or "").strip():
+            q += "&status=" + str(status).strip()
+        data = _get(q)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "查交易教训失败：%s" % exc}, ensure_ascii=False)
+    items = data.get("items") if isinstance(data, dict) else []
+    out = []
+    for r in items or []:
+        if not isinstance(r, dict):
+            continue
+        out.append({"id": r.get("id"), "title": r.get("title"),
+                    "scope": r.get("scope"), "code": r.get("code"),
+                    "side": r.get("side"), "pattern": (r.get("pattern") or "")[:200],
+                    "rule": (r.get("rule") or "")[:150],
+                    "sample_count": r.get("sample_count"),
+                    "win_count": r.get("win_count"),
+                    "status": r.get("status"),
+                    "lesson_date": r.get("lesson_date")})
+    return _cap({"count": len(out), "items": out})
+
+
+@mcp.tool()
+def trade_distill() -> str:
+    """**现在就跑一次**「人工理由 → 交易教训」蒸馏。
+
+    什么时候用：他明确说「蒸馏一下」「总结我的交易教训」「看看我的理由能学到什么」。
+    平时不用调 —— 系统每天收盘后会自动跑一次（默认 18:10）。
+    蒸馏要有**人工理由**才有原料；一条都没有会如实说「没有可蒸馏的样本」。
+    产出的教训默认是 new（待定），**要他采纳（adopted）才会进 agent 上下文**。
+    """
+    try:
+        data = _post("/api/trade-lessons/distill", {})
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(
+                               exc.response, "status_code", "?"))},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    return _cap(data)
 
 
 if __name__ == "__main__":
