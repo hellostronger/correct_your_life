@@ -203,9 +203,9 @@ EVENTS: dict[str, dict[str, Any]] = {
         "label": "📅 财经日历",
         "group": "事件 / 日历",
         "default": {"wx": True, "email": True},
-        "help": "非农 / 交割日 / 四巫 / LPR 本地推算，中/美 CPI 公布时间、持仓及所属"
+        "help": "非农 / 交割日 / 四巫 / LPR / FOMC 本地推算，国内外重大数据（白名单）公布时间、持仓及所属"
                 "板块 A股/美股龙头财报披露时间自动同步，美国中期选举、两会开幕，"
-                "以及手动补录的 FOMC。",
+                "以及手动补录的自定义事件。",
         "source": "econ_calendar.check_calendar_once()",
     },
     "macro_rate": {

@@ -551,7 +551,7 @@ def init_db():
         ON sa_paper_strategy_exits (code, exit_date DESC);
     CREATE INDEX IF NOT EXISTS idx_sa_paper_se_bind
         ON sa_paper_strategy_exits (binding_id, exit_date DESC);
-    -- 财经日历手动事件（FOMC/CPI 等非规则日期；规则事件由 econ_calendar 本地生成）
+    -- 财经日历手动事件（自定义特殊事件；FOMC/中·美 CPI 等已由 econ_calendar 自动生成）
     CREATE TABLE IF NOT EXISTS sa_calendar_events (
         id          BIGSERIAL PRIMARY KEY,
         event_date  DATE NOT NULL,
@@ -4733,7 +4733,7 @@ class CalendarEventIn(BaseModel):
 
 @app.get("/api/calendar")
 def calendar_upcoming(months: int = 3):
-    """未来 N 个月的财经日历（规则事件自动生成 + 手动事件 + CPI 同步，按日期排序）。"""
+    """未来 N 个月的财经日历（规则事件 + 手动 + 宏观数据 + 财报排期，按日期排序）。"""
     months = max(1, min(months, 6))
     with get_conn() as conn:
         events = econ_calendar.upcoming_events(conn, months=months)
@@ -5481,9 +5481,9 @@ def _earn_roster() -> dict:
 
 @app.post("/api/calendar/sync")
 def calendar_sync_all():
-    """手动触发日历数据同步（CPI 排期 + 财报排期），后台跑，完成后页面「刷新」可见。
+    """手动触发日历数据同步（宏观数据排期 + 财报排期），后台跑，完成后页面「刷新」可见。
 
-    - CPI：逐日扫百度经济日历，窗口 calendar.sync_days（默认 60 天），约半分钟。
+    - 宏观数据：逐日扫百度经济日历（白名单，中/美/欧/日约 30 类），窗口 calendar.sync_days（默认 60 天），约 1 分钟。
     - 财报：A股预约披露（东财）+ 美股财报日历（Nasdaq），窗口 calendar.earn_days
       （默认 60 天）；板块龙头映射仅在首次/持仓变化时调 LLM（可能几分钟）。
     两边各自互斥；已有任务在跑时返回 busy，不排队。
@@ -5548,10 +5548,10 @@ def _calendar_loop():
 
 
 def _econ_sync_loop():
-    """日历数据同步守护线程（CPI + 财报排期）：每 sync_interval_hours（默认 24h，可网页改）
+    """日历数据同步守护线程（宏观数据 + 财报排期）：每 sync_interval_hours（默认 24h，可网页改）
     滚动同步一轮。
 
-    为什么独立线程：CPI 全窗口扫描约 60 次请求、半分钟左右；财报一轮约 45 次
+    为什么独立线程：宏观数据全窗口扫描约 60 次请求、1 分钟左右；财报一轮约 45 次
     Nasdaq 请求 +（仅首次/持仓变动）一次 LLM 映射，可能几分钟。塞进
     _calendar_loop 会让盘前提醒晚发；手动触发走 /api/calendar/sync 的临时线程，
     与这里互斥不排队。
@@ -5568,7 +5568,7 @@ def _econ_sync_loop():
                 if econ_calendar.sync_due(interval):
                     days = max(7, min(int(conf.get("sync_days", 60) or 60), 180))
                     res = econ_calendar.sync_cpi_events(days=days)
-                    print(f"[calendar] CPI 同步: {res}", flush=True)
+                    print(f"[calendar] 宏观数据同步: {res}", flush=True)
             if conf.get("earn_enabled", True):
                 if earnings_sync.sync_due(interval):
                     edays = max(7, min(int(conf.get("earn_days", 60) or 60), 180))
@@ -13735,7 +13735,7 @@ _start_daemon(_withdrawal_loop, "sa_withdrawal")
 # 财经日历盘前提醒线程（交易日早 8–12 点窗口，今明事件/重要预告推微信）
 _start_daemon(_calendar_loop, "sa_calendar")
 
-# CPI 排期同步线程（中/美 CPI 公布时间 → data/econ_sync.json，默认每日一轮）
+# 宏观数据同步线程（国内外重大数据公布时间 → data/econ_sync.json，默认每日一轮）
 _start_daemon(_econ_sync_loop, "sa_econ_sync")
 
 # 财报披露前/后避险预案线程（持仓 ∩ 预约披露日窗口：披露前推 if/else 分支，

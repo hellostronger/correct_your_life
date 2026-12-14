@@ -209,6 +209,26 @@
      保持 nowrap，小字副行是 div 自成一行不受影响。 */
   .hold-table td.wrap, .hold-table th.wrap { white-space: normal; min-width: 64px; }
 
+  /* ---------- 实盘风控体检（2026-12-13）---------- */
+  /* 徽标用**独立类名**（.rk-*）：页面里已经有 .badge.b-warn 与 .b-warn 两套
+     语义冲突的配色（一个红底、一个琥珀底），复用会撞色说不清哪个是哪个。 */
+  .rk-badge { display:inline-block; padding:0 4px; border-radius:4px; font-size:10px;
+              line-height:15px; margin-left:3px; vertical-align:middle; white-space:nowrap; }
+  .rk-badge.rk-over  { background: var(--up-soft);   color: var(--up); }
+  .rk-badge.rk-stale { background: var(--warn-soft); color: var(--warn); }
+  .rk-badge.rk-mute  { background: var(--bg-2);      color: var(--text-2); }
+  .rk-box { border:1px solid var(--border); border-radius:10px; padding:9px 12px;
+            margin:9px 0 2px; background:var(--bg-2); }
+  .rk-kv { display:flex; flex-wrap:wrap; gap:6px 16px; font-size:12px; margin:6px 0 2px; }
+  .rk-kv b { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .rk-find { display:flex; gap:8px; align-items:flex-start; font-size:12.5px;
+             line-height:1.55; padding:2px 0; }
+  .rk-rule { flex:0 0 auto; font-family:var(--mono); font-weight:600; font-size:11px;
+             padding:0 5px; border-radius:4px; background:var(--bg-2); color:var(--text-2);
+             border:1px solid var(--border); }
+  .rk-rule.rk-block { background:var(--up-soft);   color:var(--up);   border-color:transparent; }
+  .rk-rule.rk-warn  { background:var(--warn-soft); color:var(--warn); border-color:transparent; }
+
   /* ---------- 聚宽策略库 / 沙箱页 ---------- */
   /* 徽标变体。用 CSS 变量而不是硬编码色，这样深浅色主题都跟着变
      （原来那批 .b-eastmoney 是写死浅色的，深色模式下会突兀）。 */
@@ -1231,13 +1251,24 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
           <option value="">止盈策略：不设</option>
         </select>
         <input id="t-note" placeholder="备注（可选）" style="flex:1;min-width:120px">
+        <input type="file" id="t-img-file" accept="image/png,image/jpeg,image/gif,image/webp,image/bmp"
+               style="display:none" onchange="tradePickImage(event)">
+        <button class="btn" id="t-img-btn" onclick="$('t-img-file').click()"
+                title="挂一张成交截图作为存证（可选）">📎</button>
         <button class="btn" id="add-trade-btn" onclick="addTrade()">记一笔</button>
+      </div>
+      <div id="t-img-chip" class="hide" style="margin-top:6px;display:flex;align-items:center;gap:8px;font-size:12px">
+        <img id="t-img-thumb" alt="截图存证" style="max-height:52px;border-radius:6px;border:1px solid var(--border)">
+        <span class="muted">已挂截图存证，记账时一并保存</span>
+        <button class="btn ghost sm" onclick="removePendingEvidence()">移除</button>
       </div>
       <div id="t-cash-hint" class="muted" style="margin-top:4px;font-size:12px"></div>
       <div class="muted" style="margin-top:6px">流水账模式：每笔买卖各记一条，持仓与盈亏自动推算
         （卖出按平均成本法计入已实现盈亏；日期不填默认今天）。
         买入可关联止盈策略（先在「🎯 止盈策略」页创建），触发时微信/邮件通知。
-        基准日之后的买卖会自动联动「真实现金 / 总参考收益(实时)」。</div>
+        基准日之后的买卖会自动联动「真实现金 / 总参考收益(实时)」。
+
+        📎 可挂一张成交截图当存证（交易流水里能翻出来看，对账用）。</div>
     </div>
     <!-- 每日账户真实总资产曲线（2026-11-20）：口径与「账户真实总资产」卡片同源，
          后端 /api/daily-assets 按日重放持仓+收盘价，现金从账户锚点回溯/前推。 -->
@@ -1294,6 +1325,10 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
     </div>
     <div class="card">
       <div class="pnl-summary" id="pnl-summary"></div>
+      <!-- 实盘风控体检（2026-12-13）：R1~R6 的组合级结论。只读，不下单；
+           R1/R2/R3/R6 已接进做T建议闸门（命中即拦截/夹股），R4/R5 只在这里提示。
+           占比口径由后端一起下发（持仓市值合计），前端不自己编分母。 -->
+      <div id="risk-audit-box" class="rk-box hide"></div>
       <div class="muted" id="holdings-fx-note" style="margin-bottom:4px"></div>
       <div class="row" style="margin:8px 0;gap:10px">
         <span class="muted">排序：</span>
@@ -1734,7 +1769,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
   <!-- 财经日历 -->
   <section id="tab-calendar" class="hide">
     <div class="card">
-      <b style="font-size:13px">手动添加事件（非农/交割/LPR 本地推算、中/美 CPI 自动同步；这里补充 FOMC 议息等）</b>
+      <b style="font-size:13px">手动添加事件（非农/交割/LPR/四巫/FOMC 都已本地推算或内置；这里补充央行、政要会议等特殊事件）</b>
       <div class="row" style="margin-top:8px">
         <input id="c-date" placeholder="日期" style="width:130px"
                onfocus="this.type='date'" onblur="if(!this.value)this.type='text'">
@@ -1745,13 +1780,13 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       </div>
       <div class="muted" style="margin-top:6px">
         规则事件本地推算：每月第 1 个周五<b>非农</b>、第 3 个周五<b>股指期货交割</b>（季月升级<b>四巫日</b>=富时罗素/标普季调生效）、
-        第 4 个周五 ETF 期权到期、每月 20 日 <b>LPR</b>；
+        第 4 个周五 ETF 期权到期、每月 20 日 <b>LPR</b>、<b>FOMC 议息</b>内置 2026/2027 全年日程（记美东会议第二天，北京次日凌晨公布）；
         年度政治事件：<b>美国中期选举</b>（偶数年 11 月第一个周一之后的周二）、
         <b>全国两会开幕</b>（从《政府工作报告》抽取，闭幕日不固定）。
-        <b>中/美 CPI 公布时间</b>从百度经济日历自动同步（默认每日一轮、滚动窗口 60 天，
+        <b>国内外重大数据公布时间</b>（中国/美国/欧元区/日本，约 30 类：GDP、CPI、PPI、PMI、非农、社融、M2、社零、固投、工业增加值、进出口、工业企业利润等）从百度经济日历<b>按白名单</b>自动同步（默认每日一轮、滚动窗口 60 天，
         可在「设置」里调；远月排期源头可能还没收录，出现即自动补上）。
         交易日早 8 点起盘前自动推微信：今明两日事件一条，
-        ⚡重要事件（非农/四巫/中期选举/两会/美国 CPI）另提前 3 天预告一次。
+        ⚡重要事件（非农/四巫/中期选举/两会/FOMC/中·美 CPI 等 high 级）另提前 3 天预告一次。
       </div>
     </div>
 
@@ -1797,10 +1832,10 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
 
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <b style="font-size:13px">未来 3 个月（含新股排期、CPI 与财报同步）</b>
+        <b style="font-size:13px">未来 3 个月（含新股排期、国内外宏观数据与财报同步）</b>
         <div class="row">
           <button class="btn ghost" id="cal-sync-btn" onclick="syncEcon()"
-                  title="立即同步：中/美 CPI 公布时间 + 持仓及所属板块 A股/美股龙头财报排期（后台跑：CPI 约半分钟，财报几分钟）">同步日历</button>
+                  title="立即同步：国内外重大数据公布时间 + 持仓及所属板块 A股/美股龙头财报排期（后台跑：宏观数据约 1 分钟，财报几分钟）">同步日历</button>
           <button class="btn ghost" onclick="calendarCheck()" title="按当前日期跑一次盘前提醒逻辑">模拟提醒</button>
           <button class="btn ghost" onclick="loadCalendar()">刷新</button>
         </div>
@@ -6745,14 +6780,37 @@ async function jsonDelete_(url) {
   return api(url, { method: 'DELETE', headers: { 'Content-Type': 'application/json' } });
 }
 
+// 2026-12-13：src 带真实原因（llm:timeout / llm:down / llm:empty…）。
+// 别再一律写「agent 不可用」—— **超时 ≠ 服务挂了**，混为一谈会把排查带偏
+// （2026-12-13 21:24 那一轮就是超时，被显示成「agent 不可用」）。
+function chatFallbackNote(src) {
+  const map = {
+    'llm:timeout':    '（agent 超时未答完，已回退单轮 LLM 回答）',
+    'llm:down':       '（agent 连不上，已回退单轮 LLM 回答）',
+    'llm:http':       '（agent 返回异常，已回退单轮 LLM 回答）',
+    'llm:badjson':    '（agent 响应异常，已回退单轮 LLM 回答）',
+    'llm:empty':      '（agent 没给出内容，已回退单轮 LLM 回答）',
+    'llm:upstream':   '（agent 上游报错，已回退单轮 LLM 回答）',
+    'llm:placeholder':'（agent 只回了占位内容，已回退单轮 LLM 回答）',
+    'llm:model':      '（agent 模型名没问到，已回退单轮 LLM 回答）',
+    'llm:exception':  '（agent 调用异常，已回退单轮 LLM 回答）',
+    'llm:noconf':     '（单轮 LLM 没配置）',
+    'llm:unknown':    '（agent 没答成，已回退单轮 LLM 回答）',
+  };
+  return map[src] || '（已回退单轮 LLM 回答）';
+}
+
 function chatMsgHTML(m, domId) {
   const user = m.role === 'user';
   let inner = esc(m.text || '') || '<span class="muted">（无文字）</span>';
   if (m.img_name) {
     const u = '/api/chat/img/' + encodeURIComponent(m.img_name);
     inner += `<img class="chat-img" alt="附件" src="${u}" data-img="${u}">`;
+    // 2026-12-13：对话里传进来的截图可以直接带去「记一笔」当存证
+    if (user) inner += `<div class="chat-src"><button class="btn ghost sm" onclick='useChatImageForTrade(${JSON.stringify(m.img_name)})'>📎 带去记一笔</button></div>`;
   }
-  if (!user && m.src === 'llm') inner += '<div class="chat-src">（agent 不可用，单轮 LLM 回答）</div>';
+  if (!user && m.src && m.src.indexOf('llm') === 0) inner += '<div class="chat-src">' + chatFallbackNote(m.src) + '</div>';
+  if (!user && m.src === 'error') inner += '<div class="chat-src">（agent 与单轮 LLM 都没能生成回复）</div>';
   if (m.created_at) inner += '<div class="chat-src">' + fmtTs(m.created_at) + '</div>';
   return `<div class="chat-msg ${user ? 'user' : 'ai'}"${domId ? ` id="${domId}"` : ''} data-msg="1">
     <div class="chat-bubble">${inner}</div>
@@ -10565,8 +10623,96 @@ function renderLiquidationSim(q) {
   notesEl.textContent = notes.join('；');
 }
 
+// ---- 实盘风控体检（2026-12-13）----
+// 只读体检：**不下单**。R1/R2/R3/R6 已接进做T建议闸门（命中即拦截或夹股），
+// R4/R5 只在这里提示。占比分母 = 持仓市值合计（实时市值折人民币、不含现金），
+// 由后端 risk_rules.BASIS_TEXT 统一下发 —— 徽标、体检卡、做T闸门三处同源。
+//
+// 为什么阈值由后端一起给：前端自己硬编一个 15% / 30 天，配置一改文案就撒谎了。
+function riskBadges(rk) {
+  if (!rk) return '';
+  const out = [];
+  if (rk.over_limit && rk.weight_pct != null) {
+    out.push(`<span class="rk-badge rk-over" title="R1 单票集中度：${rk.weight_pct}% ≥ 上限 ${rk.max_position_pct}%（分母：持仓市值合计）—— 该票禁止加仓">⚠${rk.weight_pct}%</span>`);
+  }
+  if (rk.stale && rk.stale.hold_days != null) {
+    const why = String(rk.stale.why || '').replace(/\*\*/g, '');
+    out.push(`<span class="rk-badge rk-stale" title="${esc(why)}">🔒${rk.stale.hold_days}天</span>`);
+  }
+  if (rk.theme) {
+    out.push(`<span class="rk-badge rk-mute" title="R1 主题归类：${esc(rk.theme)}（同一主题合计有上限）">${esc(rk.theme)}</span>`);
+  }
+  return out.length ? ' ' + out.join(' ') : '';
+}
+
+async function loadRiskAudit() {
+  const box = $('risk-audit-box');
+  if (!box) return;
+  try {
+    const a = await api('/api/risk/audit');
+    if (!a || a.enabled === false) { box.classList.add('hide'); return; }
+    if (a.error) {
+      box.classList.remove('hide');
+      box.innerHTML = '<div class="muted" style="font-size:12px">体检失败：' + esc(a.error) + '</div>';
+      return;
+    }
+    const c = a.concentration || {};
+    const mt = a.month_trades || {};
+    const th = a.themes || {};
+    const stale = a.stale_losses || [];
+    const pct = v => (Number(v) || 0).toFixed(1) + '%';
+    const themeTxt = Object.keys(th).map(k => {
+      const t = th[k] || {};
+      return `${esc(t.theme || k)} ${pct(t.pct)}${t.over ? '（超上限）' : ''}`;
+    }).join('、');
+    const kv = [
+      `单票最大占比 <b>${pct(c.top1_pct)}</b>（上限 ${pct(c.max_position_pct)}）`,
+      `前五大合计 <b>${pct(c.top5_pct)}</b>`,
+      `超限 <b>${(c.breaches || []).length}</b> 只`,
+      themeTxt ? `主题 ${themeTxt}` : '',
+      `本月交易 <b>${mt.count || 0}</b> 笔（买卖合计，上限 ${mt.limit || 0}）`,
+      `亏损超期 <b>${stale.length}</b> 只`,
+    ].filter(Boolean);
+    const fs = (a.findings || []).map(f =>
+      `<div class="rk-find"><span class="rk-rule ${f.level === 'block' ? 'rk-block' : 'rk-warn'}">${esc(f.rule)}</span><span>${esc(f.text)}</span></div>`
+    ).join('');
+    // 闸门**实际命中过什么**（后端从做T判断日志里数的真实命中，不是声称）。
+    // 没有证据就整段不显示 —— 空口说「已接进闸门」不算数。
+    // 命中有两种口径，不能混成一句「已拦」：拦截=整条建议没做；
+    // 干预=建议还在但被改小/取消加仓（R2 取消大跌加仓、R6 减仓夹股）。
+    const gt = a.gates || {};
+    const gk = gt.by_rule || {};
+    const gCodes = gt.by_rule_codes || {};
+    const gRuleTxt = Object.keys(gk).sort().map(k =>
+      `${esc(k)} ${gk[k]} 次${(gCodes[k] > 1) ? '（' + gCodes[k] + ' 只票）' : ''}`).join('、');
+    // 被 agent 放行的命中**没有生效** —— 样例里必须标出来，
+    // 否则会读成「这条被拦了」，与事实相反。
+    const gSamples = (gt.samples || []).map(s =>
+      s.overridden
+        ? `<div class="rk-find"><span class="rk-rule">${esc((s.rules || []).join('/'))}</span><span>${esc(s.code)} ${esc(s.name || '')} <b>agent 放行</b>：${esc(s.arb_reason || s.why)}</span></div>`
+        : `<div class="rk-find"><span class="rk-rule ${s.blocked ? 'rk-block' : ''}">${esc((s.rules || []).join('/'))}</span><span>${esc(s.code)} ${esc(s.name || '')} ${esc(s.why)}</span></div>`
+    ).join('');
+    const gHtml = (gt.available && gt.total)
+      ? `<div class="rk-find"><span class="rk-rule rk-block">命中</span><span title="拦截=整条建议没做；干预=建议被改小或取消加仓；放行=agent 认定规则在这只票上被机械阈值误伤，规则没生效">近 ${gt.days} 天闸门实际命中 <b>${gt.total}</b> 次（拦截 ${gt.blocked || 0} 次 · 干预 ${gt.adjusted || 0} 次${(gt.overridden || 0) ? ' · agent 放行 ' + gt.overridden + ' 次' : ''}）${gRuleTxt ? '（' + gRuleTxt + '）' : ''}</span></div>` + gSamples
+      : '';
+    box.classList.remove('hide');
+    box.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <b style="font-size:12.5px">🛡 实盘风控体检</b>
+        <span class="muted" style="font-size:11.5px">${esc(a.basis || '')}</span>
+      </div>
+      <div class="rk-kv">${kv.map(x => '<span>' + x + '</span>').join('')}</div>
+      ${fs || '<div class="rk-find"><span class="rk-rule">OK</span><span>当前没有触发的硬规则。</span></div>'}
+      ${gHtml}
+      <div class="muted" style="font-size:11.5px;margin-top:6px">${esc(a.note || '')}；规则：${(a.rules || []).map(r => esc(r.id) + ' ' + esc(r.text)).join('；')}</div>`;
+  } catch (e) {
+    box.classList.add('hide');   // 体检失败绝不影响持仓页
+  }
+}
+// ---- /实盘风控体检 ----
+
 async function loadHoldings() {
   loadAdviceFollowup();   // fire-and-forget：统计卡慢不阻塞持仓渲染
+  loadRiskAudit();        // fire-and-forget：风控体检慢不阻塞持仓渲染
   try {
     const [items, av] = await Promise.all([api('/api/holdings'), api('/api/account-anchors')]);
     _ACCOUNT = av;
@@ -10669,7 +10815,7 @@ async function loadHoldings() {
       const mvCny = i.market_value_cny ?? i.market_value;
       return `<tr${dim} onclick="toggleTrades('${i.code}')" title="点击查看交易流水">
         <td>${i.code}</td><td>${esc(i.name)}${(i.position_strategies || []).length
-          ? ` <span class="muted" title="已挂整仓策略">🎯${i.position_strategies.filter(s => !s.triggered_at).length ? '监控中' : '已触发'}</span>` : ''}${isHK ? ' <span class="muted" style="font-size:10px">港</span>' : ''}</td>
+          ? ` <span class="muted" title="已挂整仓策略">🎯${i.position_strategies.filter(s => !s.triggered_at).length ? '监控中' : '已触发'}</span>` : ''}${isHK ? ' <span class="muted" style="font-size:10px">港</span>' : ''}${riskBadges(i.risk)}</td>
         <td>${fmt(i.net_shares)}</td><td>${fmtPx(i.avg_cost)}${hkTag}</td>
         ${priceCell}
         <td>${fmt(mvCny)}${isHK ? `<div class="muted" style="font-size:10px">${fmt(i.market_value)}HKD</div>` : ''}</td>
@@ -10841,8 +10987,122 @@ async function ccPlan() {
   }
 }
 
-async function addTrade() {
-  const code = $('t-code').value.trim();
+// ---- 交易记录截图存证（2026-12-13 需求 id 8「交易记录挂截图存证」） ----
+// 表单侧暂存的附件：只存文件名（文件本体在 data/trade_evidence/），
+// 记一笔时随 body 一起提交。成功后必须清掉，否则下一笔会误挂同一张图。
+let tEvidenceName = '', tEvidenceURL = '';
+
+function setTradeEvidence(name, url) {
+  tEvidenceName = name || '';
+  tEvidenceURL = url || (tEvidenceName ? '/api/trades/evidence/' + encodeURIComponent(tEvidenceName) : '');
+  const chip = $('t-img-chip'), img = $('t-img-thumb');
+  if (!chip) return;
+  if (!tEvidenceName) {
+    chip.classList.add('hide');
+    if (img) img.removeAttribute('src');
+    return;
+  }
+  if (img) img.src = tEvidenceURL;
+  chip.classList.remove('hide');
+}
+
+function clearTradeEvidence() { setTradeEvidence('', ''); }
+
+// 预览条上的「移除」：把还没记进交易的那张图从服务器上也删掉，
+// 不然每次改主意都会在 data/trade_evidence/ 里留一个孤儿文件。
+// 注意：记一笔成功后走的是 clearTradeEvidence()（只清界面，不删文件 —— 那是证据本体）。
+async function removePendingEvidence() {
+  const name = tEvidenceName;
+  clearTradeEvidence();
+  if (!name) return;
+  try {
+    await api('/api/trades/evidence/' + encodeURIComponent(name), { method: 'DELETE' });
+  } catch (e) {
+    console.warn('存证图删除失败（可能被交易引用了）', e);
+  }
+}
+// 文件 → base64（分块转，大图不会把 apply 的参数栈撑爆）
+async function fileToB64(f) {
+  const bytes = new Uint8Array(await f.arrayBuffer());
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+// 「记一笔」旁的 📎：选图 → 上传 → 预览（还没记账，文件先落盘）
+async function tradePickImage(ev) {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  if (!/image\/(png|jpeg|gif|webp|bmp)/.test(f.type)) { toastErr('仅支持 png/jpg/gif/webp/bmp'); return; }
+  toast('上传截图…');
+  try {
+    const ext = (f.name.split('.').pop() || 'png').toLowerCase();
+    const r = await jsonPost('/api/trades/evidence/upload', { data_b64: await fileToB64(f), ext });
+    setTradeEvidence(r.name, r.url);
+    toast('截图已挂上，记账时一并保存', 'ok');
+  } catch (e) { toastErr('截图上传失败：' + e.message); }
+}
+
+// 交易流水里每笔的存证格子：没挂过是一个 📎，挂过是缩略图 + 换/摘
+function tradeEvidenceCell(t) {
+  const id = t.id;
+  if (!t.img_name) {
+    return `<button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceReplace(${id})" title="挂截图存证">📎</button>`;
+  }
+  const u = '/api/trades/evidence/' + encodeURIComponent(t.img_name);
+  return `<a href="${u}" target="_blank" title="查看截图存证"><img src="${u}" alt="截图存证" style="max-height:32px;border-radius:5px;border:1px solid var(--border);vertical-align:middle"></a>`
+    + ` <button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceReplace(${id})" title="换一张截图">🔁</button>`
+    + ` <button class="btn ghost sm" onclick="event.stopPropagation();tradeEvidenceRemove(${id})" title="摘掉截图">✕</button>`;
+}
+
+// 给已存在的交易行补挂 / 换挂截图
+async function tradeEvidenceReplace(id) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = 'image/png,image/jpeg,image/gif,image/webp,image/bmp';
+  inp.onchange = async () => {
+    const f = inp.files && inp.files[0];
+    if (!f) return;
+    try {
+      const ext = (f.name.split('.').pop() || 'png').toLowerCase();
+      const up = await jsonPost('/api/trades/evidence/upload', { data_b64: await fileToB64(f), ext });
+      await api('/api/trades/' + id + '/evidence', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: up.name }) });
+      toast('截图已挂上', 'ok');
+      if (_openTradeCode) showTrades(_openTradeCode);
+    } catch (e) { toastErr('挂截图失败：' + e.message); }
+  };
+  inp.click();
+}
+
+async function tradeEvidenceRemove(id) {
+  if (!await confirmDlg('摘掉这笔交易上的截图存证？交易记录本身保留，图片文件会被删掉。',
+                        { title: '摘掉截图', okText: '摘掉', danger: true })) return;
+  try {
+    await api('/api/trades/' + id + '/evidence', { method: 'DELETE' });
+    toast('已摘掉截图', 'ok');
+    if (_openTradeCode) showTrades(_openTradeCode);
+  } catch (e) { toastErr(e.message); }
+}
+
+// 对话里传进来的截图 → 直接带到「记一笔」当存证
+// （聊天附件是一次性的、随时可能被清，所以后端复制一份进存证目录）
+async function useChatImageForTrade(name) {
+  try {
+    const r = await jsonPost('/api/trades/evidence/adopt', { name });
+    setTradeEvidence(r.name, r.url);
+    switchTab('holdings');
+    const c = $('t-code');
+    if (c) { c.focus(); c.scrollIntoView({ block: 'center' }); }
+    toast('截图已带到「记一笔」，填好代码/股数/价后点「记一笔」', 'ok');
+  } catch (e) { toastErr('取图失败：' + e.message); }
+}
+
+async function addTrade() {  const code = $('t-code').value.trim();
   const side = $('t-side').value;
   const shares = $('t-shares').value;
   const price = $('t-price').value;
@@ -10862,11 +11122,14 @@ async function addTrade() {
     note: $('t-note').value.trim(),
   };
   if (strategyId) body.strategy_id = +strategyId;
+
+  if (tEvidenceName) body.img_name = tEvidenceName;   // 截图存证（可选）
   try {
     await api('/api/trades', { method: 'POST',
       headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     ['t-code', 't-shares', 't-price', 't-date', 't-time', 't-note'].forEach(id => $(id).value = '');
     $('t-strategy').value = '';
+    clearTradeEvidence();   // 存证已随这笔存库，下一笔别再挂同一张
     $('t-date').type = 'text';
     // 交易日期留空=今天：日期在锚点基准日之后时，这笔的现金流会自动叠加到
     // 真实现金/实时参考收益上（account_anchors.compute 联动口径）。
@@ -10954,6 +11217,8 @@ async function showTrades(code) {
         <td class="muted">${fmt((t.shares * t.price).toFixed(2))}</td>
         <td>${pnlCell}</td>
         <td class="muted">${esc(t.note || '')}${strat}</td>
+
+        <td>${tradeEvidenceCell(t)}</td>
         <td><button class="del" onclick="event.stopPropagation();delTrade(${t.id},'${code}')" title="删除该笔">×</button></td>
       </tr>`;}).join('')}</tbody></table>`
       : `<div class="muted" style="padding:12px 0">${(_tradeFilter.start || _tradeFilter.end) ? '该日期区间内没有交易记录' : '暂无交易记录'}</div>`);
@@ -11655,10 +11920,10 @@ async function loadCalendar() {
     const ts16 = v => fmtTs(v);
     const parts = [];
     parts.push(sy.last_synced_at
-      ? `CPI 自动同步：${ts16(sy.last_synced_at)} · 排期 ${sy.event_count} 条`
+      ? `宏观数据自动同步：${ts16(sy.last_synced_at)} · 排期 ${sy.event_count} 条`
         + (sy.running ? ' · 同步进行中…' : '')
         + (sy.warn ? ` · ⚠️ ${esc(sy.warn)}` : '')
-      : 'CPI 尚未同步过（点「同步日历」立即拉取）');
+      : '宏观数据尚未同步过（点「同步日历」立即拉取）');
     const mp = es.mapping || {};
     parts.push(es.last_synced_at
       ? `财报自动同步：${ts16(es.last_synced_at)} · 事件 ${es.event_count} 条`
@@ -11880,8 +12145,8 @@ async function syncEcon() {
     btn.disabled = true;
     const r = await api('/api/calendar/sync', { method: 'POST' });
     const st = [];
-    if (r.cpi && r.cpi.started) st.push('CPI');
-    else if (r.cpi && r.cpi.busy) st.push('CPI（已在跑）');
+    if (r.cpi && r.cpi.started) st.push('宏观数据');
+    else if (r.cpi && r.cpi.busy) st.push('宏观数据（已在跑）');
     const er = r.earnings || {};
     if (er.started) st.push('财报');
     else if (er.busy) st.push('财报（已在跑）');
