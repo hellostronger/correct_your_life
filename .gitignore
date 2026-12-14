@@ -21,6 +21,9 @@ __pycache__/
 stock-advisor/data/
 stock-advisor/reports/
 
+# 本地一次性探针/补丁脚本（.tmp_assets/），不入库
+.tmp_assets/
+
 # Docker 运行时卷（browser_data 登录态、爬虫产出 jsonl）
 mediacrawler-browser/
 mediacrawler-data/

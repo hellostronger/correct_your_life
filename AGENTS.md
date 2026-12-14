@@ -4,6 +4,56 @@
 
 ---
 
+### 🌍 财经日历覆盖国内外重大数据（2026-12-14，用户「国内国外的重大事情都要记录的呀」）
+
+原来 `econ_calendar` 只抓**中/美 CPI**，60 天窗口线上实测只产出 **1 条**事件，日历基本是空的。
+用户要求国内外重大事件都要记 ⇒ 改成**按系列名白名单**收国内外宏观数据 + 规则内置 FOMC。
+
+**为什么必须白名单、不能按「重要性星级」筛（实测依据）**：`akshare.news_economic_baidu(date)`
+一天 100~130 行，2 星里 26~29 条，其中 8 成是噪音——上期所每日仓单、SPDR/iShares 黄金持仓、
+API/EIA 每周库存、国债竞拍、全社会用电量、发电装机、银行结售汇、产能利用率…对 A 股定价没意义。
+
+| 组件 | 要点 |
+|---|---|
+| `MAJOR_EVENT_RULES` | 30 条 6 元组 `(正则, code, market, level, 标题, 备注)`：中国 GDP/官方PMI/财新PMI/CPI/PPI/M2/社融/新增贷款/社零/工业增加值/固投/失业率/进出口/工业利润/外储；美国 CPI/PCE/零售/非农/失业率/ISM/ADP/耐用品/PPI/GDP；欧元区 CPI；日本 CPI |
+| `_NOISE_KW` / `_CPI_SUB_KW` | 双过滤：噪音系列直接丢；百度对「临近公布」的 CPI 会展开几十个分项（住所/食品/能源/二手汽车…），只留头条读数 |
+| 同 (code, 期次) 合并 | 年率/月率/单月/年初至今 合并成 1 条，分项列在备注里（`_period_label`/`_series_label`） |
+| `FOMC_MEETINGS` | 源站不提供、规则算不出 ⇒ **内置 2026/2027 各 8 场**；日期记**美东会议第二天**（北京时间次日凌晨），已过日期跳过；`_FOMC_STRATEGY = {'2027-10-27'}` 标「货币政策战略会议」不出决议 |
+| 存储 | 仍是 `data/econ_sync.json`（只读视图，不占表）；`sync_cpi_events` 函数名保留以兼容调用方 |
+
+**修掉的两个真 bug（都会让规则静默失效）**：
+1. `核心?` 写成「核」是必选字 ⇒ 日本 CPI 规则永不命中；必须写 `(核心)?`。
+2. 百度对**临近公布**的美/中 CPI 用另一套命名（`美国12月CPI:1982-1984年=100:非季调:当期同比(%)`），
+   原规则只认 `CPI年率-未季调` ⇒ **美国 CPI 一直抓不到**。改为 `^中国\d+月CPI` / `^美国\d+月(核心)?CPI` 再过滤分项。
+
+**线上结果（101）**：手动 `POST /api/calendar/sync` 后 `synced_at 2026-12-14T19:56:45`、**26 条事件**、失败 3 天；
+`/api/calendar?months=2` 68~69 条（`econ_sync 26 / auto 22 / earnings_sync 12~13 / ipo 8`）。
+本周可见：12/14 中国新增贷款·M2·社融、12/15 固投·工业增加值·社零·失业率、12/16 美国零售销售(high)、
+12/17 耐克财报 + 欧元区 CPI、12/18 四巫日(high) + 日本 CPI、12/21 LPR。
+
+**坑（按重要性）**：
+1. 🔴 **101 的 `static/index.html` 比仓库版新**：容器里那份含「实盘风控体检 rk-*」「成交截图存证 t-img-file」
+   「`chatFallbackNote` 分源说明」等线上增强，仓库版落后 270 行；而 `/opt/build/stock-advisor/static/index.html`
+   又比**容器**旧。⇒ 改前端只能 `docker cp stock-advisor:/opt/stock-advisor/static/index.html` 出容器版当基线、
+   **就地打补丁**再传回，`scp` 仓库版会把这些功能抹掉。本次已把容器版收回仓库（`ec2f3df`），之后仓库/线上同源。
+2. 🔴 `/api/calendar` 响应里**没有 `econ_sync` 字段**：日历同步状态在 `sync`（`last_synced_at/event_count/
+   `window_end/failed_days/warn/running`），财报在 `earn_sync`。按 `econ_sync` 取值必然拿到 `null`，不是 bug。
+3. 前端文案原来写死「CPI 自动同步」⇒ 覆盖扩到 30 类后已改为「宏观数据自动同步」（`loadCalendar()` 的 `sline`、
+   同步 toast、`config_schema` 的「自动同步宏观数据排期」）。
+4. 部署＝叠层 `stock-advisor:1.0.24`（`FROM 1.0.23` + COPY `app.py`/`config_schema.py`/`static/index.html`，
+   三个文件都是「101 就地打补丁版」，容器内 sudo sha256 与本地逐字节一致）；重建容器参数照抄：
+   `--log-opt max-size=10m --log-opt max-file=3`、`--health-cmd='curl -fsS http://127.0.0.1:8686/ || exit 1'`、
+   `USER=root`、CMD 覆盖（dash 不支持 `wait -n`）。
+
+**验证**：离线 `econ_calendar_major_test.py` **19/19**、`earnings_sync_db_test.py` **24/24**、8 个前端渲染测试
+（daily_assets/daily_pnl/frozen_cols/intraday/kline_candle/liquidation_sim/watch_anchor/watch_fluct）全过；
+线上 1.0.24 healthy、`sync.event_count=26`、容器内 `static/index.html` 含新文案且 `CPI 自动同步` 已 0 次。
+
+**清理**：回滚容器 `stock-advisor-rb-1228` 已删；`Dockerfile.econ`、`app.py.bak.20261214_1804`、`/tmp` 探针
+（probe*.py/dry_econ.py/ecpkg）已 `mv` 到 101 的 `/tmp/trash_1224/`（101 磁盘 97%，只清不动镜像）。
+
+---
+
 ### 💾 财报排期落库（2026-12-14，用户「为什么是缓存，应该要落数据库」）
 
 用户问「这周是不是美国科技股密集公布财报、为什么没提醒」，排查完发现排期只存在 JSON 缓存，
