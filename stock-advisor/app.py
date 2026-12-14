@@ -3131,6 +3131,68 @@ def kline_candle_get(code: str = "", date: str = "", klt: int = 5,
     return out
 
 
+@app.get("/api/chip-distribution")
+def chip_distribution_get(code: str = "", days: int = 250):
+    """筹码分布（成本分布）：获利比例 / 平均成本 / 90%-70% 成本区间 / 筹码峰 / 密集区。
+
+    口径（**自算**，不是抄官方接口）：三角分布 + 换手率衰减，前复权价，
+    窗口默认 250 根日 K（≈1 年）。换手率取日 K 的 f61（经 101 data_service），
+    **不是**交易所逐笔成交还原 —— 密集区是概率密度，不是真实持仓成本。
+    code：A 股 6 位 / 港股 4-5 位；美股无换手率口径，不支持。
+    """
+    import chip_distribution as chip
+    import market_data as _md
+    c = _normalize_code(code)
+    if c.startswith("us"):
+        raise HTTPException(400, "美股暂不支持筹码分布（缺换手率口径，衰减模型不成立）")
+    try:
+        n_days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        n_days = 250
+    now = datetime.now()
+    end = now.strftime("%Y-%m-%d")
+    # 交易日 ≈ 日历天的 0.72 倍，再留 10 天余量（周末+节假日）
+    start = (now - timedelta(days=int(n_days * 1.6) + 10)).strftime("%Y-%m-%d")
+    try:
+        rows = _md.fetch_kline(c, start, end, timeout=45)
+    except Exception as exc:      # noqa: BLE001
+        raise HTTPException(502, "日K取数失败 %s: %s" % (c, str(exc)[:160]))
+    if not rows:
+        raise HTTPException(404, "没有 %s 的日K数据（%s~%s）" % (c, start, end))
+    partial = rows[0].pop("_partial", None) or []
+    src = rows[0].get("source") or ""
+    bars = []
+    for r in rows:
+        tr = r.get("turnover_rate")
+        bars.append({"date": r.get("trade_date"),
+                     "high": r.get("high"), "low": r.get("low"),
+                     "close": r.get("close"),
+                     # f61 是**百分数**（0.22 = 0.22%），计算层只认分数
+                     "turnover": (float(tr) / 100.0) if tr is not None else None})
+    # 现价：优先实时行情（盘中也能答），取不到就用最后一根收盘
+    cur_price = None
+    try:
+        q = (fetch_quotes([c]) or {}).get(c) or {}
+        if q.get("price") and not q.get("error"):
+            cur_price = float(q["price"])
+    except Exception:             # noqa: BLE001
+        cur_price = None
+    out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
+    if not out.get("ok"):
+        raise HTTPException(400, out.get("error") or "筹码分布计算失败")
+    try:
+        nm = (_stock_names([c]) or {}).get(c) or ""
+    except Exception:             # noqa: BLE001
+        nm = ""
+    if nm and nm != c:
+        out["name"] = nm
+    out["source"] = src
+    out["notes"] = list(partial)
+    out["window_days"] = n_days
+    out["disclaimer"] = "筹码分布为模型估算（三角分布+换手率衰减），非交易所真实持仓成本"
+    return out
+
+
 def _parse_trade_date(value: str, field: str = "日期") -> str | None:
     """校验 YYYY-MM-DD，返回原串（空 → None）。
 

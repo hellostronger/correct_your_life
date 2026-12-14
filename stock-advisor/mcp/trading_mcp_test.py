@@ -128,9 +128,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           "trade_add", "trade_delete", "trade_amend", "trade_list",
           # 2026-12-15：人工交易理由 + 理由蒸馏
           "trade_set_reason", "trade_reason_list", "trade_lessons",
-          "trade_distill"}
+          "trade_distill",
+          # 2026-12-15：筹码/成本分布
+          "chip_distribution"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 25 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 26 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -550,6 +552,36 @@ _FakeRequests.queue = [_FakeResp(payload=[
 out = json.loads(TM.stock_watchlist())
 ck(out["count"] == 1 and out["rows"][0]["price"] == 1542.0, "自选瘦身：保留现价")
 ck("quote" not in out["rows"][0], "自选瘦身：整块 quote 已剔除")
+
+# ---------------- 筹码分布工具（2026-12-15） ----------------
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={
+    "ok": True, "code": "600519", "price": 1539.8, "profit_ratio": 62.11,
+    "avg_cost": 1500.25, "cost_90": [1400.0, 1620.0], "cost_70": [1460.0, 1580.0],
+    "peaks": [{"price": 1520.0, "pct": 18.3}],
+    "curve": [{"price": 1200.0, "pct": 0.1}] * 120,
+    "data": {"bars": 250}, "method": "三角分布 + 换手率衰减（自算）"})]
+out = json.loads(TM.chip_distribution("600519"))
+c0 = _FakeRequests.calls[-1]
+ck(c0["kind"] == "get"
+   and c0["url"] == "http://127.0.0.1:8686/api/chip-distribution?code=600519&days=250",
+   "筹码分布：GET /api/chip-distribution")
+ck("curve" not in out, "筹码分布：曲线不进模型上下文（省 token）")
+ck(out["profit_ratio"] == 62.11 and out["cost_90"] == [1400.0, 1620.0],
+   "筹码分布：获利比例与成本区间原样返回")
+ck("method" in out and "三角分布" in out["method"],
+   "筹码分布：口径说明随数据一起返回")
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = []
+r = json.loads(TM.chip_distribution(""))
+ck("error" in r and not _FakeRequests.calls, "筹码分布：空 code 直接报错且不发请求")
+TM._CACHE.clear()
+_FakeRequests.queue = [_FakeResp(status_code=400, text="换手率缺失 30/40 根，拒绝计算")]
+r2 = json.loads(TM.chip_distribution("000001"))
+ck("error" in r2 and "换手率缺失" in r2["error"],
+   "筹码分布：后端拒绝原因原文透传")
 
 _FakeRequests.queue = []
 print()

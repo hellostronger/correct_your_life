@@ -27,6 +27,7 @@
   - trade_lessons  GET /api/trade-lessons               查蒸馏出的交易教训
   - trade_distill  POST /api/trade-lessons/distill      立刻跑一次理由蒸馏
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
+  - chip_distribution GET /api/chip-distribution?code=  筹码/成本分布（获利比例/成本区间/筹码峰）
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 ⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
@@ -118,6 +119,7 @@ _CACHE_TTL = {
     "t_log": 30,
     "trade_summary": 30,
     "market_context": 30,
+    "chip_distribution": 120,
 }
 
 
@@ -265,6 +267,50 @@ def market_quotes(codes: str = "") -> str:
                            f"/api/quotes?codes={codes.strip()}")
     except Exception as exc:               # noqa: BLE001
         return f"行情查询失败：{type(exc).__name__}: {exc}"
+    return _cap(data)
+
+
+
+
+@mcp.tool()
+def chip_distribution(code: str, days: int = 250) -> str:
+    """筹码分布 / 成本分布（只读）：这只票的筹码价格分布区间。
+
+    code=A股6位(600519) 或 港股4-5位(02513)；days=回溯交易日数，默认 250（约1年）。
+    返回：现价、获利比例(%)、平均成本、90%/70% 成本区间、筹码峰(价位+占比)、
+    主要密集区、筹码支撑位/压力位、数据区间与口径说明。
+    回答「XX 的筹码分布怎么样 / 获利比例多少 / 成本区间在哪 / 套牢盘在哪」
+    这类问题时**先调这个工具拿真实数字**，不许凭印象答。
+    ⚠ 口径：三角分布+换手率衰减的**模型估算**（前复权价），不是交易所真实持仓成本。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    try:
+        days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        days = 250
+    try:
+        data = _cached_get("chip_distribution", "%s:%s" % (code, days),
+                           "/api/chip-distribution?code=%s&days=%s" % (code, days),
+                           timeout=50)
+    except Exception as exc:           # noqa: BLE001
+        # 把后端的拒绝原因原文带上（如「换手率缺失 30/40 根，拒绝计算」），
+        # 否则 agent 只会看到「查询失败」四个字，没法转告用户真实原因。
+        detail = ""
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                detail = str(getattr(resp, "text", "") or "")[:160]
+            except Exception:          # noqa: BLE001
+                detail = ""
+        return json.dumps({"error": "筹码分布查询失败：%s%s"
+                          % (exc, ("（后端：%s）" % detail) if detail else "")},
+                          ensure_ascii=False)
+    if isinstance(data, dict):
+        # curve 是给前端画分布图用的（120 点），别塞进模型上下文
+        data = {k: v for k, v in data.items() if k != "curve"}
     return _cap(data)
 
 
