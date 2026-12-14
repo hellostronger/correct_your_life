@@ -84,6 +84,8 @@ import trade_snapshot
 import trade_evidence
 import trade_amend
 import risk_rules
+import stock_picker
+import hk_sector
 
 import demands
 import broker_cash
@@ -10463,6 +10465,434 @@ def discover_new_listings(days: int = 30, only_unwatched: bool = True,
     return {"days": days, "n": len(out), "items": out}
 
 
+# ---------------------------------------------------------------------------
+# 选股打分器（2026-12-15）
+# ---------------------------------------------------------------------------
+# 机制本体在 stock_picker.py（纯计算、可离线测）；这里只负责「喂数据」。
+# 三条纪律（照 AGENTS.md）：
+#   1. 「高胜率」是数字 —— 数字只来自 /api/stock-picker/backtest 的真实回测；
+#      样本不足 30 笔（strategy_gate 同口径）时只说样本不足，不给数字。
+#   2. 缺数据 ≠ 中性分 —— 拿不到就标 missing，不拿 50 分充数。
+#   3. 建议 ≠ 下单 —— 本块**只读**，不写任何账户数据。
+
+_PICKER_BACKTEST_CACHE: dict = {}      # (日期, 关键参数) -> 回测结果
+
+
+def _picker_conf() -> dict:
+    """选股机制配置（顶层 stock_picker: 段）。读不到就用 stock_picker 的默认值。"""
+    return _conf_section("stock_picker") or {}
+
+
+def _hk_sector_conf() -> dict:
+    """港股板块评分配置（顶层 hk_sector: 段）。读不到就用 hk_sector 的默认值。"""
+    return _conf_section("hk_sector") or {}
+
+
+_HK_SECTOR_CACHE: dict = {}       # 配置指纹 -> (取数时刻, 结果)
+
+
+def _hk_sector_bundle(ttl_min: int = 10) -> dict:
+    """港股板块分 + 健康度（默认缓存 10 分钟）。
+
+    为什么缓存：算一次要读 1 万行港股日线 + 合成上百个板块指数，
+    而港股板块分一天变一次就够；每次扫描都重算会把只读端点拖慢。
+    """
+    conf = _hk_sector_conf()
+    key = json.dumps(conf, sort_keys=True, default=str)
+    hit = _HK_SECTOR_CACHE.get(key)
+    now = time.time()
+    if hit and (now - hit[0]) < max(1, int(ttl_min)) * 60:
+        return hit[1]
+    try:
+        out = hk_sector.load_board_scores(get_conn, conf)
+    except Exception as exc:                       # noqa: BLE001
+        print("[picker] 港股板块评分失败: %s" % str(exc)[:150])
+        out = {"scores": {}, "health": {"as_of": "", "stale": True,
+                                        "error": str(exc)[:200]}}
+    _HK_SECTOR_CACHE[key] = (now, out)
+    return out
+
+
+def _hk_sector_loop():
+    """港股板块归属采集线程（东财 slist -> sa_hk_stock_boards）。
+
+    为什么单独一个线程：港股板块归属只能一只只查（板块指数行情在 101 上取不到），
+    109 只港股一轮约 1 分钟，放在后台跑，扫描时不阻塞。
+    """
+    conf = _hk_sector_conf()
+    try:
+        hk_sector.collect_loop(get_conn, sector_mod.fetch_stock_boards, conf)
+    except Exception as exc:                       # noqa: BLE001
+        print("[hk_sector] 采集线程退出: %s: %s" % (type(exc).__name__, str(exc)[:150]))
+
+
+def _picker_universe(cur) -> list[dict]:
+    """打分池 = 自选股 + 候选池高分票（去重）。
+
+    为什么不是全市场 5000 只：每只票都要取行情/基本面/均线/板块，
+    全市场会把只读端点拖成分钟级；而「用户盯着的 + 系统挖出来的」
+    才是这个机制的真实使用场景。
+    """
+    out: list = []
+    seen = set()
+    cur.execute("SELECT code, name FROM sa_watchlist ORDER BY code")
+    for code, name in cur.fetchall():
+        if code:
+            out.append({"code": code, "name": name or "", "source": "watchlist"})
+            seen.add(code)
+    try:
+        cur.execute("""SELECT code, name, score FROM sa_discover_candidates
+                        WHERE status = 'new' ORDER BY score DESC NULLS LAST LIMIT 60""")
+        for code, name, score in cur.fetchall():
+            if code and code not in seen:
+                out.append({"code": code, "name": name or "", "source": "discover",
+                            "discover_score": float(score) if score is not None else None})
+                seen.add(code)
+    except Exception as exc:                   # noqa: BLE001
+        print("[picker] 候选池读取失败: %s" % str(exc)[:120])
+    return out
+
+
+def _picker_deps(conf: dict, run_backtest: bool = True) -> dict:
+    """给 stock_picker 注入依赖。**全部只读**。
+
+    契约见 stock_picker.collect() 的注释 —— 离线测试用假实现替换同一批键。
+    """
+    qcache: dict = {}
+
+    def _watchlist():
+        with get_conn() as conn, conn.cursor() as cur:
+            return _picker_universe(cur)
+
+    def _quotes(codes):
+        codes = list(codes)
+        qcache.update(fetch_quotes(codes))
+        return qcache
+
+    def _fundamentals(codes):
+        codes = list(codes)
+        quotes = qcache or fetch_quotes(codes)
+        dps_map = {}
+        try:
+            payload = _svc_get("/dividend", {"codes": ",".join(codes)}, timeout=45)
+            dps_map = payload.get("dividends") or {}
+        except Exception as exc:               # noqa: BLE001
+            # 分红/财务源挂掉 -> 增长与股息列缺失（那一项会按「缺字段」处理，不是 0 分）
+            print("[picker] 分红/财务源失败: %s" % str(exc)[:120])
+        out = {}
+        for c in codes:
+            out[c] = watch_fundamental.fundamental_row(quotes.get(c) or {}, dps_map.get(c))
+        return out
+
+    def _ma(codes):
+        try:
+            kmap = watch_fluct.fetch_klines(_da_kline, list(codes))
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 均线取数失败: %s" % str(exc)[:120])
+            return {}
+        out = {}
+        for c in codes:
+            closes = [p for _, p in watch_fluct.parse_series(kmap.get(c))]
+            out[c] = {f"ma{n}": watch_fluct.ma_last(closes, n)
+                      for n in (5, 10, 20, 30, 60)}
+        return out
+
+    def _boards(codes):
+        """个股 -> 所属板块。**分批取**：stock_board_exposure 一次最多 30 只，
+        整池 100+ 只时不分批的话，后面的票会静默没有板块（会被当成「没有板块数据」）。
+        """
+        codes = list(codes)
+        out: dict = {}
+        for i in range(0, len(codes), 30):
+            try:
+                out.update(sector_mod.stock_board_exposure(codes[i:i + 30]) or {})
+            except Exception as exc:           # noqa: BLE001
+                print("[picker] 板块归属读取失败: %s" % str(exc)[:120])
+        return out
+
+    def _sector_health():
+        """板块数据的新鲜度。**stale 与 healthy 必须一起看**：
+        healthy 只看连续失败次数，9 天前的快照 healthy 仍是 True（2026-12-15 实测）。
+        """
+        h: dict = {}
+        try:
+            h = dict(sector_mod.collect_health() or {})
+        except Exception as exc:               # noqa: BLE001
+            h = {"healthy": False, "error": str(exc)[:120]}
+        try:
+            ov = sector_mod.build_overview(with_details=False) or {}
+            h["snap_date"] = ov.get("snap_date") or h.get("latest_snap_date") or ""
+            if ov.get("stale_days") is not None:
+                h["stale_days"] = ov.get("stale_days")
+            h["stale"] = bool(ov.get("stale")) or bool(h.get("stale"))
+            h["stale_note"] = ov.get("stale_note") or ""
+        except Exception as exc:               # noqa: BLE001
+            h.setdefault("error", str(exc)[:120])
+        # 港股板块的新鲜度**单独算**：它看的是 sa_hk_kline，不是 A 股板块快照
+        hk = _hk_sector_bundle()
+        h["hk"] = hk.get("health") or {}
+        return h
+
+    def _sector_scores():
+        """板块评分（0~100）。
+
+        A 股：sector 官方口径（涨幅40+资金30+涨停20+动量10，data_service 算好）。
+        港股：**没有现成口径** —— data_service 没有港股板块，东财也没有港股板块指数行情
+        （101 实测 secid 全 null），只有「个股 -> 板块归属」；所以用 hk_sector 自算
+        （涨幅40+量能30+动量10，**涨停家数不计** —— 港股无涨跌停）。
+        两边**不是同一把尺子**，各自带 note 说明口径，别混着比。
+        """
+        out: dict = {}
+        try:
+            ov = sector_mod.build_overview(with_details=True) or {}
+            out.update({b.get("code"): b for b in (ov.get("boards") or []) if b.get("code")})
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 板块概览失败: %s" % str(exc)[:120])
+        hk = _hk_sector_bundle()
+        for code, info in (hk.get("scores") or {}).items():
+            row = dict(info)
+            row["market"] = "hk"
+            out[code] = row
+        return out
+
+    def _factor():
+        try:
+            with get_conn() as conn, conn.cursor() as cur:
+                r = factor_zoo.load_latest_all(cur)
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 因子快照读取失败: %s" % str(exc)[:120])
+            return {"as_of": "", "codes": {}}
+        d = (r or {}).get("data") or {}
+        return {"as_of": d.get("as_of") or "", "codes": d.get("codes") or {}}
+
+    def _market_temp():
+        try:
+            d = market_temperature.read() or {}
+        except Exception as exc:               # noqa: BLE001
+            return {"temp": None, "band": {"key": "na", "label": "无数据"},
+                    "as_of": "", "error": str(exc)[:120]}
+        if not d or d.get("error"):
+            # read() 出错时返回 {"error": ...} 而不是 None —— 别把「报错」当「有数据但为空」
+            return {"temp": None, "band": {"key": "na", "label": "无数据"},
+                    "as_of": "", "error": str((d or {}).get("error") or "无数据")[:120]}
+        mk = None
+        for m in (d.get("markets") or []):
+            if m.get("group") == "a":
+                mk = m
+                break
+        mk = mk or (d.get("markets") or [{}])[0] or {}
+        return {"temp": mk.get("temp"), "band": mk.get("band") or {},
+                "as_of": d.get("as_of") or "", "prev_temp": mk.get("prev_temp"),
+                "group": mk.get("group") or "a"}
+
+    def _news(codes, days):
+        out: dict = {}
+        codes = list(codes)
+        if not codes:
+            return out
+        try:
+            with get_conn() as conn, conn.cursor(
+                    cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT n.url, n.title, n.source, n.media, n.publish_time,
+                           n.sentiment, COALESCE(r.code, n.code) AS code
+                      FROM sa_news n
+                      LEFT JOIN sa_news_related r ON r.url = n.url
+                     WHERE (n.code = ANY(%s) OR r.code = ANY(%s))
+                       AND n.publish_time IS NOT NULL
+                       AND n.publish_time >= now() - make_interval(days => %s)
+                     ORDER BY n.publish_time DESC
+                     LIMIT 400
+                """, (codes, codes, int(days)))
+                rows = cur.fetchall()
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 新闻读取失败: %s" % str(exc)[:120])
+            return out
+        for r in rows:
+            code = r.get("code")
+            if not code:
+                continue
+            pt = r.get("publish_time")
+            out.setdefault(code, []).append({
+                "title": r.get("title") or "", "source": r.get("source") or "",
+                "media": r.get("media") or "", "url": r.get("url") or "",
+                "publish_time": pt.isoformat() if pt else "",
+                "sentiment": r.get("sentiment") or ""})
+        return out
+
+    def _candidates(limit):
+        try:
+            return stock_discovery.list_candidates(_discover_deps(), status="new",
+                                                   limit=limit)
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 候选池原文证据读取失败: %s" % str(exc)[:120])
+            return []
+
+    def _trade_wins():
+        try:
+            with get_conn() as conn, conn.cursor(
+                    cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""SELECT code, trade_date, side, shares, price
+                                 FROM sa_trades ORDER BY code, trade_date""")
+                rows = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 成交记录读取失败: %s" % str(exc)[:120])
+            return {}
+        return stock_picker.compute_trade_wins(rows, conf)
+
+    def _holdings():
+        try:
+            return _holdings_with_pnl(_derive_holdings())
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 持仓读取失败: %s" % str(exc)[:120])
+            return []
+
+    def _backtest():
+        return _picker_run_backtest(conf) if run_backtest else None
+
+    return {"watchlist": _watchlist, "quotes": _quotes, "fundamentals": _fundamentals,
+            "ma": _ma, "boards": _boards, "sector_health": _sector_health,
+            "sector_scores": _sector_scores, "factor": _factor,
+            "market_temp": _market_temp, "news": _news, "candidates": _candidates,
+            "trade_wins": _trade_wins, "holdings": _holdings,
+            "risk_conf": lambda: _risk_conf(), "backtest": _backtest}
+
+
+def _picker_run_backtest(conf: dict) -> dict:
+    """真实回测：库里的日线 + 估值 → 月频截面选票 → 统计**卖出笔数**胜率。
+
+    样本不足 30 笔时**不给胜率数字**（与 strategy_gate 同口径）。
+    数据区间以库里实际有的为准（当前日线只到 2026-09-30，输出里会写明）。
+    """
+    key = (datetime.now().strftime("%Y-%m-%d"), conf.get("backtest_top_n"),
+           conf.get("momentum_days"), conf.get("hold_days"), conf.get("cost_bps"),
+           conf.get("backtest_start"))
+    cached = _PICKER_BACKTEST_CACHE.get(key)
+    if cached:
+        return cached
+    start = str(conf.get("backtest_start") or "")
+    if not start:
+        start = (datetime.now() - timedelta(days=730)).strftime("%Y-%m-%d")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT code FROM sa_watchlist")
+        codes = [r[0] for r in cur.fetchall() if r[0]]
+        try:
+            cur.execute("""SELECT code FROM sa_discover_candidates
+                            WHERE status = 'new' ORDER BY score DESC NULLS LAST LIMIT 100""")
+            for (c,) in cur.fetchall():
+                if c and c not in codes:
+                    codes.append(c)
+        except Exception:                      # noqa: BLE001
+            pass
+        if not codes:
+            return {"status": "insufficient", "n_trades": 0,
+                    "note": "库里没有可回测的标的（自选与候选池都是空）"}
+        cur.execute("""SELECT code, trade_date, close FROM sa_market_kline
+                        WHERE code = ANY(%s) AND close IS NOT NULL AND trade_date >= %s
+                        ORDER BY code, trade_date""", (codes, start))
+        prices_a: dict = {}
+        for code, d, close in cur.fetchall():
+            # NUMERIC 回来是 Decimal，和 float 混算会 TypeError（2026-09-16 实炸过）
+            prices_a.setdefault(code, {})[str(d)] = float(close)
+        # 港股：**单独一张表** sa_hk_kline（factor_zoo.ensure_tables 建表）。
+        # 绝不能混进 sa_market_kline —— volume 单位（股 vs 手）不同，
+        # A 股回测会把 5 位港股代码当成 A 股标的选进来。
+        prices_hk: dict = {}
+        try:
+            cur.execute("""SELECT code, trade_date, close FROM sa_hk_kline
+                            WHERE close IS NOT NULL AND trade_date >= %s
+                            ORDER BY code, trade_date""", (start,))
+            for code, d, close in cur.fetchall():
+                prices_hk.setdefault(code, {})[str(d)] = float(close)
+        except Exception as exc:                   # noqa: BLE001
+            print("[picker] 港股日线读取失败: %s" % str(exc)[:120])
+        cur.execute("""SELECT code, trade_date, pe_ttm FROM sa_stock_valuation
+                        WHERE code = ANY(%s) AND pe_ttm IS NOT NULL AND pe_ttm > 0
+                          AND trade_date >= %s
+                        ORDER BY code, trade_date""", (codes, start))
+        vals: dict = {}
+        for code, d, pe in cur.fetchall():
+            vals.setdefault(code, {})[str(d)] = float(pe)
+    # **分市场各做一次截面**：A 股「动量+低PE」，港股没有历史估值 -> 纯动量。
+    # 两个市场成分不同、交易日历也不同，混在一起做截面等于拿两把尺子量同一张表。
+    picks_a = stock_picker.build_historical_picks(prices_a, vals, conf)
+    picks_hk = stock_picker.build_historical_picks(prices_hk, {}, conf)
+    picks = picks_a + picks_hk
+    prices: dict = dict(prices_a)
+    prices.update(prices_hk)
+    bt = stock_picker.backtest_score(picks, prices, conf)
+    bt["rule"] = ("月频截面，**分市场各算各的**：A股 = %d 日动量 z + 截面低 PE z 各 50%%，"
+                  "取前 %d 只；港股 = 库里没有历史估值（sa_stock_valuation 只有 A 股）"
+                  "只能纯动量 %d 日，取前 %d 只；持有 %d 个交易日"
+                  % (int(conf.get("momentum_days") or 60),
+                     int(conf.get("backtest_top_n") or 5),
+                     int(conf.get("momentum_days") or 60),
+                     int(conf.get("backtest_top_n") or 5),
+                     int(conf.get("hold_days") or 10)))
+    dates = [p["date"] for p in picks]
+    bt["data_range"] = ("%s ~ %s" % (min(dates), max(dates))) if dates else ""
+    bt["n_codes"] = len(prices)
+    bt["n_codes_by_market"] = {"a": len(prices_a), "hk": len(prices_hk)}
+    n_hk_univ = len([c for c in codes if len(str(c)) == 5])
+    n_hk_univ_data = len([c for c in codes if len(str(c)) == 5 and c in prices_hk])
+    bt["pool_note"] = ("A股回测池 = 自选 + 候选池（%d 只有日线）；"
+                       "港股回测池 = sa_hk_kline 全池（%d 只）—— 不是自选池："
+                       "自选+候选池里的港股只有 %d 只、其中 %d 只有日线，做不出横截面"
+                       % (len(prices_a), len(prices_hk), n_hk_univ, n_hk_univ_data))
+    bt["n_picks"] = len(picks)
+    bt["n_picks_by_market"] = {"a": len(picks_a), "hk": len(picks_hk)}
+    _PICKER_BACKTEST_CACHE[key] = bt
+    return bt
+
+
+@app.get("/api/stock-picker/scan")
+def stock_picker_scan(top: int = 0, backtest: int = 1):
+    """选股打分：候选池 + 每只票的分项得分 + 买/等/不买的建议。**只读**。
+
+    top=0 表示用配置里的 top_n；backtest=0 表示跳过回测（回测较慢）。
+    """
+    conf = stock_picker.conf_of(_picker_conf())
+    if top:
+        conf["top_n"] = int(top)
+    return stock_picker.scan(_picker_deps(conf, run_backtest=bool(backtest)), conf)
+
+
+@app.get("/api/hk-sector/boards")
+def hk_sector_boards():
+    """港股板块评分（自算口径）。**只读**。
+
+    为什么单独一个端点：港股板块分是**另一把尺子**（涨幅40+量能30+动量10，
+    涨停家数不计 —— 港股无涨跌停），要能单独看到口径说明，
+    不能混进 A 股板块列表让人直接比大小。
+    """
+    out = _hk_sector_bundle()
+    scores = out.get("scores") or {}
+    items = sorted(scores.values(), key=lambda x: -(x.get("score") or 0))
+    return {"ok": True,
+            "as_of": (out.get("health") or {}).get("as_of") or "",
+            "health": out.get("health") or {},
+            "n": len(items),
+            "items": items[:60],
+            "disclaimer": "港股板块分为自算口径（成分等权合成指数），"
+                          "与 A 股板块分不是同一把尺子，不可直接比较；"
+                          "仅供建议，不构成下单指令。"}
+
+
+@app.get("/api/stock-picker/backtest")
+def stock_picker_backtest():
+    """本机制的真实回测 —— **胜率数字只从这儿来**。
+
+    样本不足 30 笔时只返回「样本不足」，不给胜率数字（strategy_gate 同口径）。
+    """
+    conf = stock_picker.conf_of(_picker_conf())
+    bt = _picker_run_backtest(conf)
+    return {"ok": True, "backtest": bt,
+            "win_rate": stock_picker.win_rate_note(bt),
+            "rule": bt.get("rule") or "",
+            "data_range": bt.get("data_range") or "",
+            "disclaimer": stock_picker.DISCLAIMER}
+
+
 @app.post("/api/paper/strategies/scan")
 def paper_strategy_scan():
     """手动触发一次扫描。与守护线程复用同一个函数，运行态也会更新。"""
@@ -14280,6 +14710,9 @@ _start_daemon(_strategy_loop, "sa_strategy")
 
 # 板块轮动快照后台线程（交易日收盘后自动采集当日板块全量，供轮动分析）
 _start_daemon(sector_mod._sector_auto_loop, "sa_sector")
+
+# 港股板块归属采集线程（东财 slist 逐票查归属 -> sa_hk_stock_boards，港股板块分靠它）
+_start_daemon(_hk_sector_loop, "sa_hk_sector")
 
 # 板块盘中监控线程（交易时段每 5 分钟采样 + 急拉/涨停骤增预警；config.yaml sector 段可配）
 _start_daemon(sector_mod._intraday_loop, "sa_intraday")

@@ -689,6 +689,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <button data-tab="sector">🔄 板块轮动</button>
       <button data-tab="holdings">我的持仓</button>
       <button data-tab="snapshot">📸 快照/胜率</button>
+      <button data-tab="picker">🎯 选股打分</button>
       <button data-tab="pnlcal">🗓 盈亏日历</button>
       <button data-tab="cashflow">💵 银证转账</button>
       <button data-tab="strategies">🎯 止盈策略<span id="strategy-tab-badge" class="tab-badge hide">0</span></button>
@@ -3437,6 +3438,33 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
         </table>
       </div>
       <div id="paper-equity-empty" class="empty hide">还没有资产快照（结算复盘后生成）</div>
+    </div>
+  </section>
+  <section id="tab-picker" class="hide">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <b style="font-size:13px">🎯 选股打分 · 可执行建议</b>
+        <span class="row">
+          <span class="muted" id="picker-meta" style="font-size:12px"></span>
+          <button class="btn ghost" style="font-size:12px" onclick="loadStockPicker()">刷新</button>
+        </span>
+      </div>
+      <div class="muted" style="font-size:12px;margin-top:4px">
+        五个分项合成一个分数：净值/胜率证据、政策面、前景/基本面、板块轮动、技术面。
+        <b>「高胜率」只认回测出来的数字</b>：样本不足时只写「样本不足」，不给胜率；
+        <b>缺数据标缺失</b>，不拿中性分充数；<b>数据过期会显式降级</b>并写明过期天数。
+        买入建议还要过实盘风控闸门（R1 单票上限 / R2 浮亏禁加仓 / 主题敞口 / 市场温度）。
+        <b>仅供建议，不构成下单指令。</b>
+      </div>
+      <div id="picker-summary" class="muted" style="font-size:12px;margin-top:8px">加载中…</div>
+      <div class="table-scroll" style="margin-top:8px">
+        <table>
+          <thead><tr><th>代码</th><th>名称</th><th>总分</th><th>净值证据</th><th>政策面</th><th>板块轮动</th><th>基本面</th><th>技术面</th><th>建议</th><th>理由</th></tr></thead>
+          <tbody id="picker-body"></tbody>
+        </table>
+      </div>
+      <div id="picker-empty" class="empty hide">本轮没有选出候选（数据可能都过期或缺失，详见上方与下方说明）</div>
+      <div class="muted" style="font-size:11.5px;margin-top:8px" id="picker-note"></div>
     </div>
   </section>
   <section id="tab-reports" class="hide">
@@ -7738,7 +7766,7 @@ async function loadBrain() {
 }
 function stopBrainTimer() { if (_brainTimer) { clearInterval(_brainTimer); _brainTimer = null; } }
 
-const TABS = ['market', 'sector', 'holdings', 'snapshot', 'pnlcal', 'cashflow', 'strategies', 'plans', 'calendar', 'news',
+const TABS = ['market', 'sector', 'holdings', 'snapshot', 'picker', 'pnlcal', 'cashflow', 'strategies', 'plans', 'calendar', 'news',
               'bili', 'wb', 'xhs', 'mp', 'x', 'reports', 'paper', 'brain', 'tdesk', 'anchor',
               'notify', 'schedule',
               'jq', 'analysis', 'skills', 'research', 'chat'];
@@ -7753,6 +7781,7 @@ const TAB_LOADERS = {
   sector:    () => { loadSector(); loadIntraday(); startIntradayAuto(); },
   holdings:  () => { loadHoldings(); refreshTradeStrategyOptions(); loadDailyAssets(); },
   snapshot:  loadSnapshotTab,
+  picker:    loadStockPicker,
   pnlcal:    loadPnlCal,
   cashflow:  loadCashFlows,
   strategies:() => { loadStrategies(); refreshTradeStrategyOptions(); },
@@ -10708,6 +10737,110 @@ async function loadRiskAudit() {
     box.classList.add('hide');   // 体检失败绝不影响持仓页
   }
 }
+// ---- 选股打分（2026-12-15）----
+// 只读建议，**绝不自动下单**。分项分数、阈值、胜率口径全部由后端下发
+// （stock_picker 段 + /api/stock-picker/scan），前端不硬编任何数字 ——
+// 配置一改，前端跟着改；后端没给的数字，前端不编。
+async function loadStockPicker() {
+  const body = $('picker-body');
+  if (!body) return;
+  body.innerHTML = '<tr><td colspan="10" class="muted">扫描中…（要拉行情/基本面/板块，首次较慢）</td></tr>';
+  try {
+    const r = await api('/api/stock-picker/scan');
+    $('picker-meta').textContent = (r.as_of ? '数据截至 ' + r.as_of + ' · ' : '') + (r.generated_at || '');
+    if (!r.ok) {
+      body.innerHTML = '<tr><td colspan="10" class="muted">' + esc(r.note || '选股机制未启用') + '</td></tr>';
+      return;
+    }
+    const wr = r.win_rate || {};
+    const th = r.thresholds || {};
+    const lines = [
+      `胜率：${wr.note || '待验证'}`,
+      `买入线 ${th.buy_score ?? '—'} · 观望线 ${th.watch_score ?? '—'}`,
+      `可买 ${r.n_buy || 0} · 观望 ${r.n_watch || 0} · 不建议 ${r.n_avoid || 0}`,
+    ];
+    let extra = '';
+    const dz = (r.data_health || {}).sector || {};
+    if (dz.stale || (dz.stale_days || 0) > 0) {
+      extra = `<br><span style="color:var(--warn)">⚠️ 板块数据已 ${esc(dz.stale_days || '?')} 天未更新（${esc(dz.last_error || '采集失败')}）—— 板块项已降权，结论请谨慎看</span>`;
+    }
+    const sysNote = (r.data_health || {}).systemic_note;
+    if (sysNote) {
+      extra += `<br><span style="color:var(--warn)">⚠️ ${esc(sysNote)}</span>`;
+    }
+    // 分市场规则实测：A 股与港股**不是同一把尺子**
+    // （A 股 = 动量 + 截面低PE；港股没有历史估值 -> 只能纯动量）
+    const mr = r.market_rule || {};
+    const mkList = mr.markets || {};
+    const mkParts = [];
+    ['a', 'hk'].forEach(k => {
+      const m = mkList[k] || {};
+      if (!m.label) return;
+      const wrTxt = (m.win_rate == null)
+        ? '待验证'
+        : m.win_rate.toFixed(1) + '%（' + (m.n_trades || 0) + ' 笔）';
+      mkParts.push(m.label + '规则 ' + wrTxt
+        + (m.gated ? ' ⚠️已被闸门拦（不给「买」）' : ''));
+    });
+    if (mkParts.length) {
+      extra += '<br><span class="muted">分市场规则实测：'
+        + esc(mkParts.join(' ｜ ')) + '</span>';
+      if (mkParts.some(x => x.indexOf('已被闸门拦') >= 0)) {
+        extra += '<br><span style="color:var(--warn)">⚠️ 某个市场的选股规则实测胜率低于门槛，'
+          + '该市场的「可买」建议已被降级成「观望」</span>';
+      }
+    }
+    // 港股板块分是**自算**的另一把尺子（缺「涨停家数」—— 港股无涨跌停）
+    const hkHealth = ((r.data_health || {}).sector || {}).hk || {};
+    if (hkHealth.as_of) {
+      extra += '<br><span class="muted">港股板块分（自算口径，缺「涨停家数」）：'
+        + esc(hkHealth.as_of) + ' · ' + (hkHealth.n_boards || 0) + ' 个板块'
+        + (hkHealth.stale ? ' ⚠️已过期' : '') + '</span>';
+    }
+    $('picker-summary').innerHTML = lines.map(x => esc(x)).join(' ｜ ') + extra;
+    const cell = (comp, k) => {
+      const x = (comp || {})[k] || {};
+      if (x.score == null) {
+        return `<td class="muted" title="${esc(x.detail || '')}">缺数据</td>`;
+      }
+      const st = x.status === 'degraded' ? ' style="color:var(--warn)"' : '';
+      return `<td${st} title="${esc(x.detail || '')}">${x.score}</td>`;
+    };
+    const rows = (r.candidates || []).map(c => {
+      const comp = c.components || {};
+      const act = c.action === 'buy'
+        ? `<b style="color:var(--up)">${esc(c.action_text || '可买')}</b>`
+        : c.action === 'watch'
+          ? `<span>${esc(c.action_text || '观望')}</span>`
+          : `<span class="muted">${esc(c.action_text || '不建议买')}</span>`;
+      const why = (c.reasons || []).join('；');
+      const asof = c.data_as_of || {};
+      // 用数组拼而不是多行模板字符串：模板字符串跨行拼接很容易踩到反引号配对的老坑
+      const row = ['<tr>'];
+      row.push('<td>' + esc(c.code) + '</td>');
+      row.push('<td>' + esc(c.name || '') + '</td>');
+      row.push('<td><b>' + c.total + '</b></td>');
+      row.push(cell(comp, 'evidence'));
+      row.push(cell(comp, 'policy'));
+      row.push(cell(comp, 'sector'));
+      row.push(cell(comp, 'fundamental'));
+      row.push(cell(comp, 'technical'));
+      row.push('<td>' + act + '</td>');
+      row.push('<td class="muted" style="font-size:11px">' + esc(why)
+        + '<div class="muted" style="font-size:10px">数据：价 ' + esc(asof.price || '—')
+        + ' · 因子 ' + esc(asof.factor || '—') + ' · 板块 ' + esc(asof.sector || '—')
+        + ' · 财报 ' + esc(asof.fundamental || '—') + '</div></td>');
+      row.push('</tr>');
+      return row.join('');
+    }).join('');
+    body.innerHTML = rows;
+    $('picker-empty').classList.toggle('hide', (r.candidates || []).length > 0);
+    $('picker-note').textContent = (r.disclaimer || '') + ' 胜率口径：' + (wr.note || '');
+  } catch (e) {
+    body.innerHTML = '<tr><td colspan="10" class="muted">扫描失败：' + esc(String((e && e.message) || e)) + '</td></tr>';
+  }
+}
+// ---- /选股打分 ----
 // ---- /实盘风控体检 ----
 
 async function loadHoldings() {

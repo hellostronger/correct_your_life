@@ -806,3 +806,57 @@ web_chat:
 # 用于「101 常驻主力 + 本机调试」双跑场景，避免重复推送与落库互踩。
 instance:
   role: primary
+
+
+# 选股打分机制（2026-12-15）
+# 五分项权重合计 100：净值/胜率证据 + 政策面 + 板块轮动 + 前景/基本面 + 技术面。
+# 三条口径纪律：
+#   1. 「高胜率」只能是回测出来的数字 —— 样本不足 min_trades_for_rate 笔时只写「样本不足」；
+#   2. 缺数据标 missing（不占权重），不拿 50 分充数；
+#   3. 数据过期（板块/因子）显式降级并写明过期天数。
+# 只给建议，绝不自动下单。
+stock_picker:
+  enabled: true
+  weights:
+    evidence: 30             # 净值/胜率证据
+    policy: 25               # 政策面
+    sector: 20               # 板块轮动
+    fundamental: 15          # 前景/基本面
+    technical: 10            # 技术面
+  top_n: 10
+  buy_score: 65             # 总分 ≥ 这个数才可能给「可考虑买入」
+  watch_score: 45           # [45,65) -> 观望；<45 -> 不建议买
+  stale_days: 3             # 数据超过这个天数没更新 -> 该分项降级
+  degraded_factor: 0.5      # 过期分项乘这个系数
+  min_trades_for_rate: 30   # 谈胜率的最小样本（同 strategy_gate 口径）
+  hold_days: 10             # 回测持有交易日
+  cost_bps: 30              # 回测双边成本（0.3%）
+  news_window_days: 14      # 政策证据窗口
+  market_rule_gate: true       # 某市场这条规则实测胜率低于门槛 -> 不给「买」（降成观望）
+  market_rule_min_win_rate: 50 # 门槛（%）：港股实测 34.55% -> 港股不给「买」建议
+  backtest_top_n: 5         # 回测每期选几只
+  momentum_days: 60         # 回测动量窗口
+  backtest_start: ""        # 留空 = 用最近 730 天（截面日历要够密）；填日期可改窗口
+  policy_keywords: "政策,补贴,国产替代,专项,规划,试点,关税,出口管制,招标,订单,批复,立项"
+
+# 港股板块评分（2026-12-15）
+# 港股没有现成板块口径（data_service 只有 A 股板块；东财也没有港股板块指数行情），
+# 所以是**自算**：拿 sa_hk_kline 按板块成分等权合成板块指数 -> 涨幅/量能/动量。
+# 涨停家数**不计**（港股无涨跌停），按可用权重归一到 0~100。
+# 与 A 股板块分**不是同一把尺子**，页面分开标注，别直接比大小。
+hk_sector:
+  enabled: true
+  weights:
+    ret: 40             # 涨幅：板块等权指数近 N 日收益的横截面分位
+    amount: 30          # 量能：板块成交额 / 近 20 日均额（不是主力资金）
+    limit_up: 20        # 港股无涨跌停 -> 永远不参与计算（保留字段只为对照 A 股口径）
+    trend: 10           # 动量：板块指数 MA20/MA60 排列
+  min_members: 3       # 成分太少的板块不给分 -> 该票板块项标 missing
+  ret_short_days: 5
+  ret_long_days: 20
+  ma_short: 20
+  ma_long: 60
+  amount_window: 20
+  stale_days: 3        # 港股日线停更超过这个天数 -> 板块分降级
+  refresh_hours: 24    # 板块归属一天刷一轮（东财 WAF 会对高频请求封）
+  max_codes: 120
