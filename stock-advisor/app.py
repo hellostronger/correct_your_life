@@ -775,6 +775,13 @@ def init_db():
         ddl += trade_snapshot.DDL
     except Exception as exc:
         print(f"[init_db] 快照落库 DDL 跳过: {exc}", flush=True)
+    # 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
+    # sa_earnings_events(每条排期) + sa_earnings_map(板块映射) +
+    # sa_earnings_state(单行元信息)；earnings_sync.py 自带 DDL（幂等）。
+    try:
+        ddl += earnings_sync.DDL
+    except Exception as exc:
+        print(f"[init_db] 财报排期落库 DDL 跳过: {exc}", flush=True)
     # 侧车落库（2026-11-30 用户要求「资金流水/持仓锚点/锚定配置落 101 数据库」）：
     # sa_account_anchors(单行) + sa_broker_cash_flows(每笔) +
     # sa_watch_anchor_targets/bindings；各模块自带 DDL（幂等）。
@@ -13605,6 +13612,20 @@ if _BOOTSTRAP:
             _mod.configure_db(None)
             print(f"[{_mod_name}] 落库初始化失败，保持文件后端: {exc}", flush=True)
 
+# 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
+# 与快照/侧车同款——DDL 建好后注入 DB 工厂，排期/板块映射都读写
+# sa_earnings_events / sa_earnings_map / sa_earnings_state；侧车 JSON 只在库空时
+# 导入一次（只插不覆盖）。DB 不可用则退回文件后端，不阻断启动。
+if _BOOTSTRAP:
+    try:
+        earnings_sync.configure_db(get_conn)
+        _ea_added, _ea_skipped = earnings_sync.migrate_file_to_db()
+        print(f"[earnings] 存储=postgres/sa_earnings_events 迁移新增 {_ea_added} "
+              f"跳过 {_ea_skipped}", flush=True)
+    except Exception as exc:
+        earnings_sync.configure_db(None)
+        print(f"[earnings] 落库初始化失败，保持文件后端: {exc}", flush=True)
+
 # 币圈白名单/行情表（幂等 DDL + 8 只种子合约，ON CONFLICT DO NOTHING）
 if _BOOTSTRAP:
     try:
@@ -13756,8 +13777,10 @@ if _IS_REPLICA:
     import daily_pnl as _daily_pnl_mod
     _notifier_mod.SUPPRESS = True
     _daily_pnl_mod.INHIBIT = True
+    # 财报排期：replica 只读，不回写排期/映射（否则会用本机的旧副本覆盖 primary）
+    earnings_sync.SUPPRESS = True
     print("[instance] role=replica（只读调试实例）：通知已抑制、模拟盘不跑、"
-          "落库不失效", flush=True)
+          "落库不失效、财报排期不写库", flush=True)
 else:
     print(f"[instance] role={_INSTANCE_ROLE}", flush=True)
 

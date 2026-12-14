@@ -71,6 +71,97 @@ _US_TIME_NOTE = {
 }
 
 
+# ---------------- 存储：DB 后端（生产） / 文件后端（离线、备份） ----------------
+
+# 2026-12-14 用户裁决「财报排期应该落数据库，不要只是缓存」。原来的两份 JSON
+# （earnings_map.json 板块映射 + earnings_sync.json 排期缓存）**每个实例各一份**：
+# 101 与本机副本看到的排期互相不一致（本机那份停在 12-10，101 那份 12-14），
+# 且没法和持仓表、事件表做 SQL 联查。落库后：
+#   sa_earnings_events  排期事件（一行一条，payload 存整条事件 JSONB）
+#   sa_earnings_map     板块→龙头映射（一行一个持仓代码）
+#   sa_earnings_state   同步/映射元信息（单行 id=1）
+# 文件后端保留：离线测试隔离（显式传 path 一律走文件）+ 历史备份。
+DDL = """
+CREATE TABLE IF NOT EXISTS sa_earnings_events (
+  event_date DATE NOT NULL,
+  code TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT '',
+  market TEXT NOT NULL DEFAULT '',
+  level TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL DEFAULT '',
+  event_time TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  period TEXT NOT NULL DEFAULT '',
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (event_date, code)
+);
+CREATE INDEX IF NOT EXISTS idx_sa_earnings_events_date
+  ON sa_earnings_events (event_date);
+CREATE TABLE IF NOT EXISTS sa_earnings_map (
+  code TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  sector TEXT NOT NULL DEFAULT '',
+  cn_leader JSONB,
+  us_leader JSONB,
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sa_earnings_state (
+  id INT PRIMARY KEY DEFAULT 1,
+  synced_at TEXT,
+  window_start TEXT,
+  window_end TEXT,
+  stats JSONB,
+  warn TEXT,
+  warnings JSONB,
+  unmatched JSONB,
+  map_built_at TEXT,
+  map_warn TEXT,
+  map_warnings JSONB,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT sa_earnings_state_singleton CHECK (id = 1)
+);
+"""
+
+_DB_FACTORY = None      # 由 app 启动时注入；None = 纯文件后端（离线测试）
+SUPPRESS = False         # replica 实例置 True：只读，不写 DB（与 notifier.SUPPRESS 同款）
+
+
+def configure_db(conn_factory) -> None:
+    """注入生产 DB 连接工厂（无参、返回 psycopg2 连接）。不注入即保持文件后端。"""
+    global _DB_FACTORY
+    _DB_FACTORY = conn_factory
+
+
+def db_enabled(path=None) -> bool:
+    """显式传 path 一律走文件；未传 path 且已注入工厂才走 DB。"""
+    return path is None and _DB_FACTORY is not None
+
+
+def _json_val(v, default):
+    """psycopg2 的 JSONB 可能回 dict/list 也可能回 str，统一成原类型。"""
+    if isinstance(v, (dict, list)):
+        return v
+    if isinstance(v, (bytes, bytearray)):
+        v = v.decode("utf-8")
+    if isinstance(v, str):
+        try:
+            return json.loads(v)
+        except ValueError:
+            return default
+    return default
+
+
+def _read_json_file(p) -> dict:
+    """读 JSON 文件；不存在/损坏返回空 dict（不抛，调用方按空库处理）。"""
+    try:
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 # ---------------- 基础小工具 ----------------
 
 def _clean(v) -> str:
@@ -306,29 +397,91 @@ def build_mapping(universe: list[dict], *, roster: dict | None = None,
             "warn": "；".join(cap[:3])[:300]}
 
 
-def _load_map() -> dict:
-    try:
-        d = json.loads(MAP_FILE.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
+def _db_map_items() -> dict:
+    """读 sa_earnings_map → {code: entry}（entry 存整条 payload JSONB）。"""
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT code, payload FROM sa_earnings_map")
+        out = {}
+        for code, payload in cur.fetchall():
+            item = _json_val(payload, {})
+            if isinstance(item, dict):
+                out[str(code)] = item
+        return out
 
 
-def _write_map(payload: dict) -> None:
-    MAP_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = MAP_FILE.with_suffix(".json.tmp")
+def _db_map_meta() -> dict:
+    """读 sa_earnings_state 里的映射元信息（built_at / warn / warnings）。"""
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT map_built_at, map_warn, map_warnings "
+                    "FROM sa_earnings_state WHERE id = 1")
+        row = cur.fetchone()
+    if not row:
+        return {"built_at": "", "warn": "", "warnings": []}
+    return {"built_at": row[0] or "", "warn": row[1] or "",
+            "warnings": _json_val(row[2], [])}
+
+
+def _db_write_map(items: dict, meta: dict) -> None:
+    """整份覆盖映射表：先删后插（映射是「当前有效映射」的全量快照，不是增量账本）。"""
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM sa_earnings_map")
+        for code, entry in (items or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            cn = entry.get("cn_leader")
+            us = entry.get("us_leader")
+            cur.execute(
+                "INSERT INTO sa_earnings_map (code, name, sector, cn_leader, "
+                "us_leader, payload) VALUES (%s, %s, %s, %s, %s, %s)",
+                (str(code), entry.get("name") or "", entry.get("sector") or "",
+                 json.dumps(cn, ensure_ascii=False) if cn else None,
+                 json.dumps(us, ensure_ascii=False) if us else None,
+                 json.dumps(entry, ensure_ascii=False)))
+        cur.execute(
+            "INSERT INTO sa_earnings_state (id, map_built_at, map_warn, map_warnings) "
+            "VALUES (1, %s, %s, %s) ON CONFLICT (id) DO UPDATE SET "
+            "map_built_at=EXCLUDED.map_built_at, map_warn=EXCLUDED.map_warn, "
+            "map_warnings=EXCLUDED.map_warnings, updated_at=now()",
+            (meta.get("built_at") or "", meta.get("warn") or "",
+             json.dumps(meta.get("warnings") or [], ensure_ascii=False)))
+
+
+def _load_map(path=None) -> dict:
+    """读板块映射：DB 模式读表，文件模式读 JSON（离线测试与历史备份）。"""
+    if db_enabled(path):
+        items = _db_map_items()
+        meta = _db_map_meta()
+        return {"built_at": meta.get("built_at") or "", "items": items,
+                "warnings": meta.get("warnings") or [], "warn": meta.get("warn") or ""}
+    return _read_json_file(Path(path) if path else MAP_FILE)
+
+
+def _write_map(payload: dict, path=None) -> None:
+    """写板块映射：DB 模式写表（replica 抑制写库），文件模式原子写 JSON。"""
+    if db_enabled(path):
+        if SUPPRESS:
+            return
+        _db_write_map(payload.get("items") or {},
+                      {"built_at": payload.get("built_at") or "",
+                       "warn": payload.get("warn") or "",
+                       "warnings": payload.get("warnings") or []})
+        return
+    p = Path(path) if path else MAP_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(MAP_FILE)
+    tmp.replace(p)
 
 
-def mapping_meta() -> dict:
+def mapping_meta(path=None) -> dict:
     """板块映射现状（页面显示用）。"""
-    m = _load_map()
+    m = _load_map(path)
     items = m.get("items") or {}
     n_cn = sum(1 for v in items.values() if isinstance(v, dict) and v.get("cn_leader"))
     n_us = sum(1 for v in items.values() if isinstance(v, dict) and v.get("us_leader"))
     return {"built_at": m.get("built_at") or "", "items": len(items),
-            "leaders_cn": n_cn, "leaders_us": n_us, "warn": m.get("warn") or ""}
+            "leaders_cn": n_cn, "leaders_us": n_us, "warn": m.get("warn") or "",
+            "backend": "postgres" if db_enabled() else "file"}
 
 
 # ---------------- 数据源抓取 ----------------
@@ -386,38 +539,114 @@ def _quarter_ends(today: date) -> list[date]:
 
 # ---------------- 同步主流程 ----------------
 
-def _load_sync() -> dict:
-    try:
-        d = json.loads(SYNC_FILE.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+def _db_events() -> list[dict]:
+    """读 sa_earnings_events（按日期升序）。"""
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT payload FROM sa_earnings_events "
+                    "ORDER BY event_date, code")
+        return [_json_val(r[0], {}) for r in cur.fetchall()]
+
+
+def _db_sync_meta_row() -> dict:
+    """读 sa_earnings_state 单行（同步元信息）。"""
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT synced_at, window_start, window_end, stats, warn, "
+                    "warnings, unmatched FROM sa_earnings_state WHERE id = 1")
+        row = cur.fetchone()
+    if not row:
         return {}
+    return {"synced_at": row[0] or "", "window": [row[1] or "", row[2] or ""],
+            "stats": _json_val(row[3], {}), "warn": row[4] or "",
+            "warnings": _json_val(row[5], []), "unmatched": _json_val(row[6], [])}
 
 
-def _write_sync(payload: dict) -> None:
-    SYNC_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SYNC_FILE.with_suffix(".json.tmp")
+def _db_write_sync(payload: dict) -> None:
+    """整份覆盖事件表 + 状态行。
+
+    事件表是「本次同步窗口内的排期全量快照」，不是增量账本 —— 过期事件靠
+    「整份覆盖」自然消失，与原 JSON 缓存语义一致（原来也是整份覆写文件）。
+    """
+    events = [e for e in (payload.get("events") or []) if isinstance(e, dict)]
+    window = payload.get("window") or ["", ""]
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("DELETE FROM sa_earnings_events")
+        for e in events:
+            day = str(e.get("date") or "")[:10]
+            code = str(e.get("code") or "")
+            if not day or not code:
+                continue
+            kind = code.split(":")[1] if code.count(":") >= 2 else ""
+            cur.execute(
+                "INSERT INTO sa_earnings_events (event_date, code, kind, market, "
+                "level, title, event_time, note, period, payload) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (event_date, code) DO UPDATE SET "
+                "kind=EXCLUDED.kind, market=EXCLUDED.market, level=EXCLUDED.level, "
+                "title=EXCLUDED.title, event_time=EXCLUDED.event_time, "
+                "note=EXCLUDED.note, period=EXCLUDED.period, "
+                "payload=EXCLUDED.payload, updated_at=now()",
+                (day, code, kind, e.get("market") or "", e.get("level") or "mid",
+                 e.get("title") or "", e.get("time") or "", e.get("note") or "",
+                 e.get("period") or "", json.dumps(e, ensure_ascii=False)))
+        cur.execute(
+            "INSERT INTO sa_earnings_state (id, synced_at, window_start, "
+            "window_end, stats, warn, warnings, unmatched) "
+            "VALUES (1, %s, %s, %s, %s, %s, %s, %s) "
+            "ON CONFLICT (id) DO UPDATE SET synced_at=EXCLUDED.synced_at, "
+            "window_start=EXCLUDED.window_start, window_end=EXCLUDED.window_end, "
+            "stats=EXCLUDED.stats, warn=EXCLUDED.warn, "
+            "warnings=EXCLUDED.warnings, unmatched=EXCLUDED.unmatched, "
+            "updated_at=now()",
+            (payload.get("synced_at") or "",
+             window[0] if len(window) > 0 else "",
+             window[1] if len(window) > 1 else "",
+             json.dumps(payload.get("stats") or {}, ensure_ascii=False),
+             payload.get("warn") or "",
+             json.dumps(payload.get("warnings") or [], ensure_ascii=False),
+             json.dumps(payload.get("unmatched") or [], ensure_ascii=False)))
+
+
+def _load_sync(path=None) -> dict:
+    """读同步缓存：DB 模式读事件表 + 状态行，文件模式读 JSON。"""
+    if db_enabled(path):
+        meta = _db_sync_meta_row()
+        meta["events"] = _db_events()
+        return meta
+    return _read_json_file(Path(path) if path else SYNC_FILE)
+
+
+def _write_sync(payload: dict, path=None) -> None:
+    """写同步缓存：DB 模式写表（replica 抑制写库），文件模式原子写 JSON。"""
+    if db_enabled(path):
+        if SUPPRESS:
+            return
+        _db_write_sync(payload)
+        return
+    p = Path(path) if path else SYNC_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(SYNC_FILE)
+    tmp.replace(p)
 
 
-def load_events(from_iso: str | None = None) -> list[dict]:
+def load_events(from_iso: str | None = None, path=None) -> list[dict]:
     """缓存里 from_iso（含）之后的事件（只读，不联网）。"""
     since = from_iso or date.today().isoformat()
-    return [e for e in (_load_sync().get("events") or [])
+    return [e for e in (_load_sync(path).get("events") or [])
             if isinstance(e, dict) and str(e.get("date") or "") >= since]
 
 
-def sync_meta() -> dict:
+def sync_meta(path=None) -> dict:
     """同步状态（页面显示用）。"""
-    d = _load_sync()
+    d = _load_sync(path)
     window = d.get("window") or ["", ""]
     return {"last_synced_at": d.get("synced_at") or "",
             "event_count": len(d.get("events") or []),
             "window_end": window[1] if len(window) > 1 else "",
             "warn": d.get("warn") or "",
             "mapping": mapping_meta(),
-            "running": _SYNC_LOCK.locked()}
+            "running": _SYNC_LOCK.locked(),
+            "backend": "postgres" if db_enabled() else "file"}
 
 
 def sync_due(interval_hours: float) -> bool:
@@ -662,6 +891,64 @@ def _us_note(lead_us: dict, ticker: str, row: dict) -> str:
         parts.append(f"财季截至 {fq}")
     parts.append("来源：Nasdaq 财报日历")
     return "；".join(parts)
+
+
+def migrate_file_to_db(force: bool = False) -> tuple[int, int]:
+    """把侧车 JSON 里的映射/排期补进 DB：**只在库空时导入**（只插不覆盖）。
+
+    返回 (新增, 未新增)。DB 为准：库里有数据就直接跳过，避免用旧侧车把
+    用户/同步刚写入的新行覆盖回去（与快照/侧车同款「防复活」逻辑）。
+    force=True 仅供离线测试/人工补漏。
+    """
+    if _DB_FACTORY is None:
+        return (0, 0)
+    with _DB_FACTORY() as conn, conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM sa_earnings_events")
+        n_ev = int(cur.fetchone()[0])
+        cur.execute("SELECT count(*) FROM sa_earnings_map")
+        n_map = int(cur.fetchone()[0])
+    if (n_ev or n_map) and not force:
+        return (0, n_ev + n_map)
+    added = 0
+    old_map = _read_json_file(MAP_FILE)
+    old_sync = _read_json_file(SYNC_FILE)
+    items = old_map.get("items") or {}
+    events = [e for e in (old_sync.get("events") or []) if isinstance(e, dict)]
+    if items or events:
+        payload = {"synced_at": old_sync.get("synced_at") or "",
+                   "window": old_sync.get("window") or ["", ""],
+                   "events": events,
+                   "stats": old_sync.get("stats") or {},
+                   "warn": old_sync.get("warn") or "",
+                   "warnings": old_sync.get("warnings") or [],
+                   "unmatched": old_sync.get("unmatched") or []}
+        _db_write_sync(payload)
+        _db_write_map(items, {"built_at": old_map.get("built_at") or "",
+                              "warn": old_map.get("warn") or "",
+                              "warnings": old_map.get("warnings") or []})
+        added = len(items) + len(events)
+    return (added, 0)
+
+
+def store_status() -> dict:
+    """存储健康度：DB 模式报表名与行数；文件模式报文件路径。"""
+    if db_enabled():
+        try:
+            with _DB_FACTORY() as conn, conn.cursor() as cur:
+                cur.execute("SELECT count(*) FROM sa_earnings_events")
+                n_ev = int(cur.fetchone()[0])
+                cur.execute("SELECT count(*) FROM sa_earnings_map")
+                n_map = int(cur.fetchone()[0])
+            return {"backend": "postgres",
+                    "tables": "sa_earnings_events/sa_earnings_map/sa_earnings_state",
+                    "events": n_ev, "mappings": n_map, "error": None}
+        except Exception as exc:                    # noqa: BLE001
+            return {"backend": "postgres", "events": 0, "mappings": 0,
+                    "error": "%s: %s" % (type(exc).__name__, exc)}
+    return {"backend": "file", "file": str(SYNC_FILE),
+            "exists": SYNC_FILE.exists(),
+            "events": len((_read_json_file(SYNC_FILE).get("events") or [])),
+            "error": None}
 
 
 def sync_earnings(**kw) -> dict:
