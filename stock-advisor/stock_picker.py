@@ -498,7 +498,14 @@ def score_technical(code, ctx, conf):
     if ma60 is not None:
         items.append((65.0 if price > ma60 else 35.0, 1.0,
                       "现价 %s MA60 %.2f" % ("站上" if price > ma60 else "跌破", ma60)))
-    ratio = _num((q.get("volume") or {}).get("ratio"))
+    # ⚠️ quote 里的 volume 是**原始成交量**（数字），不是量比。
+    # 之前写成 (q.get("volume") or {}).get("ratio") —— 对数字调用 .get 直接
+    # AttributeError，于是**每只票**的技术面都变成「打分异常 -> missing」，
+    # 整池被误判成「技术面系统性缺失」（101 真机 2026-12-15 实测发现）。
+    # 现在：只有真的是 dict 才取 ratio；没有量比就**不参与这一项**
+    # （绝不拿原始成交量冒充量比 —— 量级差百万倍，那是另一个口径）。
+    vol = q.get("volume")
+    ratio = _num(vol.get("ratio")) if isinstance(vol, dict) else None
     if ratio is not None:
         items.append((60.0 if ratio >= 1 else 40.0, 0.8, "量比 %.2f" % ratio))
 
@@ -939,8 +946,8 @@ def build_result(ctx: dict, conf: dict | None = None) -> dict:
             "action": dec["action"], "action_text": dec["action_text"],
             "reasons": dec["reasons"], "gates": gates,
             "held": held,
-            "weight_pct": _num((ctx.get("holdings") or {}).get(code, {}).get("weight_pct")),
-            "pnl_pct": _num((ctx.get("holdings") or {}).get(code, {}).get("pnl_pct")),
+            "weight_pct": _num(((ctx.get("holdings") or {}).get(code) or {}).get("weight_pct")),
+            "pnl_pct": _num(((ctx.get("holdings") or {}).get(code) or {}).get("pnl_pct")),
             "price": _num((c.get("quote") or {}).get("price")),
             "change_pct": _num((c.get("quote") or {}).get("change_pct")),
             "evidence": (c.get("policy") or {}).get("hits") or [],

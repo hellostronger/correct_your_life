@@ -198,6 +198,43 @@ def test_technical_bull():
     ck("多头排列" in r["detail"], "说清形态")
 
 
+def test_technical_numeric_volume():
+    """回归（2026-12-15）：quote.volume 是**原始成交量数字**，不是量比字典。
+
+    旧写法 (q.get("volume") or {}).get("ratio") 对数字调用 .get 直接
+    AttributeError -> 每只票的技术面都变成「打分异常 -> missing」，
+    整池被误判成「技术面系统性缺失」（101 生产真机实测 systemic_missing
+    里出现 technical 就是这个原因）。
+    """
+    ctx = ctx_of(codes={"000158": {
+        "ma": {"ma5": 11, "ma10": 10.5, "ma20": 10, "ma60": 9},
+        "quote": {"price": 11.2, "volume": 1234567}}})
+    r = SP.score_technical("000158", ctx, SP.conf_of(None))
+    ck(r["status"] == "ok", "volume 是数字时不抛异常 -> 技术面正常打分")
+    ck(r["score"] is not None and r["score"] > 50, "多头排列 -> 分数高于中性")
+    ck("量比" not in r["detail"], "没有量比就不编量比（不拿原始成交量冒充）")
+    # 对照：真的给了量比字典时，量比这一项要参与打分
+    ctx2 = ctx_of(codes={"000158": {
+        "ma": {"ma5": 11, "ma10": 10.5, "ma20": 10, "ma60": 9},
+        "quote": {"price": 11.2, "volume": {"ratio": 1.4}}}})
+    r2 = SP.score_technical("000158", ctx2, SP.conf_of(None))
+    ck("量比 1.40" in r2["detail"], "量比字典 -> 量比参与打分")
+
+
+def test_build_result_holdings_none():
+    """回归（2026-12-15）：holdings 里某个 code 的值是 None 时不能抛异常。"""
+    ctx = ctx_of(
+        codes={"000158": {"name": "常山北明", "quote": {"price": 25.0},
+                          "ma": {"ma5": 25, "ma10": 24, "ma20": 23, "ma60": 20},
+                          "boards": [], "factor": {}, "policy": {"news": []},
+                          "trade_win": {}}},
+        holdings={"000158": None},
+        universe=["000158"])
+    out = SP.build_result(ctx, SP.conf_of(None))
+    ck(out["ok"] is True, "holdings 值为 None 不炸")
+    ck(out["candidates"][0]["weight_pct"] is None, "取不到权重就是 None")
+
+
 # ---------------- 合成 ----------------
 
 def test_combine_missing_not_penalized():
@@ -771,6 +808,7 @@ def main():
                test_sector_missing, test_sector_ok, test_sector_stale_degraded,
                test_fundamental_loss, test_fundamental_missing, test_fundamental_partial,
                test_technical_missing, test_technical_bull,
+               test_technical_numeric_volume, test_build_result_holdings_none,
                test_combine_missing_not_penalized, test_combine_all_missing,
                test_combine_degraded_penalty,
                test_gate_r2, test_gate_r1, test_gate_cold_market,
