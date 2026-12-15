@@ -50,6 +50,40 @@ SYNC_REQUEST_DELAY = 0.15       # 请求间隔（秒）
 MAP_TTL_DAYS = 30               # 板块映射缓存有效期（天）
 _SYNC_LOCK = threading.Lock()
 
+# ---------------- 常备龙头清单（2026-12-14 用户「龙头企业财报日期也要记录」） ----------------
+# 为什么另立清单：板块映射是「按你的持仓，每板块找 1 家龙头」，不在你的板块里就永远
+# 抓不到（12/14 盘后 ORCL、12/17 盘后 美光 MU 就是这样漏的）。这份清单**不依赖持仓**，
+# 只要排期落在窗口内就记进日历，事件备注标「常备龙头清单」。
+# 成本几乎为零：A股本就拉东财全市场预约披露表（按代码筛），美股本就逐日拉 Nasdaq
+# 全市场日历（按 ticker 筛）—— 加代码只是多几个集合成员，不多发一次请求。
+LEADER_WATCH = {
+    "us": [
+        ("NVDA", "英伟达", "AI算力"), ("MSFT", "微软", "云计算"), ("AAPL", "苹果", "消费电子"),
+        ("GOOGL", "谷歌", "AI/广告"), ("AMZN", "亚马逊", "电商/云"), ("META", "Meta", "社交/广告"),
+        ("TSLA", "特斯拉", "电动车"), ("AVGO", "博通", "半导体"), ("ORCL", "甲骨文", "数据库/云"),
+        ("AMD", "超威半导体", "半导体"), ("MU", "美光", "存储芯片"), ("TSM", "台积电", "晶圆代工"),
+        ("INTC", "英特尔", "半导体"), ("QCOM", "高通", "手机芯片"), ("ASML", "阿斯麦", "光刻设备"),
+        ("NFLX", "奈飞", "流媒体"), ("CRM", "Salesforce", "企业软件"), ("ADBE", "Adobe", "创意软件"),
+        ("PLTR", "Palantir", "AI软件"), ("COST", "好市多", "零售"), ("JPM", "摩根大通", "银行"),
+        ("XOM", "埃克森美孚", "能源"),
+    ],
+    "cn": [
+        ("600519", "贵州茅台", "白酒"), ("300750", "宁德时代", "锂电"), ("002594", "比亚迪", "新能源车"),
+        ("601318", "中国平安", "保险"), ("600036", "招商银行", "银行"), ("688981", "中芯国际", "半导体"),
+        ("002475", "立讯精密", "消费电子"), ("601012", "隆基绿能", "光伏"), ("600900", "长江电力", "电力"),
+        ("601899", "紫金矿业", "有色金属"), ("000858", "五粮液", "白酒"), ("600276", "恒瑞医药", "创新药"),
+        ("300059", "东方财富", "券商"), ("000333", "美的集团", "家电"), ("601888", "中国中免", "免税"),
+        ("600030", "中信证券", "券商"),
+    ],
+}
+
+
+def leader_watch(market: str) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for code, name, theme in LEADER_WATCH.get(market) or []:
+        out[str(code).upper()] = {"name": name, "theme": theme}
+    return out
+
 _PERIOD_LABEL = {(3, 31): "一季报", (6, 30): "半年报",
                  (9, 30): "三季报", (12, 31): "年报"}
 
@@ -733,7 +767,10 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
         if isinstance(us, dict) and us.get("ticker"):
             lead_us.setdefault(us["ticker"], set()).add(sec)
 
-    if not own_cn and not lead_cn and not lead_us:
+    # 常备龙头清单（不依赖持仓）
+    watch_us = leader_watch("us")
+    watch_cn = leader_watch("cn")
+    if not own_cn and not lead_cn and not lead_us and not watch_us and not watch_cn:
         if old_events:
             return {"ok": False, "error": "未读取到持仓/映射，缓存未更新（保留旧数据）"}
         _write_sync({"synced_at": datetime.now().isoformat(timespec="seconds"),
@@ -747,7 +784,7 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
     cn_recent_ok = False
 
     # ---- 2) A股预约披露（最近两期 + 下一期，失败期次沿用旧缓存） ----
-    sched_codes = set(own_cn) | set(lead_cn)
+    sched_codes = set(own_cn) | set(lead_cn) | set(watch_cn)
     found_codes: set[str] = set()
     for qe in _quarter_ends(today):
         label = _PERIOD_LABEL.get((qe.month, qe.day), qe.isoformat())
@@ -767,7 +804,8 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
             found_codes.add(code)
             if not ent["eff"] or ent["eff"] < today.isoformat():
                 continue                              # 已披露完 / 无日期
-            nm = ent["name"] or own_cn.get(code) or code
+            nm = (ent["name"] or own_cn.get(code)
+                  or (watch_cn.get(code) or {}).get("name") or code)
             if code in own_cn:
                 changed = (ent["eff"] != ent["first"] and not ent["actual"])
                 title = f"{nm} {label}预约披露"
@@ -776,14 +814,21 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
                         + "；来源：东财预约披露时间表")
                 events.append(_event("own", code, nm, ent["eff"], title, note,
                                      "cn", qe.isoformat()))
-            else:
+            elif code in lead_cn:
                 secs = "、".join(sorted(lead_cn.get(code) or [])[:3])
                 title = f"{nm} {label}预约披露（{secs}龙头）"
                 note = (f"{secs}板块 A股龙头（与你的持仓同板块）；A股定期报告"
                         "预约披露（可提前或变更）；来源：东财预约披露时间表")
                 events.append(_event("cn", code, nm, ent["eff"], title, note,
                                      "cn", qe.isoformat()))
-    unmatched += sorted(sched_codes - found_codes)
+            else:                                   # 常备龙头（不依赖持仓）
+                theme = ((watch_cn.get(code) or {}).get("theme") or "").strip()
+                title = f"{nm} {label}预约披露" + (f"（{theme}龙头）" if theme else "")
+                note = ("常备龙头清单（不依赖持仓）；A股定期报告预约披露"
+                        "（可提前或变更）；来源：东财预约披露时间表")
+                events.append(_event("cn", code, nm, ent["eff"], title, note,
+                                     "cn", qe.isoformat()))
+    unmatched += sorted((set(own_cn) | set(lead_cn)) - found_codes)   # 常备龙头没排期属正常，不报
 
     if not cn_recent_ok:
         # 两个「最近期次」全失败 = 真故障（不是「还没排期」）→ 沿用全部旧 A 股事件
@@ -794,7 +839,7 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
     us_new: list[dict] = []
     us_fails: list[str] = []
     us_requests = 0
-    if lead_us:
+    if lead_us or watch_us:
         import requests as _rq
         session = us_session if us_session is not None else _rq.Session()
         for i in range(days + 1):
@@ -816,12 +861,19 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
                     if not isinstance(r, dict):
                         continue
                     tk = _clean(r.get("symbol")).upper()
-                    if tk not in lead_us:
+                    if tk not in lead_us and tk not in watch_us:
                         continue
-                    us_new.append(_event(
-                        "us", tk, tk, day.isoformat(),
-                        f"{_us_display_name(items, tk) or tk} 财报（{_sectors_of(lead_us, tk)}龙头）",
-                        _us_note(lead_us, tk, r), "us"))
+                    if tk in lead_us:
+                        us_new.append(_event(
+                            "us", tk, tk, day.isoformat(),
+                            f"{_us_display_name(items, tk) or tk} 财报（{_sectors_of(lead_us, tk)}龙头）",
+                            _us_note(lead_us, tk, r), "us"))
+                    else:                               # 常备龙头（不依赖持仓）
+                        w = watch_us.get(tk) or {}
+                        us_new.append(_event(
+                            "us", tk, w.get("name") or tk, day.isoformat(),
+                            f"{w.get('name') or tk} 财报（{w.get('theme') or '常备'}龙头）",
+                            "常备龙头清单（不依赖持仓）；" + _us_note(lead_us, tk, r), "us"))
             if SYNC_REQUEST_DELAY:
                 time.sleep(SYNC_REQUEST_DELAY)
         if us_fails and us_requests and len(us_fails) >= us_requests:
@@ -832,8 +884,8 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
 
     # ---- 4) 汇总落盘（防呆同 CPI：全失败不写、0 条不清空旧数据） ----
     cn_all_fail = bool(cn_fails) and not cn_recent_ok
-    us_all_fail = bool(lead_us) and us_requests > 0 and len(us_fails) >= us_requests
-    if cn_all_fail and (us_all_fail or not lead_us) and old_events:
+    us_all_fail = bool(lead_us or watch_us) and us_requests > 0 and len(us_fails) >= us_requests
+    if cn_all_fail and (us_all_fail or not (lead_us or watch_us)) and old_events:
         return {"ok": False,
                 "error": "A股/美股源全部抓取失败，缓存未更新",
                 "failed": {"cn": cn_fails, "us": us_fails}}
@@ -853,10 +905,12 @@ def _sync_impl(*, positions: list[dict] | None = None, days: int | None = None,
             if c.startswith(f"earn:{k}:"):
                 kinds[k] += 1
 
+    leader_n = sum(1 for e in events if "常备龙头清单" in (e.get("note") or ""))
     payload = {"synced_at": datetime.now().isoformat(timespec="seconds"),
                "window": [today.isoformat(), (today + timedelta(days=days)).isoformat()],
                "events": events,
                "stats": {"own": kinds["own"], "cn": kinds["cn"], "us": kinds["us"],
+                         "leader": leader_n,
                          "us_days_scanned": us_requests, "us_failed_days": len(us_fails),
                          "cn_failed_periods": len(cn_fails)},
                "warn": "；".join(warnings[:3])[:300],

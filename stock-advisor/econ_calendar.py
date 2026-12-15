@@ -671,7 +671,7 @@ def _ipo_events(end_iso: str) -> list[dict]:
 
 
 def _earn_events(end_iso: str) -> list[dict]:
-    """财报排期（持仓 + 所属板块龙头）并进日历视图。失败静默（同 _ipo_events）。"""
+    """财报排期（持仓 + 所属板块龙头 + 常备龙头清单）并进日历视图。失败静默（同 _ipo_events）。"""
     try:
         import earnings_sync
         return [e for e in earnings_sync.load_events() if e["date"] <= end_iso]
