@@ -2582,27 +2582,6 @@ def scan_once(deps: dict, conf: dict, slot: str = "", today: str = "",
         items.append(dec)
     return {"enabled": True, "acted": acted, "items": items, "scanned": len(codes)}
 
-    # ---- 真实成交：复用 _execute_decision 的全部资金/T+1/时段闸门 ----
-    action = "sell" if dec["action"] == "t_sell" else "buy"
-    decision = {"action": action, "confidence": 5,
-                "target_value_pct": 1, "stop_loss_pct": 2,
-                "expected_up_pct": 1,
-                "reasoning": "%s%s" % (T_TAG, dec["why"])}
-    stock = {"code": code, "name": name or code}
-    executed, note = PT._execute_decision(
-        deps, deps.get("conf") or c, stock, today, decision, quote,
-        slot=PT.make_slot(slot, 2), bars=bars_daily,
-        shares_override=dec["shares"])
-    dec["executed"] = bool(executed)
-    dec["note"] = note
-    dec["slot"] = PT.make_slot(slot, 2)
-    if executed:
-        print(f"[t] {code} {dec['action']} {dec['shares']}股 | {dec['why']} | {note}",
-              flush=True)
-    else:
-        print(f"[t] {code} {dec['action']} 未成交 | {dec['why']} | {note}", flush=True)
-    return dec
-
 
 def status(deps: dict, conf: dict) -> dict:
     """给前端看的当前状态：每只持仓的机动仓、锚定价、各层偏离。"""
