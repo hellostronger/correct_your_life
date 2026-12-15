@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
 import broker_cash
+import daily_pnl
 import web_chat
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -45,6 +46,9 @@ def load_endpoints():
                 returns=n.returns, type_comment=n.type_comment))
     ns = {"BaseModel": BaseModel, "Field": Field, "HTTPException": HTTPException,
           "web_chat": web_chat, "broker_cash": broker_cash,
+          # 抽出来的端点会调 daily_pnl.invalidate（app.py 的模块级 import
+          # 不会随 AST 抽取一起进来 —— 不注入就是 NameError，不是生产 bug）
+          "daily_pnl": daily_pnl,
           "get_conn": lambda: None}
     exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
                  "<app.py extracted>", "exec"), ns)

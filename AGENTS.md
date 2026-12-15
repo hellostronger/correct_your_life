@@ -4,6 +4,51 @@
 
 ---
 
+### 🧪 全项目单测闸门 + 做T引擎回归（2026-12-16，用户「为这个项目编写单测，特别是做t引擎，之前试过推送代码改坏了，害我一天亏了1w，非常难受」）
+
+**背景**：事故不是「没有测试」——仓库里已有 49 个 `*_test.py`，但**没有一个统一出口**，推送时靠人肉回忆「这文件改过没有、对应测试跑了吗」。做T引擎尤其危险：`scan_once → _execute_one → PT._execute_decision` 会**真实下单**，改坏就是亏钱。
+
+#### 新增
+
+| 文件 | 作用 |
+|---|---|
+| `stock-advisor/run_tests.py` | **全项目单测闸门**：发现全部 `*_test.py` → 自动分流（跑 / 跳过）→ 逐文件 PASS/FAIL/SKIP + 耗时 + 断言数 → 任一失败退出码非 0。默认**跳过**需真库/会 import app 的（闸门不许碰生产库），`--with-db` 才跑 |
+| `stock-advisor/t_trading_test.py` | **做T引擎离线回归，163 项断言**（本轮核心） |
+| `stock-advisor/scripts/install_push_gate.py` | 把闸门装成 **pre-push 钩子**：`git push` 前自动跑，全绿才放行；紧急情况 `SKIP_TEST_GATE=1 git push ...` 放行 |
+
+#### 做T引擎回归钉住的六条「钱相关」口径
+
+1. **门槛必须 ≥ 往返成本 × 安全倍数**（`safety_mult=1` 时门槛=成本 → 净收益≈0 → 执行单必须告警「不划算」）
+2. **方向判错 ⇒ 做反T**：下行方向必须先确认止跌；**跌得更深不能绕过止跌确认**（`decide()` 里那个被修反的分支）
+3. **只动机动仓**：`movable_shares` 整手向下取整、底仓至少留 1 手、差一点不足一手才放宽（MINIMAX 小仓位）
+4. **次数上限 / 补回上限**（防越跌越买把机动仓打穿）
+5. **T+1 封顶**（`cap_t1_sell`：建议股数不得超过今日真能卖的量）
+6. **止损优先于做T**（静态断言 app.py 里 `check_stop_loss` 早于 `t_trading.scan_once`）
+
+#### 本轮修掉的 6 个问题（都不是引擎逻辑坏，是**测试自身过期**）
+
+| 问题 | 真相 | 修法 |
+|---|---|---|
+| `chat_transfer_test` NameError: daily_pnl | **测试夹具问题**：AST 抽取端点时模块级 import 没进来（生产 app.py 有 `import daily_pnl`） | 抽取命名空间注入 `daily_pnl` |
+| `model_watch_test` #19 / #28 | **定时炸弹**：写死 `2026-11-15`，7 天窗口一过必挂 | 改相对时间夹具（`_P1/_P2/_P3/_P120`） |
+| `daily_pnl_test` invalidate 计数 | 写入点从 9 个增到 **10 个**（多了出入金），断言过期 | 改 10 并更新说明 |
+| `watch_anchor_test` colspan | 子行列数已改成**动态**（28 + 政策节点数），静态字面量过期 | 改断言动态写法 |
+| `run_tests.py` 子目录测试 | **闸门自己的 bug**：mcp/ 下的测试只传 basename，找不到文件 | 传相对路径 |
+| `t_trading.py` scan_once 尾部 | **上次合并事故残留**：`_execute_one` 的尾巴被贴进 `scan_once` 的 `return` 之后（943 字符不可达死代码） | 删除；并加 AST 闸门：任何函数 `return` 后还有语句 = 失败 |
+
+#### ⚠️ 写死日期的测试会 rotting（本轮踩到两次）
+
+`model_watch_test` 里有两处写死 `2026-11-15`：一个在「7 天内的新仓库」窗口、一个在 HF「新鲜模型」。今天 12-16 就开始挂 —— **测试会在没人改代码时自己变红**，久而久之没人信它。
+**规矩：凡是断言涉及「N 天内 / N 天没动」的，日期必须用相对时间算，别写死。**
+
+#### 验证
+
+- `t_trading_test.py` **163/163**；全项目闸门 **45 PASS / 0 FAIL / 4 SKIP**（跳过的是需真库 + 会 import app 的），**34 秒**
+- `t_trading.py` 删死代码后仍编译通过，52 个函数不变，2925 → 2904 行
+- pre-push 钩子已装（`python stock-advisor/scripts/install_push_gate.py --check` 可查状态）
+
+---
+
 ### 🧠 人工交易理由 + 理由蒸馏「交易自进化」闭环（2026-12-15，用户「每条交易记录多加一条人工交易理由，我可以通过跟微信机器人对话更新这个理由，后续能根据理由蒸馏，实现交易自进化」）
 
 **背景**：用户处在「迷茫期」，要的是**知道自己当时为什么那么做**，并且能把这批理由变成可复用的教训。所以这条链路的终点不是「记下来」，而是「理由 → 蒸馏 → 采纳 → 回注 agent 上下文 → 影响下一次判断」。
@@ -2165,7 +2210,7 @@ total 复用 `daily_assets.build_series`（账户锚点口径）。出入金区�
 |---|---|
 | `daily_pnl.py` | 纯计算+deps 注入（与 daily_assets 同款 deps），不 import app/psycopg2；自带 DDL 两张表：`sa_daily_pnl`（日行，date 主键）+ `sa_daily_pnl_month`（月 meta JSONB：notes/negative_cash_days/missing_codes/fx）。`invalidate(get_conn)` 全量清+自管连接，失败只吞日志 |
 | 落库策略 | 历史月（<当前月）落过库 fast path 直读；当前月每次实时算（today_mv 覆盖），date<today 闭盘行落库；**首日跨月回看**：月 M 首日 pnl = total(首日) − 上月最后落库行 total，没落库就向后逐月回补（walk 到 build_series 空 rows 自然停在期初前，24 个月保险上限）——首次打开某月即全历史落库 |
-| 触发重算 | **9 个写入点**挂 invalidate（宁可全清不可少算，表仅几百行）：add_trade / remove_trade / remove_holding / t_record / cash_flows_add+update+delete / chat_transfer_commit（截图导入，仅 added 非空时）/ account_anchors_put。当前月永不 fast path，历史月靠 invalidate 保新鲜 |
+| 触发重算 | **10 个写入点**挂 invalidate（宁可全清不可少算，表仅几百行）：add_trade / remove_trade / remove_holding / t_record / cash_flows_add+update+delete / chat_transfer_commit（截图导入，仅 added 非空时）/ account_anchors_put / cash_inout（出入金不算盈亏但要平移现金）。当前月永不 fast path，历史月靠 invalidate 保新鲜 |
 | `_da_kline` 160→250 根 | 🔴 160 根只回溯到 ~2026-04，期初 2026-01-09 需 ~215 个交易日——不加深则 1~4 月缺价、市值不全（`daily_assets_test` 第 79 项断言同步改 250） |
 | 端点 | `GET /api/daily-pnl?month=`（网格+月汇总+meta）、`GET /api/daily-pnl/months`（纯读落库聚合，年览条）、`POST /api/daily-pnl/recompute?month=`（fx 漂移后手动刷新）。响应**顶层带 fx**（前端注释行读 q.fx——首版只放 meta 里，渲染测试 payload 手造导致假通过，实测补上） |
 | 前端 | 新 tab「🗓 盈亏日历」（snapshot 与 pnlcal 之间，四处注册）：7 列月网格（**红=盈利/绿=亏损** A股口径，今天徽标「实时」仅当今天是交易日，非交易日淡显）、月汇总（合计/盈亏天数/最大单日）、12 月年览条（未算显示「·」点击即算）、点格子出明细（总资产/市值/现金/出入金/持仓数）、fx 冻结说明+负现金警示透出 |

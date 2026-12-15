@@ -374,8 +374,9 @@ def test_wiring():
     for ep in ('@app.get("/api/daily-pnl")', '@app.get("/api/daily-pnl/months")',
                '@app.post("/api/daily-pnl/recompute")'):
         ck(ep in app, f"端点 {ep}")
-    ck(app.count("daily_pnl.invalidate(get_conn)") == 9,
-       "9 个写入点都挂 invalidate（trade 增/删/清仓 + t_record + 流水增改删 + 截图导入 + 锚点）")
+    ck(app.count("daily_pnl.invalidate(get_conn)") == 10,
+       "10 个写入点都挂 invalidate（trade 增/删/清仓 + t_record + 流水增改删 "
+       "+ 截图导入 + 锚点 + 出入金）")
     ck("_em_kline_fields(_tx_symbol(code), 250" in app,
        "K线取 250 根（覆盖期初 2026-01 以来，160 只到 4 月）")
     ck("def _daily_pnl_deps(today: str, need_account: bool = True)" in app,

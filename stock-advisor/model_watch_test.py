@@ -56,17 +56,25 @@ ck(MW._QUANT_RE.sub("", "MiniMax-M3.1-Flash") == "MiniMax-M3.1-Flash",
 # ---------------- _norm_pub / 时间窗 ----------------
 ck(MW._norm_pub("2026-11-04T12:00:00Z") == "2026-11-04T12:00:00+00:00", "Z → +00:00")
 ck(MW._norm_pub("bad") is None, "坏时间 → None（不编造）")
-ck(MW._within_days("2026-11-15T00:00:00+00:00", 7), "7 天内 = True")
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+_recent = (_dt.now(_tz.utc) - _td(days=1)).isoformat()
+ck(MW._within_days(_recent, 7), "7 天内 = True（相对时间，永不随日子过期）")
+# 相对日期夹具：写死日期的测试会随时间 rotting ——
+# 7 天窗口（新仓库）和 90 天窗口（90 天没 push 不轮询）一到就必挂。
+_P1 = (_dt.now(_tz.utc) - _td(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+_P2 = (_dt.now(_tz.utc) - _td(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+_P3 = (_dt.now(_tz.utc) - _td(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+_P120 = (_dt.now(_tz.utc) - _td(days=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
 ck(not MW._within_days("2025-01-01T00:00:00+00:00", 7), "老仓库 = False")
 ck(not MW._within_days(None, 7), "无时间 = False（宁可少不要错）")
 
 # ---------------- GitHub releases：双主体的闸门互不串 ----------------
-GLM_REL = {"tag_name": "v5.3", "name": "", "published_at": "2026-11-10T08:00:00Z",
+GLM_REL = {"tag_name": "v5.3", "name": "", "published_at": _P3,
            "html_url": "https://github.com/zai-org/GLM-5/releases/tag/v5.3"}
 ORG_REPOS = [{"full_name": "zai-org/GLM-5", "created_at": "2025-01-01T00:00:00Z",
-              "pushed_at": "2026-11-10T00:00:00Z"},
+              "pushed_at": _P2},
              {"full_name": "zai-org/ZCode", "created_at": "2025-06-01T00:00:00Z",
-              "pushed_at": "2026-11-13T00:00:00Z"}]
+              "pushed_at": _P1}]
 orig_http = MW._http_json
 MW._http_json = lambda url, timeout=15, proxy="": [GLM_REL]
 items = MW.fetch_github_releases(zs, ORG_REPOS)
@@ -75,12 +83,12 @@ ck(items[0]["code"] == "02513" and items[0]["source"] == "model", "code/source �
 ck(not MW.fetch_github_releases(ms, ORG_REPOS), "minimax 主体对 zai 仓库一个都不收（闸门互不串）")
 
 MM_REL = {"tag_name": "v1.0", "name": "H3-Image",
-          "published_at": "2026-11-11T10:00:00Z",
+          "published_at": _P2,
           "html_url": "https://github.com/MiniMax-AI/MiniMax-H3-Image/releases/tag/v1.0"}
 ORG_MM = [{"full_name": "MiniMax-AI/MiniMax-H3-Image", "created_at": "2025-01-01T00:00:00Z",
-           "pushed_at": "2026-11-11T00:00:00Z"},
+           "pushed_at": _P2},
           {"full_name": "MiniMax-AI/MiniMax-Code-MiniApps", "created_at": "2025-06-01T00:00:00Z",
-           "pushed_at": "2026-11-13T00:00:00Z"}]
+           "pushed_at": _P1}]
 polled = []
 
 
@@ -94,7 +102,7 @@ items = MW.fetch_github_releases(ms, ORG_MM)
 ck(len(items) == 1 and items[0]["code"] == "00100", "minimax：模型仓 release 收进 00100")
 
 STALE = [{"full_name": "zai-org/GLM-4", "created_at": "2025-01-01T00:00:00Z",
-          "pushed_at": "2026-08-05T00:00:00Z"}]   # 100 天没 push
+          "pushed_at": _P120}]   # 100 天没 push
 polled.clear()
 MW._http_json = _polled
 items = MW.fetch_github_releases(zs, STALE)
@@ -103,7 +111,7 @@ ck(not any("MiniMax-Code" in u for u in polled), "工具仓连 /releases 调用�
 MW._http_json = orig_http
 
 # ---------------- 新仓库前兆：7 天窗 + 主体隔离 ----------------
-NOW = "2026-11-15T00:00:00Z"
+NOW = _P1
 MIX_REPOS = [{"full_name": "zai-org/GLM-7", "created_at": NOW},
              {"full_name": "zai-org/GLM-5", "created_at": "2025-01-01T00:00:00Z"},
              {"full_name": "MiniMax-AI/MiniMax-H4", "created_at": NOW}]
@@ -205,7 +213,7 @@ class _Broken:
 
 
 sys.modules["news_fetcher"] = _Broken()
-HF_MM_FRESH = [{"modelId": "MiniMaxAI/MiniMax-M4", "createdAt": "2026-11-15T00:00:00Z"}]
+HF_MM_FRESH = [{"modelId": "MiniMaxAI/MiniMax-M4", "createdAt": _P1}]
 MW._http_json = lambda url, timeout=15, proxy="": (
     ORG_REPOS if "/orgs/zai-org/" in url else
     ORG_MM if "/orgs/MiniMax-AI/" in url else
