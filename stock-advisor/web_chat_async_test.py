@@ -52,7 +52,7 @@ _deps = {"get_conn": None}
 _conf = {"max_reply_chars": 8000}
 
 # a) agent 成功 → assistant 行，src=agent，原样落库
-WX.agent_chat = lambda text, sid: "agent 的完整回答"
+WX.agent_chat = lambda text, sid, deps=None: "agent 的完整回答"
 saved.clear()
 WC.generate_reply(_deps, _conf, "web:aaa", "问题A")
 ck(len(saved) == 1 and saved[0][1] == "assistant" and saved[0][4] == "agent",
@@ -61,22 +61,24 @@ ck(saved[0][0] == "web:aaa" and saved[0][2] == "agent 的完整回答",
    "会话 sid 与回复原文逐字落库")
 
 # b) agent 返回 None → 单轮 LLM 回退，src=llm
-WX.agent_chat = lambda text, sid: None
+WX.agent_chat = lambda text, sid, deps=None: None
 saved.clear()
 WC.generate_reply(_deps, _conf, "web:bbb", "问题B")
-ck(saved[0][4] == "llm" and saved[0][2] == "LLM 回退回答", "agent 空回复走 LLM 回退")
+ck(saved[0][4].startswith("llm") and saved[0][2] == "LLM 回退回答",
+   "agent 空回复走 LLM 回退（src 带原因码）")
 
 # c) agent 抛异常 → 回退仍然执行（不算总失败）
-def _boom(text, sid):
+def _boom(text, sid, deps=None):
     raise RuntimeError("网关炸了")
 WX.agent_chat = _boom
 saved.clear()
 WC.generate_reply(_deps, _conf, "web:ccc", "问题C")
-ck(saved[0][4] == "llm" and saved[0][2] == "LLM 回退回答", "agent 异常仍回退 LLM")
+ck(saved[0][4].startswith("llm") and saved[0][2] == "LLM 回退回答",
+   "agent 异常仍回退 LLM（src 带原因码）")
 
 # d) agent 空 + LLM 抛异常 → 总失败也落 error 行（轮询终止条件靠它）
 _fake_llm.ask = lambda system, text, conf=None: (_ for _ in ()).throw(RuntimeError("网关也炸了"))
-WX.agent_chat = lambda text, sid: None
+WX.agent_chat = lambda text, sid, deps=None: None
 saved.clear()
 WC.generate_reply(_deps, _conf, "web:ddd", "问题D")
 ck(saved[0][4] == "error" and "没能生成回复" in saved[0][2],
@@ -87,11 +89,12 @@ _fake_llm.ask = lambda system, text, conf=None: "LLM 回退回答"
 _fake_llm.load_llm_conf = lambda: {"enabled": False, "api_key": ""}
 saved.clear()
 WC.generate_reply(_deps, _conf, "web:eee", "问题E")
-ck(saved[0][4] == "llm" and "LLM 没配好" in saved[0][2], "LLM 未配置提示原样保留")
+ck(saved[0][4] == "llm:noconf" and "LLM 没配好" in saved[0][2],
+   "LLM 未配置提示原样保留（src=llm:noconf，与「agent 失败」区分开）")
 _fake_llm.load_llm_conf = lambda: {"enabled": True, "api_key": "sk-x"}
 
 # f) max_reply_chars 截断
-WX.agent_chat = lambda text, sid: "字" * 900
+WX.agent_chat = lambda text, sid, deps=None: "字" * 900
 saved.clear()
 WC.generate_reply(_deps, {"max_reply_chars": 100}, "web:fff", "问题F")
 ck(len(saved[0][2]) == 100, "回复按 max_reply_chars 截断")
@@ -100,7 +103,7 @@ ck(len(saved[0][2]) == 100, "回复按 max_reply_chars 截断")
 def _save_boom(deps, sid, role, text, img_name="", src="agent"):
     raise RuntimeError("db down")
 WC.save_message = _save_boom
-WX.agent_chat = lambda text, sid: "回答"
+WX.agent_chat = lambda text, sid, deps=None: "回答"
 try:
     WC.generate_reply(_deps, _conf, "web:ggg", "问题G")
     ck(True, "落库失败被吞掉（后台线程不崩）")
@@ -108,9 +111,26 @@ except Exception as exc:
     ck(False, f"落库失败被吞掉（后台线程不崩）——实际抛了 {exc}")
 WC.save_message = _fake_save
 
+# i) agent 失败带原因码 → src 落真实原因（2026-12-13）
+WX.agent_chat = lambda text, sid, deps=None: None
+WX._set_fail("timeout", "agent ReadTimeout: HTTPConnectionPool(...): Read timed out.")
+saved.clear()
+WC.generate_reply(_deps, _conf, "web:hhh", "问题H")
+ck(saved[0][4] == "llm:timeout",
+   "src 落真实原因 llm:timeout（页面据此说「超时」，不再说「不可用」）")
+ck(len(saved[0][4]) <= 16, "src 不超 VARCHAR(16)")
+
+# j) 前端按原因显示；旧那句误导文案已删
+src_idx = (BASE / "static" / "index.html").read_text(encoding="utf-8-sig")
+ck("chatFallbackNote" in src_idx, "前端有按 src 取文案的函数")
+ck("agent 超时未答完" in src_idx, "前端有「超时」专用文案")
+ck("（agent 不可用，单轮 LLM 回答）" not in src_idx,
+   "旧的那句「agent 不可用」误导文案已删掉")
+
 # h) generate_reply 的源码把 session 原样传给 agent_chat（web: 前缀由调用方拼）
 src_wc = (BASE / "web_chat.py").read_text(encoding="utf-8-sig")
-ck("wx_chat.agent_chat(agent_text, sid)" in src_wc, "session id 原样透传 agent_chat")
+ck("wx_chat.agent_chat(agent_text, sid, deps=deps)" in src_wc,
+   "session id 原样透传 agent_chat（deps 也传下去，用于回注已采纳的教训）")
 
 # ---------------- 2. app.py 静态接线（AST/源码级） ----------------
 src_app = (BASE / "app.py").read_text(encoding="utf-8-sig")

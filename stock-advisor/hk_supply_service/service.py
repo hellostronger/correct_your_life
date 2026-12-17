@@ -45,9 +45,13 @@ import hk_supply as HS                                  # noqa: E402
 TOKEN = os.environ.get("MINERU_API_TOKEN", "").strip()
 # ⚠️ 默认值不能用 127.0.0.1 —— 那是**容器自己**的回环，不是宿主机上的网关。
 #    172.17.0.1 是 docker0 的宿主侧地址（Linux 默认可达）。
-LLM_BASE = os.environ.get("LLM_BASE_URL", "http://172.17.0.1:3000").rstrip("/")
+# 2026-12-13：统一走 MiniMax 订阅端点（不再用 101 的 new-api 网关）。
+# ⚠️ base 必须是 **Anthropic 协议根**（带 /anthropic）：下面打的是 LLM_BASE + "/v1/messages"，
+#    而 MiniMax 的 Anthropic 端点在 https://api.minimax.cn/anthropic/v1/messages ——
+#    用 https://api.minimax.cn 会打成 /v1/messages → **404 page not found**（实测）。
+LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.minimax.cn/anthropic").rstrip("/")
 LLM_KEY = os.environ.get("LLM_API_KEY", "").strip()
-LLM_MODEL = os.environ.get("LLM_MODEL", "z-ai/glm-5.3-flash")
+LLM_MODEL = os.environ.get("LLM_MODEL", "MiniMax-M3.1-Flash")
 # ⚠️ 默认 **0 = 不限份数**（2026-10-15）。原来是 3，理由是「每份约 40 秒」。
 #    那个理由在 `fromDate` 参数修好之前**站不住** —— 当时每只票本来就只有
 #    0~3 份候选（搜索只能看到最近 30 天），上限形同虚设；修好之后 8 只自选
@@ -58,9 +62,11 @@ MAX_DOCS = int(os.environ.get("MAX_DOCS", "0"))
 
 # 兜底模型：**主模型失败（空 content / 429 / 超时）才用**。
 # 换模型 = 换口径，所以只能当补救，不能当首选。
+# 2026-12-13 用户裁决「模型都用 3.1-flash」→ 兜底也只剩同一个模型，
+# 这里等于「同模型重试一次」：**口径不变**（换模型才会改口径，那才是真风险）。
 FALLBACK_MODELS = [m.strip() for m in
                    (os.environ.get("LLM_FALLBACK_MODELS")
-                    or "z-ai/glm-5.3-flash,openai/gpt-oss-20b").split(",")
+                    or "MiniMax-M3.1-Flash").split(",")
                    if m.strip()]
 
 # 🔴 上一次结果**落盘**（2026-10-15）。

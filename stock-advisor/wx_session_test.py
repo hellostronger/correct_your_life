@@ -132,6 +132,113 @@ finally:
     _restore_post(orig)
 ck(out is None, "agent HTTP 500 → None")
 
+# B2. agent 失败原因短码（2026-12-13）：web 侧要能说清「超时」而不是「不可用」
+print("B2. agent 失败原因短码")
+
+
+class ReadTimeout(Exception):
+    """名字要对：wx_chat 按 type(exc).__name__ 判「超时」"""
+
+
+def _with_fake_post_raise(exc):
+    import requests
+    orig = requests.post
+
+    def fake_post(url, json=None, timeout=None, proxies=None, **kw):
+        raise exc
+
+    requests.post = fake_post
+    return orig
+
+
+wx_chat._agent_model = lambda conf: "MiniMax-M3.1-Flash"
+
+orig = _with_fake_post_raise(ReadTimeout("read timed out"))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u2", _conf)
+finally:
+    _restore_post(orig)
+ck(out is None, "超时 → 返回 None（走回退）")
+ck(wx_chat.agent_fail_code() == "timeout",
+   "ReadTimeout → 短码 timeout（超时 ≠ 服务挂了，页面要分开说）")
+
+orig = _with_fake_post_raise(ConnectionError("refused"))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u3", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "down", "ConnectionError → 短码 down（连不上）")
+
+orig = _with_fake_post({}, status=500, text="boom")
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u4", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "http", "HTTP 500 → 短码 http")
+
+orig = _with_fake_post(_agent_payload("", 0))
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u5", _conf)
+finally:
+    _restore_post(orig)
+ck(wx_chat.agent_fail_code() == "empty", "空内容 → 短码 empty")
+
+ck(wx_chat.get_status().get("last_error_code") in wx_chat._FAIL_CODES,
+   "状态页也带上了短码（last_error_code）")
+
+# B3. 会话轮换 / 上下文压缩（2026-12-13，MiniMax Code compaction 等效）
+print("B3. 会话轮换 / 上下文压缩")
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+sid, payload = wx_chat._session_rotate("今天的问题", "web:test")
+ck(sid == "web:test" and payload == "今天的问题", "未到阈值：不轮换、原样发")
+for i in range(6):
+    wx_chat._session_remember("web:test", "问%d" % i, "答%d" % i)
+sid, payload = wx_chat._session_rotate("新问题", "web:test")
+ck(sid == "web:test~1", "用满 6 轮后轮换到新 session")
+ck("已压缩" in payload and "新问题" in payload, "轮换时带压缩摘要且不丢本轮问题")
+ck("问4" in payload and "答5" in payload, "摘要里带最近两轮")
+ck("问0" not in payload, "更早的轮次不再带（那些数据让模型自己用工具重查）")
+ck(wx_chat._SESSION_TURNS["web:test"] == 6, "轮数被记账")
+
+# B3-b. usage anchor：真实 prompt token 超阈值也要轮换（不等轮数用满）
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+wx_chat._session_remember("web:tok", "问A", "答A")
+_orig_usage = wx_chat._state.get("last_usage")
+wx_chat._state["last_usage"] = {"prompt_tokens": 120000, "total_tokens": 121000}
+try:
+    sid, payload = wx_chat._session_rotate("新问题", "web:tok",
+                                          {"session_compact_tokens": 60000})
+    ck(sid == "web:tok~1", "prompt token 超阈值：立刻轮换（不等轮数用满）")
+    ck("120000 token" in payload, "摘要里写明是 token 超阈值触发的")
+    sid2, payload2 = wx_chat._session_rotate("新问题", "web:tok",
+                                             {"session_compact_tokens": 60000})
+    ck(sid2 == "web:tok~1", "同一代内继续用轮换后的 session（不会每次都换新）")
+    wx_chat._state["last_usage"] = {"prompt_tokens": 1000, "total_tokens": 2000}
+    sid3, _ = wx_chat._session_rotate("新问题", "web:tok",
+                                      {"session_compact_tokens": 60000})
+    ck(sid3 == "web:tok", "token 回落：不再强制轮换")
+finally:
+    if _orig_usage is None:
+        wx_chat._state.pop("last_usage", None)
+    else:
+        wx_chat._state["last_usage"] = _orig_usage
+
+# B3-c. 失败也计轮（请求超时不代表 nanobot 没存下这轮）
+wx_chat._SESSION_TURNS.clear()
+wx_chat._session_remember("web:fail", "问X", None)
+ck(wx_chat._SESSION_TURNS["web:fail"] == 1, "失败也计轮")
+ck(not wx_chat._SESSION_CARRY.get("web:fail"), "失败不进摘要（没有可带的答案）")
+
+# B3-d. conf 覆盖轮数阈值
+wx_chat._SESSION_TURNS.clear()
+wx_chat._SESSION_CARRY.clear()
+for i in range(3):
+    wx_chat._session_remember("web:cfg", "问%d" % i, "答%d" % i)
+sid, _ = wx_chat._session_rotate("q", "web:cfg", {"session_turns_max": 3})
+ck(sid == "web:cfg~1", "conf 可覆盖轮数阈值（3 轮就轮换）")
+
 wx_chat._agent_model = _orig_agent_model
 
 # build_reply：agent 不可用 + 单轮 LLM 也失败 → 干净文案，不带内部报错
@@ -141,7 +248,7 @@ _orig_match = wx_chat.match_command
 _orig_agent_call = wx_chat._agent_call
 wx_chat._history = lambda deps, uid, turns: "（这是第一次对话）"
 wx_chat.match_command = lambda text: None
-wx_chat._agent_call = lambda text, sid, conf: None
+wx_chat._agent_call = lambda text, sid, conf, deps=None: None
 
 import llm_advisor
 
@@ -174,7 +281,7 @@ llm_advisor.ask = lambda *a, **kw: "正常回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "正常回答", "单轮 LLM 正常时照常返回")
 
-wx_chat._agent_call = lambda text, sid, conf: "agent 回答"
+wx_chat._agent_call = lambda text, sid, conf, deps=None: "agent 回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "agent 回答", "agent 可用时优先用 agent")
 
@@ -298,6 +405,85 @@ notifier._context_token_for = _orig_ctx
 notifier.ensure_session = _orig_ensure
 ilink_client.send_message = _orig_send
 _reset_session()
+
+
+# ---------------- D. nanobot 占位串与重试（2026-12-09） ----------------
+print("D. 占位串识别与重试")
+
+PLACEHOLDER = ("I completed the tool steps but couldn't produce a final answer. "
+               "Please try again or narrow the task.")
+
+ck(wx_chat._looks_like_upstream_error(PLACEHOLDER, 4321) is True,
+   "nanobot 占位串 + usage 非 0 → 也判失败（旧判据漏过，用户收到英文串）")
+ck(wx_chat._is_placeholder_reply(PLACEHOLDER) is True, "占位串可识别")
+ck(wx_chat._is_placeholder_reply("纳指涨 1.2%。") is False, "正常回答不算占位串")
+ck(wx_chat._is_placeholder_reply(ARREARAGE) is False,
+   "额度报错不算占位串（不浪费一次重试）")
+
+# D2：占位串 → 换 session 重试一次后拿到正常回答
+# （B 段结尾把 _agent_model 还原成了真实探测，这里要重新 stub，否则打不到 agent）
+wx_chat._agent_model = lambda conf: "MiniMax-M3.1-Flash"
+_posts = []
+
+
+def _seq_post(url, json=None, timeout=None, proxies=None, **kw):
+    import requests
+    _posts.append(json)
+    payload = _agent_payload(PLACEHOLDER, 4321) if len(_posts) == 1 else _agent_payload(
+        "今天主线是半导体，自选里站上均线的那几只可以看看。", 4321)
+    return _Resp(status=200, payload=payload)
+
+
+import requests as _rq
+_orig_post2 = _rq.post
+_rq.post = _seq_post
+try:
+    out = wx_chat._agent_call("最近有什么行业值得投资的吗", "wx:u1", _conf)
+finally:
+    _rq.post = _orig_post2
+ck(out == "今天主线是半导体，自选里站上均线的那几只可以看看。",
+   f"占位串 → 重试一次后拿到正常回答，实际 {out!r}")
+ck(len(_posts) == 2, f"确实重试了一次（共 {len(_posts)} 次请求）")
+ck(_posts[0]["session_id"] != _posts[1]["session_id"],
+   "重试换新 session（不让模型看见自己上一轮说过同样的话）")
+
+# D3：额度报错不重试（上游真出不来，重试只是白等）
+_posts2 = []
+
+
+def _quota_post(url, json=None, timeout=None, proxies=None, **kw):
+    _posts2.append(json)
+    return _Resp(status=200, payload=_agent_payload(ARREARAGE, 0))
+
+
+_orig_post3 = _rq.post
+_rq.post = _quota_post
+try:
+    out = wx_chat._agent_call("你是谁", "wx:u1", _conf)
+finally:
+    _rq.post = _orig_post3
+ck(out is None and len(_posts2) == 1,
+   f"额度报错不重试（只 {len(_posts2)} 次请求）")
+
+# ---------------- E. AGENT_STYLE 的选股能力 ----------------
+print("E. AGENT_STYLE 选股能力")
+
+style = wx_chat.AGENT_STYLE
+ck("mcp_stock_stock_trade_review" not in style,
+   "旧的错误工具名（mcp_stock_stock_trade_review）已从风格块移除")
+ck("mcp_trading_trade_review" in style,
+   "买卖评审指向真实工具名 mcp_trading_trade_review")
+for _t in ("sector_rank", "stock_screen", "stock_candidates", "trade_review",
+           "inst_signals", "market_context"):
+    ck(_t in style, f"风格块列出 {_t}")
+ck("**当前查不了**" not in style, "不再宣称板块/机构信号/交易评审查不了")
+ck("查不了" in style, "仍保留'查不到就如实说'的兜底口径")
+ck("不许说" in style, "选股问题明确禁止回答'查不了'")
+ck("不许自己编目标价" in style, "选股问题禁止编目标价/涨跌幅预测")
+ck("选股/行业类提问" in style, "风格块含选股类提问硬规则段")
+ck("整条 ≤200 字" in style, "选股回答有整条字数上限")
+ck("一次只答他问的那件事" in style, "选股回答要求只答被问的那件事")
+ck("超过 250 字" in style, "回复长度硬上限收紧到 250 字")
 
 print()
 if FAILS:

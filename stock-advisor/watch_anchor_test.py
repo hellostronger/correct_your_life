@@ -342,7 +342,7 @@ render_test = Path("watch_anchor_render_test.js")
 ck(render_test.exists(), "前端渲染离线测试存在（真函数 + stub DOM）")
 if render_test.exists():
     rsrc = render_test.read_text(encoding="utf-8")
-    for needle, label in [("colspan=\"19\"", "子行列数"), ("class=\"up\"", "应涨红色"),
+    for needle, label in [("colspan=\"${28 + nNodes}\"", "子行列数"), ("class=\"up\"", "应涨红色"),
                           ("class=\"down\"", "应跌绿色"), ("本票亏损，P/E 不适用", "亏损 P/E 标注"),
                           ("ancPaint", "徽标回填"), ("loadWatchAnchor", "GET 缓存"),
                           ("anchorBindDlg", "绑定弹窗"), ("anchorTargetsDlg", "目标弹窗")]:

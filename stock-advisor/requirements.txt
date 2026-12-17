@@ -8,6 +8,11 @@ psycopg2-binary>=2.9
 PyYAML>=6.0
 anthropic>=1.5
 
+# 微信入站图片解密（wx_media.py）：iLink 的图片是 AES-128-ECB 加密的，
+# 官方插件用 Node crypto 实现的；这里改用 cryptography（纯 AES-ECB，无外部依赖）。
+# 只在「微信发图」这条链路上用到，不装它功能照常，只是微信发图取不到。
+cryptography>=42.0
+
 # X(Twitter) 指定用户发言监控（x_monitor.py）
 # 必须带 [curl] extra：X 会做 TLS 指纹识别，httpx 的指纹会被拒。
 # curl-cffi 做浏览器级指纹伪装。Nitter/snscrape/Twint 均已失效，twscrape 是

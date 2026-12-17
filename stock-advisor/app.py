@@ -90,6 +90,7 @@ import risk_rules
 import stock_picker
 import hk_sector
 import selfcheck
+
 import broker_cash
 import holding_metrics
 import account_anchors
@@ -2113,7 +2114,6 @@ _USD_FX_CACHE: dict = {"rate": None, "ts": 0.0}
 def _usd_cny_rate() -> float | None:
     """美元->人民币（锚定对标折算用）。与 _hkd_cny_rate 同款：腾讯 whUSDCNY 经
     101 `/quote`，10 分钟缓存，失败给旧缓存值（从未成功过则 None 不折算）。"""
-    import time as _time
     now = _time.time()
     if _USD_FX_CACHE["rate"] and now - _USD_FX_CACHE["ts"] < 600:
         return _USD_FX_CACHE["rate"]
@@ -3038,7 +3038,6 @@ def intraday_assets_get(date: str = "", klt: int = 5):
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
         raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
     try:
-        import datetime as _dt
         _dt.date.fromisoformat(d)      # 2026-13-01 过正则过不了这里
     except ValueError:
         raise HTTPException(400, "date 不是真实日历日：%s" % d)
@@ -3455,7 +3454,6 @@ def _fetch_minute_kline(code: str, klt: int, date: str, src: str = "remote"):
     if not secid:
         raise ValueError(f"无法转 secid（code={code}）")
     if src == "local":
-        import requests as _rq
         with _EM_HOST_LOCK:
             first = _EM_HOST_OK
         hosts = ([first] if first else []) + [h for h in _EM_PUSH_HOSTS if h != first]
@@ -6366,7 +6364,6 @@ def ipo_quota_view(days: int = 45):
 @app.post("/api/ipo/quota/notify")
 def ipo_quota_notify(days: int = 45):
     """立刻推一次打新额度提醒（手工触发用，不等守护线程）。"""
-    import ipo_quota_alert
     alerts = ipo_quota_alert.build_alerts(
         holdings=_holdings_for_ipo(), days=days, notify=True)
     if not alerts:
@@ -6583,7 +6580,6 @@ def cash_baseline_get():
 @app.post("/api/cash-baseline/sync")
 def cash_baseline_sync():
     """手动触发同步（拿不到锁立即 busy，不排队）。单次 = 一条 101 HTTP，同步执行。"""
-    import cash_baseline as cb
     return cb.sync(force=True)
 
 
@@ -6657,7 +6653,6 @@ import alerts as alerts_mod
 
 def _conf_section(section: str) -> dict:
     try:
-        import yaml
         data = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
         return data.get(section) or {}
     except Exception:
@@ -7829,7 +7824,6 @@ def analysis_conf_set(payload: dict = None):
     enabled = payload.get("enabled")
     path = CONFIG_FILE
     try:
-        import yaml
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         sec = data.get("analysis_learn") or {}
         sec["mode"] = mode
@@ -7887,7 +7881,6 @@ def analysis_judge_duplicates(limit: int = 200):
     补 `UNIQUE (source_article_id, name)` 防不住的洞：同一篇里的重名挡住了，
     **跨篇文章抽出的同一套技法**挡不住。
     """
-    import technique_judge as TJ
     with get_conn() as conn, conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         rows = TJ.fetch_for_judge(cur, limit=limit)
@@ -7906,7 +7899,6 @@ def analysis_judge_run(payload: dict = None):
     **本端点绝不改 `status`**：判定只落 `review_note`（前缀 `judge:`），
     生效与否仍然由人在「分析技法」页点。这条人工兜底纪律不破。
     """
-    import technique_judge as TJ
     payload = payload or {}
     dry_run = bool(payload.get("dry_run", True))
     statuses = payload.get("statuses") or ["active", "pending"]
@@ -8142,7 +8134,6 @@ def _selfcheck_deps() -> dict:
     """
     conf: dict = {}
     try:
-        import yaml
         conf = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
     except Exception:                  # noqa: BLE001
         conf = {}
@@ -8671,7 +8662,6 @@ import paper_trading
 import paper_strategy
 import t_trading
 import paper_anchor
-import market_data
 import trade_review
 import news_context
 import backtest
@@ -9586,8 +9576,6 @@ def evo_backfill(max_rows: int = 20, dry_run: bool = True):
     必须显式确认才会真写。与 `/api/analysis/learn` 同一纪律。
     """
     try:
-        import self_evolution as evo
-        import paper_trading
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     n = max(1, min(int(max_rows or 20), 100))
@@ -9632,8 +9620,6 @@ def evo_next_focus(dry_run: bool = True):
     默认 dry_run：这条要烧一次 LLM。
     """
     try:
-        import self_evolution as evo
-        import paper_trading
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     conf = {**evo.DEFAULTS, **(_conf_section("paper").get("self_evolution") or {})}
@@ -9683,7 +9669,6 @@ def evo_next_focus(dry_run: bool = True):
 def evo_focus(limit: int = 20):
     """Curriculum 历史：每轮选出的「下一轮重点关注什么」。"""
     try:
-        import self_evolution as evo
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     n = max(1, min(int(limit or 20), 100))
@@ -9720,7 +9705,6 @@ def inst_signals(code: str):
     而这里的每一行都是决策上下文里真实出现的内容。
     """
     try:
-        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         return {"ok": False, "error": f"机构信号模块不可用: {exc}"}
     conf = _inst_conf()
@@ -9735,7 +9719,6 @@ def inst_signals(code: str):
 def inst_overview(limit: int = 60):
     """机构信号库现状 + 最近的成分调入/调出（这个端点让「库里到底有没有数据」可见）。"""
     try:
-        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         return {"ok": False, "error": f"机构信号模块不可用: {exc}"}
     n = max(1, min(int(limit or 60), 500))
@@ -9771,7 +9754,6 @@ def inst_overview(limit: int = 60):
 def inst_refresh():
     """手动跑一轮采集。**很慢**（研报 ~1.5s/只 + 指数快照 ~10s/个），页面要转圈。"""
     try:
-        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"机构信号模块不可用: {exc}")
     conf = _inst_conf()
@@ -9794,7 +9776,6 @@ def _mpr_index_status() -> dict:
     """索引现状。查不到 Milvus 时**不报错**，只说不可用 ——
     开关要能显示「为什么没生效」，而不是给用户一个 500。"""
     try:
-        import mp_retrieval as mpr
         return mpr.index_status(_mpr_conf(), deps={"get_conn": get_conn})
     except Exception as exc:                          # noqa: BLE001
         return {"exists": False, "rows": 0, "error": str(exc)[:200]}
@@ -9849,7 +9830,6 @@ def mp_retrieval_query(q: str = "", code: str = "", name: str = "",
     （逐字相同）；只给 q 就返回原始命中列表。
     """
     try:
-        import mp_retrieval as mpr
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"检索模块不可用: {exc}")
     conf = _mpr_conf()
@@ -9881,7 +9861,6 @@ def mp_retrieval_reindex(drop: bool = False):
     if _mpr_reindex_state["running"]:
         return {"ok": False, "running": True, "message": "已有一次在建索引"}
     try:
-        import mp_retrieval as mpr
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"检索模块不可用: {exc}")
     deps = {"get_conn": get_conn}
@@ -9922,7 +9901,6 @@ def _inst_loop():
             conf = _inst_conf()
             interval = int(conf.get("interval_minutes") or 0)
             if conf.get("enabled") and interval > 0:
-                import institution_signals as inst
                 inst.run_once({"get_conn": get_conn}, conf)
                 time.sleep(max(interval, 30) * 60)
             else:
@@ -12367,7 +12345,6 @@ def _yaml_flow(val) -> str:
     而这个函数的调用方（_write_conf_locked）**不做回读校验** ——
     写坏了要等到下一次 load_config 才炸，那时已经晚了。
     """
-    import yaml
     return yaml.safe_dump(val, allow_unicode=True, default_flow_style=True,
                           sort_keys=False).strip().rstrip("\n")
 
@@ -12757,7 +12734,6 @@ def update_config(body: ConfIn):
 
 def _load_config_yaml() -> dict:
     try:
-        import yaml
         return yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
     except Exception:
         return {}
@@ -13213,7 +13189,6 @@ def _wx_deps() -> dict:
     daily_reports 这些函数。这些都是**已存在的成熟函数**，重写一份只会让两边
     算出不同的数字 —— 微信里看到的持仓必须和「我的持仓」页完全一致。
     """
-    import sys
     return {"get_conn": get_conn, "app": sys.modules[__name__]}
 
 
@@ -13324,7 +13299,6 @@ def chat_upload(body: ChatUploadIn):
     conf = _chat_conf()
     if not conf.get("enabled", True):
         raise HTTPException(409, "对话功能已关闭（web_chat.enabled=false）")
-    import base64 as _b64
     try:
         data = _b64.b64decode(body.data_b64, validate=False)
     except Exception as exc:
@@ -15242,7 +15216,6 @@ _BOOTSTRAPPED = "sa_bootstrap_done"
 
 def _bootstrap_once() -> bool:
     """整个进程里只执行一次建表/种子/守护线程。返回是否真的执行了。"""
-    import sys
     if getattr(sys, _BOOTSTRAPPED, False):
         return False
     setattr(sys, _BOOTSTRAPPED, True)
@@ -15309,7 +15282,6 @@ def _macro_loop():
                 # 提前量是按「配号数涨到目标需要几个交易日」倒推的，不是拍脑袋的常数。
                 if mconf.get("ipo_quota_alert_enabled", True):
                     try:
-                        import ipo_quota_alert
                         qa_alerts = ipo_quota_alert.build_alerts(
                             holdings=_holdings_for_ipo(),
                             days=int(mconf.get("ipo_quota_lookahead_days", 45)),
@@ -15436,7 +15408,6 @@ def _start_daemon(target, name: str, args=()) -> bool:
 
     sys 里的键不能用一个裸常量（模块各自一份），所以用固定字符串。
     """
-    import sys
     started = getattr(sys, "sa_started_daemons", None)
     if started is None:
         started = set()
@@ -15693,7 +15664,6 @@ _start_daemon(_market_volume_loop, "sa_market_volume")
 # paper.enabled=false 轮内跳过）
 # replica 的其余副作用（通知抑制 / 模拟盘不跑 / 落库不失效）在下面接线。
 if _IS_REPLICA:
-    import notifier as _notifier_mod
     import daily_pnl as _daily_pnl_mod
     _notifier_mod.SUPPRESS = True
     _daily_pnl_mod.INHIBIT = True

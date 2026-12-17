@@ -2105,6 +2105,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」。
     """
     c = _conf(conf)
+    # 风控硬规则（2026-12-13）：实盘建议要过 R1/R2/R3/R6 闸门。
+    # 塞进 c 里，decide/big_drop_plan 都能直接读到，不用改它们的签名。
+    c["risk"] = dict(risk or {})
     tr = c.get("trend_reduce") or {}
     tr_on = bool(tr.get("enabled"))
     # 提前抛（反T）：默认关；只给建议，模拟盘绝不因为它下单。
@@ -2531,6 +2534,93 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
             it["direction_check"] = t_direction_result(
                 cur_ro, code, "t_sell", float(it["anchor_price"]),
                 int(c.get("max_t_per_day") or 3))
+    # ---- agent 仲裁（2026-12-13）：**命中才问，一轮一次调用** ----
+    # 用户裁决（2026-12-13）：① 全部规则 agent 都能放行；② 只在规则命中时才叫它
+    #（实盘建议每 15 分钟一轮、约 32 只票，每轮都问 = 每天几千次 LLM 调用）。
+    # 纪律：失败即维持（LLM 没配/超时/解析不了/理由为空 → 一律按原判定），
+    # 放行必须带具体理由，且全部留痕（写进 detail 落库 + 建议 why）。
+    _arb_info = {}
+    try:
+        _pend = []
+        for it in items:
+            for h in it.get("_pending_gate_hits") or []:
+                _hid = "%s#%s#%s#%d" % (it.get("code"), h.get("rule"),
+                                        h.get("action"), len(_pend))
+                _pend.append((it, h, _hid))
+        if _pend:
+            _acfg = (c.get("risk") or {}).get("arbitration") or {}
+            _ctxs = [RA.build_hit_context(h, it, hid) for (it, h, hid) in _pend]
+            _res = RA.arbitrate(_ctxs, _acfg)
+            _verd = _res.get("verdicts") or {}
+            _arb_info = {"hits": len(_pend), "called": bool(_res.get("called")),
+                         "why": _res.get("why", ""), "model": _res.get("model", ""),
+                         "overrides": [], "upholds": []}
+            for (it, h, hid) in _pend:
+                _v = _verd.get(hid) or {}
+                _dec = _v.get("decision") or "uphold"
+                h["arbitration"] = {"decision": _dec,
+                                    "reason": _v.get("reason", ""),
+                                    "risk": _v.get("risk", "")}
+                it.setdefault("_arb_decisions", []).append(
+                    {"rule": h.get("rule"), "decision": _dec,
+                     "reason": _v.get("reason", "")})
+                if _dec == "override":
+                    _arb_info["overrides"].append(
+                        {"code": it.get("code"), "name": it.get("name"),
+                         "rule": h.get("rule"), "why": _v.get("reason", "")})
+                else:
+                    _arb_info["upholds"].append(
+                        {"code": it.get("code"), "rule": h.get("rule")})
+            if _arb_info["called"]:
+                print("[t] 风控仲裁：%d 条命中，放行 %d 条（模型 %s）" % (
+                    _arb_info["hits"], len(_arb_info["overrides"]),
+                    _arb_info["model"] or "?"), flush=True)
+    except Exception as exc:              # noqa: BLE001
+        _arb_info = {"error": str(exc)[:160]}
+        print(f"[t] 风控仲裁异常（按原判定维持）: {exc}", flush=True)
+
+    # ---- 执行闸门：只执行**被维持**的命中（agent 放行的不生效）----
+    for it in items:
+        _hits = it.pop("_pending_gate_hits", None)
+        if not _hits:
+            continue
+        it["risk_hits"] = _hits
+        _decs = it.pop("_arb_decisions", []) or []
+        it["risk_arbitration"] = {"called": bool(_arb_info.get("called")),
+                                  "model": _arb_info.get("model", ""),
+                                  "note": _arb_info.get("why", ""),
+                                  "decisions": _decs}
+        _kept = [h for h in _hits
+                 if (h.get("arbitration") or {}).get("decision") != "override"]
+        RR.apply_hits(it, _kept)
+        _blk = [h for h in _kept if h.get("block")]
+        if _blk:
+            it["risk_blocked"] = True
+            if it.get("ticket"):
+                it["ticket"]["status"] = "blocked"
+                it["ticket"]["blocked_reason"] = "；".join(
+                    h.get("why", "") for h in _blk)
+        # R6 夹了股数 → 执行单必须跟着重出，否则票面股数与建议不一致。
+        _r6 = [h for h in _kept if h.get("rule") == "R6" and not h.get("block")]
+        if _r6 and it.get("action") in RR.SINGLE_SELL_ACTIONS:
+            it["ticket"] = trend_ticket(
+                str(it.get("code") or ""), str(it.get("name") or ""),
+                it["action"], float(it.get("price") or 0),
+                int(it.get("shares_suggest") or 0), c, fees_c,
+                invalidate=it.get("invalidate", ""),
+                t_plus_0=bool(it.get("t_plus_0")), sellable=it.get("sellable"))
+            it["ticket"]["note"] = ((it["ticket"].get("note") or "")
+                                     + " ｜ " + _r6[0]["why"]).strip()
+        # 被放行的也要看得见：why 里写明「本来要拦，agent 放行了，理由是…」
+        _ovr = [h for h in _hits
+                if (h.get("arbitration") or {}).get("decision") == "override"]
+        if _ovr:
+            _txt = "；".join(
+                "%s 放行（%s）" % (h.get("rule"),
+                                   (h.get("arbitration") or {}).get("reason", ""))
+                for h in _ovr)
+            it["why"] = ((it.get("why") or "") + " ｜ agent 裁决：" + _txt).strip()
+            it["risk_overridden"] = True
     # 趋势建议里 shares=0 的（T+1 锁死 / 不足 1 手 / 深亏只提示）不算可操作 ——
     # 否则「本轮可操作 5 只」会包含根本卖不出去的行，与页面上的 0 股自相矛盾。
     would = [i for i in items
@@ -2539,7 +2629,7 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     da = direction_accuracy(cur_ro) if cur_ro is not None else {
         "hits": 0, "total": 0, "rate": None, "note": "无读连接"}
     return {"items": items, "scanned": len(items), "would_act": len(would),
-            "read_only": True,
+            "read_only": True, "arbitration": _arb_info,
             "direction_accuracy": da,
             "note": "实盘建议由你本人手动执行，本接口只读不写、不会下任何单"}
 
@@ -2815,27 +2905,6 @@ def scan_once(deps: dict, conf: dict, slot: str = "", today: str = "",
         dec.pop("_quote", None)
         items.append(dec)
     return {"enabled": True, "acted": acted, "items": items, "scanned": len(codes)}
-
-    # ---- 真实成交：复用 _execute_decision 的全部资金/T+1/时段闸门 ----
-    action = "sell" if dec["action"] == "t_sell" else "buy"
-    decision = {"action": action, "confidence": 5,
-                "target_value_pct": 1, "stop_loss_pct": 2,
-                "expected_up_pct": 1,
-                "reasoning": "%s%s" % (T_TAG, dec["why"])}
-    stock = {"code": code, "name": name or code}
-    executed, note = PT._execute_decision(
-        deps, deps.get("conf") or c, stock, today, decision, quote,
-        slot=PT.make_slot(slot, 2), bars=bars_daily,
-        shares_override=dec["shares"])
-    dec["executed"] = bool(executed)
-    dec["note"] = note
-    dec["slot"] = PT.make_slot(slot, 2)
-    if executed:
-        print(f"[t] {code} {dec['action']} {dec['shares']}股 | {dec['why']} | {note}",
-              flush=True)
-    else:
-        print(f"[t] {code} {dec['action']} 未成交 | {dec['why']} | {note}", flush=True)
-    return dec
 
 
 def status(deps: dict, conf: dict) -> dict:

@@ -62,6 +62,13 @@ DEFAULTS = {
     "milvus_uri": "http://101.43.25.101:19530",
     "collection": "sa_mp_chunks",
     "embed_model": "bge-m3",
+    # 🔴 embedding / rerank 走**独立通道**（2026-12-13 用户裁决）：
+    # 聊天模型全部走 MiniMax 订阅端点，但向量模型（bge-m3）和重排
+    # （bge-reranker-v2-m3）继续用 101 网关 —— MiniMax 只有 embo-01（1536 维），
+    # 与现有 Milvus 1024 维集合不兼容，换模型 = 重建集合 + 重算全部向量。
+    # 留空 = 沿用 llm.base_url / llm.api_key（兼容旧配置）。
+    "embed_base_url": "",
+    "embed_api_key": "",
     "dim": 1024,
     "chunk_chars": 600,            # 目标块长（字）
     "chunk_max": 900,              # 硬上限
@@ -84,12 +91,22 @@ def load_conf(conf: dict | None = None) -> dict:
     c = dict(DEFAULTS)
     try:
         import yaml
-        data = yaml.safe_load((BASE_DIR / "config.yaml").read_text(encoding="utf-8")) or {}
-        for k, v in (data.get("mp_retrieval") or {}).items():
-            if v is not None and k in c:
-                c[k] = v
-    except Exception:
-        pass
+        # ⚠️ 这里原来写的是 (BASE_DIR / "config.yaml") —— BASE_DIR 是 **str**，
+        # `str / str` 必抛 TypeError，又被下面的 except 静默吞掉：
+        # **整个 mp_retrieval 配置段从来没生效过**（一直跑的是内置 DEFAULTS）。
+        #   为什么没人发现：DEFAULTS 与 config.example.yaml 的值几乎一样。
+        #   但 embedding 端点、enabled、topk 这些一旦改了就不生效 ——
+        #   「配置改了没反应」最难查的就是这种。
+        data = yaml.safe_load(open(os.path.join(BASE_DIR, "config.yaml"),
+                                   encoding="utf-8").read()) or {}
+    except Exception as exc:          # noqa: BLE001
+        # 静默 except 是排查噩梦：读不到配置就明说，别装作用了默认值
+        print("[mpret] 读 config.yaml 失败（用内置默认值）: %s" % str(exc)[:160],
+              flush=True)
+        data = {}
+    for k, v in (data.get("mp_retrieval") or {}).items():
+        if v is not None and k in c:
+            c[k] = v
     for k, v in (conf or {}).items():
         if v is not None and k in c:
             c[k] = v
@@ -122,8 +139,11 @@ def embed(texts: list[str], conf: dict | None = None) -> list[list[float]]:
 
     import llm_advisor as llm
     lc = llm.load_llm_conf()
-    base = (lc.get("base_url") or "").rstrip("/")
-    key = lc.get("api_key") or ""
+    # 🔴 向量通道**独立于聊天通道**（2026-12-13 用户裁决）：
+    # 聊天走 MiniMax 订阅端点，embedding/rerank 仍走 101 网关的 bge-m3。
+    # 留空 = 沿用 llm 的 base/key（兼容旧配置）。
+    base = (c.get("embed_base_url") or lc.get("base_url") or "").rstrip("/")
+    key = (c.get("embed_api_key") or lc.get("api_key") or "").strip()
     if not base or not key:
         print("[mpret] 网关未配置 base_url/api_key，无法向量化", flush=True)
         return [out.get(t) or [0.0] * int(c["dim"]) for t in texts]
@@ -154,6 +174,15 @@ def embed(texts: list[str], conf: dict | None = None) -> list[list[float]]:
                 with op.open(req, timeout=120) as r:
                     data = json.loads(r.read().decode("utf-8", "ignore"))
                 items = data.get("data") or []
+                if not items:
+                    # 🔴 「HTTP 200 但没数据」：MiniMax 的 /v1/embeddings 会用
+                    # 200 + {"vectors": null, "base_resp": {...}} 表达错误 ——
+                    # 不检查就**静默**返回零向量，向量检索看起来「没结果」，
+                    # 而不是「向量服务坏了」，排查成本极高。
+                    raise RuntimeError(
+                        "embedding 返回空：endpoint=%s model=%s resp=%s"
+                        % (_ob, c["embed_model"],
+                           json.dumps(data, ensure_ascii=False)[:200]))
                 # 网关可能不保证顺序，按 index 取
                 items = sorted(items, key=lambda x: x.get("index", 0))
                 for it, text in zip(items, batch):
@@ -164,8 +193,8 @@ def embed(texts: list[str], conf: dict | None = None) -> list[list[float]]:
                 return len(items)
             except Exception as exc:                 # noqa: BLE001
                 if attempt == max(1, int(c.get("embed_retries") or 4)) - 1:
-                    print("[mpret] embedding 失败 %s: %s"
-                          % (c["embed_model"], str(exc)[:160]), flush=True)
+                    print("[mpret] embedding 失败 %s @ %s: %s"
+                          % (c["embed_model"], _ob, str(exc)[:160]), flush=True)
                     return 0
                 time.sleep(2.0 * (attempt + 1))
         return 0

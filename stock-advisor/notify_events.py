@@ -297,6 +297,16 @@ EVENTS: dict[str, dict[str, Any]] = {
                 "风险敞口仍在）。同一只票同一原因当天只推一次。",
         "source": "paper_trading.check_stop_loss()",
     },
+    "trade_reason": {
+        "label": "🧠 交易理由蒸馏",
+        "group": "交易提醒",
+        # 默认只推微信：每天最多一条，内容是几条新教训的标题。
+        "default": {"wx": True, "email": False},
+        "help": "把**你手写的交易理由**（微信里补的那些）连同配对后的已实现"
+                "盈亏一起蒸馏，产出可复用的交易教训。只有你**采纳**的教训才会"
+                "进入 agent 的上下文。",
+        "source": "trade_reason.distil_now()（app._trade_distill_loop 每日调度）",
+    },
     "paper_evo_backfill": {
         "label": "🧬 自进化补经验",
         "group": "模拟盘",
