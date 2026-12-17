@@ -9622,6 +9622,8 @@ def evo_next_focus(dry_run: bool = True):
     默认 dry_run：这条要烧一次 LLM。
     """
     try:
+        import self_evolution as evo
+        import paper_trading
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     conf = {**evo.DEFAULTS, **(_conf_section("paper").get("self_evolution") or {})}
@@ -9671,6 +9673,7 @@ def evo_next_focus(dry_run: bool = True):
 def evo_focus(limit: int = 20):
     """Curriculum 历史：每轮选出的「下一轮重点关注什么」。"""
     try:
+        import self_evolution as evo
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     n = max(1, min(int(limit or 20), 100))
@@ -9707,6 +9710,7 @@ def inst_signals(code: str):
     而这里的每一行都是决策上下文里真实出现的内容。
     """
     try:
+        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         return {"ok": False, "error": f"机构信号模块不可用: {exc}"}
     conf = _inst_conf()
@@ -9721,6 +9725,7 @@ def inst_signals(code: str):
 def inst_overview(limit: int = 60):
     """机构信号库现状 + 最近的成分调入/调出（这个端点让「库里到底有没有数据」可见）。"""
     try:
+        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         return {"ok": False, "error": f"机构信号模块不可用: {exc}"}
     n = max(1, min(int(limit or 60), 500))
@@ -9756,6 +9761,7 @@ def inst_overview(limit: int = 60):
 def inst_refresh():
     """手动跑一轮采集。**很慢**（研报 ~1.5s/只 + 指数快照 ~10s/个），页面要转圈。"""
     try:
+        import institution_signals as inst
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"机构信号模块不可用: {exc}")
     conf = _inst_conf()
@@ -9832,6 +9838,7 @@ def mp_retrieval_query(q: str = "", code: str = "", name: str = "",
     （逐字相同）；只给 q 就返回原始命中列表。
     """
     try:
+        import mp_retrieval as mpr
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"检索模块不可用: {exc}")
     conf = _mpr_conf()
@@ -9863,6 +9870,7 @@ def mp_retrieval_reindex(drop: bool = False):
     if _mpr_reindex_state["running"]:
         return {"ok": False, "running": True, "message": "已有一次在建索引"}
     try:
+        import mp_retrieval as mpr
     except Exception as exc:                          # noqa: BLE001
         raise HTTPException(502, f"检索模块不可用: {exc}")
     deps = {"get_conn": get_conn}

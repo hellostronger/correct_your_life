@@ -679,7 +679,8 @@ def _lessons_block(deps: dict | None = None) -> str:
 
 
 
-def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
+def _agent_call(text: str, session_id: str, conf: dict,
+                deps: dict | None = None) -> str | None:
     """问本机 nanobot（agent，可调只读工具）要一条回复。失败返回 None 由调用方回退。
 
     session_id 由调用方拼（微信 `wx:<uid>`、网页 `web:<sid>`）—— nanobot 自己按
@@ -720,7 +721,6 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
         _session_remember(session_id, text, out)
         return out
     return None
-
 
 
 # ---------------- 已采纳的交易教训注入（2026-12-15） ----------------
