@@ -9576,6 +9576,8 @@ def evo_backfill(max_rows: int = 20, dry_run: bool = True):
     必须显式确认才会真写。与 `/api/analysis/learn` 同一纪律。
     """
     try:
+        import self_evolution as evo
+        import paper_trading
     except Exception as exc:                       # noqa: BLE001
         return {"ok": False, "error": f"自进化模块不可用: {exc}"}
     n = max(1, min(int(max_rows or 20), 100))

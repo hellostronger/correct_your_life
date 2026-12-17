@@ -643,6 +643,42 @@ def _session_remember(session_id: str, user_text: str, reply: str | None) -> Non
                 _SESSION_CARRY.pop(k, None)
 
 
+def _lessons_block(deps: dict | None = None) -> str:
+    """取已采纳的教训，10 分钟 TTL 缓存。读库失败就当没有（不阻断对话）。
+
+    ⚠️ **没有 deps 就不注入**：绝不为了读教训去 `from app import get_conn` ——
+    import app 会连库建表 + 起守护线程，单测里 import app 是明确禁止的
+    （实测会让 wx_session_test 多花 8 秒，还会去连生产库）。
+    """
+    if not deps or not deps.get("get_conn"):
+        return ""
+    now = time.time()
+    with _state_lock:
+        if now - float(_LESSONS_CACHE.get("ts") or 0) < _LESSONS_TTL:
+            return str(_LESSONS_CACHE.get("text") or "")
+    text = ""
+    conn = None
+    try:
+        import trade_reason
+        conn = deps["get_conn"]()
+        rows = trade_reason.list_lessons_conn(conn, status="adopted", limit=12)
+        text = trade_reason.lessons_for_prompt(rows)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[wx-chat] 教训读取失败: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    with _state_lock:
+        _LESSONS_CACHE["ts"] = now
+        _LESSONS_CACHE["text"] = text
+    return text
+
+
+
+
 def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
     """问本机 nanobot（agent，可调只读工具）要一条回复。失败返回 None 由调用方回退。
 
