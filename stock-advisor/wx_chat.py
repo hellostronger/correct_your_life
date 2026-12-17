@@ -686,6 +686,14 @@ def _agent_call(text: str, session_id: str, conf: dict) -> str | None:
     return None
 
 
+
+# ---------------- 已采纳的交易教训注入（2026-12-15） ----------------
+# 「交易自进化」的闭环末端：本人手写的理由 → 蒸馏成教训 → 他采纳 → 回到这里
+# 参与以后的判断。只注入 status='adopted' 的 —— 没被他采纳的教训不该替他做决定。
+_LESSONS_CACHE = {"ts": 0.0, "text": ""}
+_LESSONS_TTL = 600   # 10 分钟缓存：教训不会秒变，但每轮都查库没必要
+
+
 def agent_chat(text: str, session_id: str, conf: dict | None = None,
                deps: dict | None = None) -> str | None:
     """网页侧复用 agent 的公开入口（同 one 把工具、同一份数据，session 隔离）。
