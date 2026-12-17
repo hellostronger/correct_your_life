@@ -171,6 +171,25 @@ def save_llm_conf(conf: dict) -> None:
     CONFIG_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def openai_base(base_url: str) -> str:
+    """把 base_url 归一成 **OpenAI 兼容根**（不带 /v1）。
+
+    为什么需要（2026-12-13 实测）：MiniMax 订阅端点的 base 是
+    `https://api.minimax.cn/anthropic`（Anthropic 协议，文本走 /v1/messages），
+    但**图片识别**（/v1/chat/completions）与**公众号 embedding**（/v1/embeddings）
+    走的是 OpenAI 兼容路径，根在 `https://api.minimax.cn`。
+    直接拿 base_url 拼会打成 .../anthropic/v1/chat/completions -> 404。
+
+    旧网关（101:3000）时代 base_url 就是根，所以没人踩过这条 —— 迁移到订阅端点才暴露。
+    """
+    b = str(base_url or "").strip().rstrip("/")
+    if b.endswith("/anthropic"):
+        b = b[: -len("/anthropic")].rstrip("/")
+    if b.endswith("/v1"):
+        b = b[: -len("/v1")].rstrip("/")
+    return b
+
+
 def mask_key(key: str) -> dict:
     """给 GET 接口用：不回显完整 key，只报是否已配置 + 尾 4 位。"""
     return {"has_key": bool(key), "key_tail": key[-4:] if key else ""}
@@ -261,7 +280,9 @@ def ask(system: str, user: str, conf: dict | None = None,
             % (msg.stop_reason,
                ("⚠ 这是**推理模型把 max_tokens 花在思考上**了，不是内容被截断 —— "
                 "实测 gpt-oss-20b / glm-5.3-flash / nemotron-3.5-lightning 在 "
-                "max_tokens=200 的短任务上全部返回空内容；调大 max_tokens 即可。"
+                "max_tokens=200 的短任务上全部返回空内容；MiniMax-M3.1-Flash 同理"
+                "（2026-12-13 实测：max_tokens=2000 的风控仲裁任务思考花光 → 空内容）。"
+                "调大 max_tokens 即可。"
                 if msg.stop_reason == "max_tokens" else ""))
         )
     return text

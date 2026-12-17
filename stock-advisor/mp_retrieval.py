@@ -136,8 +136,16 @@ def embed(texts: list[str], conf: dict | None = None) -> list[list[float]]:
     def work(batch):
         payload = json.dumps({"model": c["embed_model"],
                               "input": batch}, ensure_ascii=False).encode("utf-8")
+        # ⚠️ base 可能带 /anthropic（MiniMax 订阅端点），embedding 走的是
+        # OpenAI 兼容根 —— 直接拼会 404（llm_advisor.openai_base 归一）。
+        _ob = base
+        try:
+            import llm_advisor as _lla
+            _ob = _lla.openai_base(base)
+        except Exception:
+            pass
         req = urllib.request.Request(
-            base + "/v1/embeddings", data=payload,
+            _ob + "/v1/embeddings", data=payload,
             headers={"Content-Type": "application/json",
                      "Authorization": "Bearer " + key, "x-api-key": key},
             method="POST")

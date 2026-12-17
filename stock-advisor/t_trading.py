@@ -53,6 +53,7 @@ import psycopg2.extras
 
 import market_data as MD
 import paper_trading as PT
+import t_early as TE
 
 # ---------------- 默认参数（配置缺失时的兜底，与 DEFAULTS 口径一致）----------------
 T_DEFAULTS = {
@@ -78,6 +79,13 @@ T_DEFAULTS = {
     # 写入 sa_t_advisory_log，让「为什么其他股票不适合做T」可回看。
     # 这是观测不是交易口径，所以默认开 —— 不改任何决策内容。
     "log_enabled": True,
+    # 卖飞提醒（2026-12-11）：做T卖出后价格反而涨上去时提醒一句。
+    # **只提示、不下单**，也不改变做T的触发口径 —— 它只是把
+    # 「你卖飞了 X%、追回价是 Y」这句话从"没人说"变成"系统说"。
+    "t_fly": {
+        "enabled": True,         # 总开关（默认开）
+        "min_pct": 3.0,          # 现价高于卖出价多少才提示（%）
+    },
     # 趋势减仓 / 提前抛（2026-10-22 用户授权新增）。
     # **只给建议、不成交**：`scan_once` / `decide` 一个字节都没动，卖出仍由
     # 用户本人手动执行。为什么要有：做 T 是「持仓不变的份额置换」，趋势走坏时
@@ -127,7 +135,21 @@ T_DEFAULTS = {
         # 一次出货，不把真反转卖飞。同一事件只搜证一次（按 code+spike日 缓存）。
         "verify_min_confidence": 6,
     },
-}
+    # 提前抛 / 反T（2026-12-17 用户授权新增）。
+    # 「预测继续跌 -> 提前卖 -> 跌到位再接回来」，补上做T闭环缺的那一半。
+    # **只给建议、不成交**：模拟盘 `_execute_one` 只认 t_sell/t_buy，
+    # 所以这套动作永远不会自动下单。默认关 —— 它会改减仓口径，不能默认生效。
+    "early": {
+        "enabled": False,        # 总开关（默认关）
+        "refill_pct": 0.0,       # 0 = 自动（往返成本 × 安全倍数）
+        "min_refill_pct": 1.2,  # 接回幅度下限 %
+        "deadline_days": 3,      # 时间止损：建议日之后第 N 个交易日
+        "max_per_day": 1,        # 单票单日提前抛次数上限
+        "deep_dd_pct": 25.0,     # 浮亏超此值只提示不催卖（别割在坑里）
+        "fly_pct": 3.0,          # 现价高于卖出价多少算「卖飞」
+        "require_stabilize": True,   # 接回必须止跌确认
+        "fresh_low_days": 5,     # 趋势仍在恶化：收盘创近 N 日新低
+    },}
 
 # T 操作的标记前缀。用来区分「做 T 的成交」和「普通 LLM 决策的成交」，
 # 因为做 T 的锚定价要沿着自己的成交链走，不能被普通买卖干扰。
@@ -141,7 +163,16 @@ TREND_ACTIONS = ("hard_stop", "trend_reduce")
 # 异常波动减持（2026-11-08）：单向卖出，与趋势减仓同族，但触发条件独立
 #（空头排列中的单日暴涨 + 放量），见 spike_reduce_state。
 SPIKE_ACTIONS = ("spike_reduce",)
-ACT_ACTIONS = T_ACTIONS + TREND_ACTIONS + SPIKE_ACTIONS
+# 卖飞提醒（2026-12-11）：不是交易动作，只是**要推给用户的一句话**，
+# 所以单独一组 —— 它进 ACT_ACTIONS（会被推送），但不进 T_ACTIONS
+# （模拟盘 `_execute_one` 只认 t_sell/t_buy，绝不会因为它去下单）。
+FLY_ACTIONS = ("t_fly",)
+# 提前抛 / 反T（2026-12-17 用户要求）：预测继续跌 -> 先卖机动仓 -> 跌到位接回来。
+# 进 ACT_ACTIONS（会被推送），但**不进 T_ACTIONS** —— 模拟盘/自动成交绝不因为它
+# 下单：这是「只给建议」的新口径，执行由用户本人手动做。
+EARLY_ACTIONS = TE.EARLY_ACTIONS
+EARLY_LABELS = TE.EARLY_LABELS
+ACT_ACTIONS = T_ACTIONS + TREND_ACTIONS + SPIKE_ACTIONS + FLY_ACTIONS + EARLY_ACTIONS
 # trend_wait 只提示不催卖（深亏时割肉容易卖在坑里），不算可执行动作。
 TREND_LABELS = {"hard_stop": "止损（卖可卖份额）",
                 "trend_reduce": "趋势减仓（单向卖出）",
@@ -167,6 +198,10 @@ def _conf(raw: dict | None) -> dict:
     if isinstance(sub2, dict):
         bd.update(sub2)
     c["big_drop"] = bd
+    er = dict(T_DEFAULTS["early"])
+    sub3 = (raw or {}).get("early")
+    if isinstance(sub3, dict):
+        er.update(sub3)
     return c
 
 
@@ -1366,6 +1401,31 @@ def decide(code: str, name: str, held: int, price: float, quote: dict,
     if held <= 0:
         out["why"] = "无持仓"
         return out
+    # ---- 卖飞提醒（2026-12-11 用户复盘 MINIMAX 踏空）----
+    # 前提：有一笔**做T卖出**还挂着（锚是 sell、还没被买回覆盖），
+    # 现价已经**高于你的卖出价** → 「等回调接回」的前提不成立，
+    # 该说的是「卖飞了多少、追回价多少」，而不是继续等。
+    # 为什么放在机动仓检查**之前**：MINIMAX 只剩 20 股、每手 100 股，
+    # 机动仓连一手都凑不出（引擎只会说「不做 T」），可恰恰是这种
+    # 「卖完就涨」最需要提醒 —— 用户复盘时最痛的就是没人叫他一声。
+    _fly = c.get("t_fly") if isinstance(c.get("t_fly"), dict) else {}
+    if (_fly.get("enabled", True) and anchor_info
+            and anchor_info.get("side") == "sell" and anchor_info.get("price")):
+        _bp = float(anchor_info["price"])
+        _edge = (float(price) / _bp - 1) * 100.0
+        _min = float(_fly.get("min_pct") or 3.0)
+        if _edge >= _min:
+            _ash = int(anchor_info.get("shares") or 0)
+            out.update({"action": "t_fly", "shares": _ash, "layer": "refill",
+                        "edge_pct": round(_edge, 4), "threshold": round(_min, 4),
+                        "anchor_price": _bp, "trigger_price": round(_bp, 4),
+                        "why": ("卖飞：现价 %s 已高于你的卖出价 %s %.2f%%（%s 股）"
+                                "——等回调接回的前提已不成立；要追回就按 %s 手动下单"
+                                "（追回 %s 股），不追就当这笔高抛已完成"
+                                % (fpx(price), fpx(_bp), _edge, _ash,
+                                   fpx(_bp), _ash))})
+            out["movable"] = movable_shares(code, held, c)
+            return out
     mv = movable_shares(code, held, c)
     out["movable"] = mv
     if mv <= 0:
@@ -1445,7 +1505,14 @@ def decide(code: str, name: str, held: int, price: float, quote: dict,
             if price > need:
                 out["why"] = f"门槛按真实成本上调到 {fnum(thr)}% 后未达"
                 return out
-            qty = _round_lot(code, mv)
+            # 接回股数按**上次高抛的实际股数**（锚记录带 shares）算，
+            # 不能用当前机动仓：高抛后持仓变小 → 机动仓跟着变小，
+            # 用它会把接回股数算少（002029 实测：卖 1800 → 机动仓只剩 1250，
+            # 只让接 1250 股，少买一半）。没有锚记录才退回机动仓。
+            _ash = int((anchor_info or {}).get("shares") or 0)
+            qty = _round_lot(code, _ash) if _ash > 0 else _round_lot(code, mv)
+            if qty <= 0:
+                qty = _round_lot(code, mv)
             if qty <= 0:
                 out["why"] = "机动仓不足 1 个申报单位"
                 return out
@@ -1620,6 +1687,38 @@ def _round_lot(code: str, n: int) -> int:
     return int(n // lot) * lot
 
 
+def cap_t1_sell(code: str, dec: dict, sellable, t_plus_0: bool = False) -> dict:
+    """**做T高抛的 T+1 封顶**（2026-12-11 用户指出：002029 今天最多只能卖 1800 股）。
+
+    为什么必须有：`movable_shares()` 的机动仓是按**总持仓**算的
+    （持股 4300 × 50% → 2100 股），没有扣掉当天买入、今天卖不掉的那部分。
+    于是建议股数会超过今天真正能卖的量 —— A 股 T+1 下券商会直接拒单。
+    趋势减仓/硬止损那条路本来就有 `sellable` 封顶（`trend_ticket`），
+    只有做T这条路漏了，这里补上。
+
+    封顶后不足 1 个申报单位 → 直接判「不做」，并说清是 T+1 挡的。
+    """
+    if t_plus_0 or sellable is None:
+        return dec
+    if dec.get("action") != "t_sell":
+        return dec
+    want = int(dec.get("shares") or 0)
+    sell = int(sellable)
+    if want <= sell:
+        return dec
+    cap = _round_lot(code, sell)
+    out = dict(dec)
+    if cap <= 0:
+        out.update({"action": "hold", "shares": 0,
+                    "why": ("T+1 锁定后今日可卖 %d 股，不足 1 个申报单位"
+                            "（机动仓 %d 股），本票今天不做 T" % (sell, want))})
+        return out
+    out.update({"shares": cap, "movable": cap})
+    out["why"] = ((out.get("why") or "") +
+                  "；已按 T+1 今日可卖 %d 股封顶 %d→%d 股" % (sell, want, cap))
+    return out
+
+
 # ---------------- 扫描 + 成交 ----------------
 
 def preview(deps: dict, conf: dict, max_codes: int = 0, today: str = "") -> dict:
@@ -1764,8 +1863,222 @@ def _quotes_fn(deps: dict):
     return deps.get("fetch_quotes") or deps.get("quote_fn")
 
 
+def _risk_weight_map(quotes: dict, positions: dict,
+                     risk_ctx: dict | None) -> tuple[dict, float]:
+    """集中度占比：**唯一分母** = 持仓市值合计（实时市值折人民币，不含现金）。
+
+    与 app._risk_total_cny / risk_rules.BASIS_TEXT **同一个口径** ——
+    页面持仓徽标、/api/risk/audit 体检、做T闸门三处必须显示同一个占比；
+    分母各算各的就会出现「页面写 12%、闸门按 18% 判」，用户只会觉得规则乱拦。
+
+    港股按 risk_ctx["fx_hkd"] 折人民币（_hkd_cny_rate 给的是
+    1 港币 = ? 人民币），A 股原值。**汇率取不到就整个不判集中度**：
+    分母缺一块港股时算出来的占比是错的，宁可让 R1 失效也不给错数
+    （R2 浮亏禁加仓 / R3 暴跌日禁卖 / R6 减仓不清仓不依赖占比，仍然生效）。
+    """
+    ctx = risk_ctx or {}
+    fx = None
+    try:
+        fx = float(ctx.get("fx_hkd")) if ctx.get("fx_hkd") else None
+    except (TypeError, ValueError):
+        fx = None
+    vals: dict = {}
+    total = 0.0
+    for code, p in (positions or {}).items():
+        held = int((p or {}).get("shares") or 0)
+        if held <= 0:
+            continue
+        q = (quotes or {}).get(code) or {}
+        px = q.get("price")
+        try:
+            px = float(px) if px else None
+        except (TypeError, ValueError):
+            px = None
+        if not px:
+            continue
+        val = px * held
+        if MD.is_hk(code):
+            if not fx:
+                return {}, 0.0        # 汇率缺 → 整个集中度口径不可信
+            val = val * fx
+        vals[code] = val
+        total += val
+    if total <= 0:
+        return {}, 0.0
+    return ({c: round(v / total * 100.0, 4) for c, v in vals.items()},
+            round(total, 2))
+
+
+def _sync_ticket_after_risk(it: dict, hits: list) -> None:
+    """风控命中后把执行单改成「被拦下」，不能还显示一张可卖的单。
+
+    页面与推送都读 ticket.status：不改这一步，风控拦了动作却照样显示
+    「高抛 1600 股」，用户照单下单 —— 那闸门等于没开。
+    """
+    t = it.get("ticket")
+    if not isinstance(t, dict):
+        return
+    blocked = [h for h in (hits or []) if h.get("effect") == "hold"]
+    if blocked:
+        t["status"] = "blocked"
+        t["blocked_reason"] = "风控拦截：" + "；".join(
+            str(h.get("why") or "") for h in blocked)
+        t["blocked_hint"] = ("风控规则把这条建议拦下了（只提示、不下单），"
+                             "条件解除后下一轮会自动恢复。")
+        for k in ("sell", "buy_back"):
+            if isinstance(t.get(k), dict):
+                t[k] = None
+        t["net"] = None
+        return
+    # R6 夹股数：执行单里的股数必须跟着改，否则页面显示 0 股、扣的是别的数
+    for h in hits or []:
+        if h.get("effect") != "clamp_shares":
+            continue
+        try:
+            n = int(h.get("shares") or 0)
+            for k in ("sell", "buy_back"):
+                leg = t.get(k)
+                if isinstance(leg, dict):
+                    leg["shares"] = n
+            t["shares"] = n
+        except (TypeError, ValueError):
+            pass
+
+
+def _apply_risk_gates(it: dict, quotes: dict, positions: dict,
+                       risk: dict | None, weights: dict | None) -> list:
+    """对**一条**建议应用 R1/R2/R3/R6 闸门。
+
+    命中后：动作降级 hold、股数清零、why 追加「 ｜ 风控拦截：…」，
+    并把命中条目放进 it["risk_hits"] —— 落库后可以在
+    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」，**绝不静默拦**。
+
+    risk is None → 调用方没接风控（回测脚本 / 单元测试）→ **完全跳过**，
+    保持旧行为；risk 是 dict（哪怕空的 {}）→ 走 risk_rules 的模块
+    默认值，也就是**默认开启**（用户 2026-12-15 明确要求）。
+    """
+    if not isinstance(it, dict) or risk is None:
+        return []
+    try:
+        import risk_rules
+    except Exception as exc:          # noqa: BLE001
+        print("[t-adv] risk_rules 导入失败（风控闸门跳过）: %s" % exc, flush=True)
+        return []
+    code = str(it.get("code") or "")
+    p = (positions or {}).get(code) or {}
+    held = int(p.get("shares") or it.get("shares") or 0)
+    try:
+        hits = risk_rules.apply_gates(
+            it,
+            quote=(quotes or {}).get(code) or {},
+            avg_cost=(it.get("cost") or p.get("cost")),
+            held=held,
+            weight_pct=(weights or {}).get(code),
+            sellable=it.get("sellable"),
+            conf=risk)
+    except Exception as exc:          # noqa: BLE001
+        print("[t-adv] 风控闸门异常（跳过该条）: %s" % exc, flush=True)
+        return []
+    if hits:
+        it["risk_hits"] = hits
+        _sync_ticket_after_risk(it, hits)
+    return hits
+
+
+def _early_state_from_log(get_conn, codes, today):
+    """从 advisory 日志还原「每票未结清的提前抛单」+「今日已发起的单数」。
+
+    为什么从日志反查、而不是新建一张状态表：
+      ① advisory 的契约是**纯只读，一个字节都不写**（落库由调用方做）；
+      ② 「提前抛单已发出」这个事实本来就落在 sa_t_advisory_log 里 ——
+         每条 item 的 detail JSONB 里带 early 子对象（卖出价/接回价/期限/股数）。
+      所以零新增表、零新增写路径，且历史天然可回溯。
+    「今日单数」用 count(DISTINCT sell_price)：同一张单每 15 分钟会被重记一次，
+    按行数数会得到「一天 16 单」；按卖价去重才是真正的「几次」。
+    """
+    orders: dict = {}
+    counts: dict = {}
+    if not codes:
+        return orders, counts
+    try:
+        with get_conn() as conn:
+            cur = conn.cursor()
+            cur.execute("""SELECT DISTINCT ON (code) code, action, detail
+                           FROM sa_t_advisory_log
+                           WHERE action IN ('t_early_sell','t_early_buy',
+                                            't_early_expire','t_early_fly')
+                           ORDER BY code, created_at DESC""")
+            rows = cur.fetchall()
+            cur.execute("""SELECT code,
+                                  count(DISTINCT detail->'early'->>'sell_price')
+                           FROM sa_t_advisory_log
+                           WHERE action='t_early_sell' AND trade_date=%s::date
+                           GROUP BY code""", (today,))
+            for r in cur.fetchall():
+                counts[_r(r, 0, "code")] = int(_r(r, 1, "c") or 0)
+    except Exception as exc:                # noqa: BLE001
+        print("[做T] 读提前抛台账失败（忽略）: %s" % str(exc)[:100], flush=True)
+        return orders, counts
+    by_code: dict = {}
+    for r in rows:
+        code = _r(r, 0, "code")
+        by_code.setdefault(code, []).append(
+            {"action": _r(r, 1, "action"), "detail": _r(r, 2, "detail")})
+    for code, rs in by_code.items():
+        o = TE.open_order_from_rows(rs)
+        if o:
+            orders[code] = o
+    return orders, counts
+
+
+def _early_ticket(code, name, eres, c, fees_c, movable, held):
+    """提前抛 / 接回 的执行单（**只给建议，不成交**）。
+
+    卖腿与接回腿用引擎现成的 execution_ticket 算（真实费率 + 滑点 + 净收益），
+    这里只补「接回要止跌确认」和「到期认账」两句 —— 门槛公式不重写一遍，
+    免得两处漂移（drift 的后果：页面说能赚，引擎说赚不到）。
+    """
+    act = eres.get("action")
+    thr = float(eres.get("refill_pct") or 0)
+    shares = int(eres.get("shares") or 0)
+    sell_price = float(eres.get("sell_price") or 0)
+    refill_price = float(eres.get("refill_price") or 0)
+    deadline = eres.get("deadline") or ""
+    base_shares = max(0, int(held or 0) - int(movable or 0))
+    if act == "t_early_sell":
+        t = execution_ticket(code, name, "t_sell", sell_price, shares, thr, c,
+                              fees_c, base_shares=base_shares,
+                              invalidate=eres.get("invalidate", ""))
+        t["status"] = "ready"
+        if t.get("buy_back"):
+            t["buy_back"]["note"] = (
+                "跌到 %s 以下才买回，且须**确认止跌**（不接下跌途中的下跌）；"
+                "%s 前没跌到位就到期认账" % (t["buy_back"]["price"], deadline))
+        t["early"] = {"refill_price": refill_price, "deadline": deadline,
+                      "refill_pct": thr}
+        return t
+    if act == "t_early_buy":
+        t = execution_ticket(code, name, "t_buy",
+                              float(eres.get("price") or sell_price), shares,
+                              thr, c, fees_c, base_shares=base_shares)
+        t["status"] = "ready"
+        t["buy_back"] = {"price": round(float(eres.get("price") or 0), 6),
+                         "shares": shares, "trigger_pct": 0.0,
+                         "note": "现价已到接回位且**已确认止跌**，可买回结清"}
+        t["early"] = {"refill_price": refill_price, "deadline": deadline,
+                      "refill_pct": thr}
+        return t
+    # expire / fly：只提示，不是交易单
+    return {"code": code, "name": name, "legs": "early_info", "shares": shares,
+            "price": sell_price, "threshold_pct": thr, "status": "info",
+            "sell": None, "buy_back": None, "net": None, "warn": "",
+            "early": {"refill_price": refill_price, "deadline": deadline,
+                      "refill_pct": thr}}
+
+
 def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
-             max_codes: int = 0) -> dict:
+             max_codes: int = 0, risk: dict | None = None,
+             risk_ctx: dict | None = None) -> dict:
     """**实盘做 T 建议**。纯只读 —— 一个字节都不写，不碰任何账户表。
 
     与 `scan_once` 的区别只有一个，也只有一个：**不成交**。判据完全同源
@@ -1782,10 +2095,20 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     返回里每条都带 `invalidate`（**什么信号说明这个方向错了**）——
     用户要自己动手，就必须知道自己的判断在什么时候作废，
     否则只能盲从，而盲从一个不会说「我可能错了」的建议比不做更危险。
+
+    风控闸门（2026-12-13，规则本体在 risk_rules.py）：risk 传配置、
+    risk_ctx 传组合上下文（港币汇率 / 当月）。**默认开启** ——
+    risk 是 dict 就生效（哪怕是空的 {}，走模块默认值）；传 None
+    才表示「调用方没接风控」→ 完全跳过，保持旧行为。
+    命中 R1/R2/R3/R6 的建议：动作降级为 hold、股数清零，并在 why
+    里写明原因；命中条目落在 it["risk_hits"]，落库后可在
+    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」。
     """
     c = _conf(conf)
     tr = c.get("trend_reduce") or {}
     tr_on = bool(tr.get("enabled"))
+    # 提前抛（反T）：默认关；只给建议，模拟盘绝不因为它下单。
+    early_on = bool((c.get("early") or {}).get("enabled"))
     # 趋势判据要 MA60，还要从建仓日回放 —— 60 根根本不够。窗口按
     # lookback + 60 取（101 `/kline` 的 days 上限 2000，这里封 800 留足余量）。
     try:
@@ -1813,6 +2136,10 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                     if int((v or {}).get("shares") or 0) > 0])
     if not codes:
         return {"items": [], "scanned": 0, "note": "实盘没有持仓（持仓来自 sa_trades 流水）"}
+    # 提前抛的未结清单（纯读；从 advisory 日志反查）
+    _early_orders, _early_counts = ({}, {})
+    if early_on:
+        _early_orders, _early_counts = _early_state_from_log(get_conn, codes, today)
     quotes = {}
     fq = _quotes_fn(deps)
     if not fq:
@@ -1828,6 +2155,17 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         return {"items": [], "scanned": 0, "would_act": 0,
                 "error": "行情获取失败：%s" % str(exc)[:160],
                 "read_only": True}
+
+    # 集中度占比的权重：**一次算全**，所有票共用同一个分母
+    risk_weights: dict = {}
+    if risk is not None:
+        try:
+            risk_weights, _risk_total = _risk_weight_map(
+                quotes, positions, risk_ctx)
+        except Exception as exc:          # noqa: BLE001
+            print("[t-adv] 风控占比计算失败（跳过集中度闸门）: %s" % exc,
+                  flush=True)
+            risk_weights = {}
 
     items = []
     for code in (codes[:max_codes] if max_codes else codes):
@@ -1965,6 +2303,41 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         dec = decide(code, name, held, price, q, anchors, trend, c,
                      fees_c=fees_c, anchor_info=anchor_info, today_t=today_t,
                      intraday=intraday)
+        # T+1 封顶：机动仓按总持仓算，没扣当天买入锁定的份额 → 建议股数会
+        # 超过今天真正能卖的量（A 股 T+1 直接被拒单）。见 cap_t1_sell。
+        dec = cap_t1_sell(code, dec, sellable, t_plus_0)
+        # ---- 提前抛（反T）：预测继续跌 -> 先卖机动仓 -> 跌到位接回来 ----
+        # 只给建议（模拟盘 _execute_one 只认 t_sell/t_buy，绝不因此下单）。
+        # 判据全部在 t_early.early_state（纯函数），这里只做取数与注入。
+        eres = None
+        if early_on:
+            try:
+                _mv = int(dec.get("movable") or 0)
+                _cost_pct = cost_for_amount(code, price * max(_mv, 1), c, fees_c)
+                _stab_ok, _stab_why = stabilizing(
+                    (intraday or {}).get("bars") or [], n=6)
+                eres = TE.early_state({
+                    "code": code, "name": name, "held": held, "price": price,
+                    "cost": cost, "pnl_pct": it.get("pnl_pct"),
+                    "trend": trend, "bars": bars_daily, "intraday": intraday,
+                    "sellable": sellable, "today": today,
+                    "open_order": _early_orders.get(code),
+                    "today_count": int(_early_counts.get(code) or 0),
+                    "movable": _mv, "lot": lot_size(code),
+                    "cost_pct": _cost_pct, "safety_mult": _safety_mult(c),
+                    "conf": c.get("early") or {},
+                    "stab": (_stab_ok, _stab_why),
+                    "round_lot": _round_lot,
+                })
+            except Exception as exc:            # noqa: BLE001
+                eres = None
+                print(f"[做T] {code} 提前抛判定失败（忽略）: {exc}", flush=True)
+        early_acted = bool(eres and eres.get("action") in EARLY_ACTIONS)
+        # 未结清的提前抛单在等接回 —— 「有单子在等」这件事必须让人看见，
+        # 否则它会被趋势减仓/异常拉升盖掉，用户既不知道有单子，又会收到
+        # 两条卖出建议（同一仓位反复下单）。
+        early_pending = bool(eres and eres.get("pending"))
+        _early_wait_note = (eres.get("why") or "") if early_pending else ""
         it.update({
             "action": dec["action"], "shares_suggest": dec.get("shares", 0),
             "why": dec.get("why", ""), "bias": dec.get("bias"),
@@ -1987,6 +2360,7 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         if bd:
             it["big_drop"] = bd
         it["action_label"] = {"t_sell": "高抛（先卖）", "t_buy": "低吸（买回）",
+                              "t_fly": "卖飞提醒（可追回）",
                               "hold": "不做"}.get(it["action"], "不做")
         it["invalidate"] = _invalidate(dec, it["bias"], price, (intraday or {}).get("vwap"))
         # 执行单：**两条腿一次给全**。hold 状态也给「差多少才够门槛 / 为什么不做」，
@@ -2006,10 +2380,20 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         # 趋势规则**优先于做 T**：已经判「该减仓」的仓位，再拿其中一部分去
         # 高抛低吸是自相矛盾。这里只覆盖**建议与展示** —— decide / _execute_one
         # 一个字节没动，所以它永远不会成交（与「只给建议」的授权一致）。
-        if tr_on and trend_adv:
+        if tr_on and trend_adv and not early_acted:
             it["t_action"] = it["action"]        # 保留做T原判，便于对照
             ta = trend_adv.get("action") or "none"
-            if ta in TREND_ACTIONS:
+            if ta in TREND_ACTIONS and early_pending and ta != "hard_stop":
+                # 抑制：趋势减仓是**单向卖出**，与未结的提前抛单并存会让同一仓位
+                # 收到两个「卖」的建议（AGENTS 2026-10-22 记过这个坑）。
+                # ⚠️ **硬止损不抑制** —— 止损优先于做T是铁律（纪律一）。
+                it["early_pending"] = True
+                it["why"] = ((it.get("why") or "") + " ｜ 提前抛单在等："
+                             + _early_wait_note).strip()
+                it["override_note"] = ("趋势减仓本轮已抑制：这笔提前抛单还在等接回"
+                                        "（%s）—— **只执行这一条**"
+                                        % _early_wait_note[:60])
+            elif ta in TREND_ACTIONS:
                 old_act = it["action"]
                 old_why = it.get("why") or ""
                 t_shares = int(trend_adv.get("shares") or 0)
@@ -2048,6 +2432,8 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         # 建议与展示，decide/_execute_one 一个字节没动。
         if (spk_on and spike_adv and spike_adv.get("action") == "spike_reduce"
                 and int(spike_adv.get("shares") or 0) > 0
+                and not early_acted
+                and not early_pending
                 and not (tr_on and trend_adv
                          and trend_adv.get("action") in TREND_ACTIONS)):
             old_act = it["action"]
@@ -2077,6 +2463,67 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                 it["ticket"]["note"] = it["override_note"]
             if it.get("big_drop"):
                 it["ticket"]["big_drop"] = it["big_drop"]
+        # 风控闸门（R1/R2/R3/R6）**最后**才判：只有走到这里 action 才是
+        # 最终动作（趋势减仓 / 异常拉升减持都在上面覆盖过）。命中后动作
+        # 降级 hold、股数清零、why 写明原因 —— 绝不静默拦。
+        # ---- 提前抛覆盖（优先级最高）----
+        # 为什么排在趋势减仓/异常拉升**之后**：提前抛带接回价，是更完整的闭环；
+        # 趋势减仓是单向永久减仓。两者对同一仓位给的建议不同，就并存必然让用户
+        # 反复下单 —— 所以本条覆盖它们，并在 override_note 里说清区别。
+        # 已发出的单子（接回/到期/卖飞）更是必须收尾，优先级最高。
+        if early_acted:
+            _ea = eres.get("action")
+            _old_act = it.get("action")
+            _old_why = it.get("why") or ""
+            it["t_action"] = _old_act
+            it["early"] = eres.get("order") or {}
+            it.update({
+                "action": _ea,
+                "shares_suggest": int(eres.get("shares") or 0),
+                "why": eres.get("why", ""),
+                "action_label": EARLY_LABELS.get(_ea, "不做"),
+                "invalidate": eres.get("invalidate", ""),
+                # 做T专有字段清掉（与趋势/异常波动覆盖同理：拿做T门槛解释
+                # 一笔带接回价的减仓，页面与日志会同时说谎）
+                "edge_pct": None, "threshold": None, "anchor_price": None,
+                "layer": "", "pending": False, "stabilizing": None,
+                "movable": int(dec.get("movable") or 0),
+                "base_shares": max(0, held - int(dec.get("movable") or 0)),
+            })
+            _note = ""
+            if _ea == "t_early_sell" and (tr_on and trend_adv
+                                          and trend_adv.get("action") in TREND_ACTIONS):
+                _note = ("趋势减仓本轮也判了减仓（单向卖出、**不接回**）——"
+                         "本条是**提前抛**（只动机动仓、带接回价），"
+                         "**只执行这一条**，别重复下单")
+            elif _old_act in ("t_sell", "t_buy"):
+                _note = ("做T 本轮也判了%s（%s%s）——本条是提前抛，"
+                         "**只执行这一条**"
+                         % ("高抛" if _old_act == "t_sell" else "接回",
+                            _old_why[:50], "…" if len(_old_why) > 50 else ""))
+            if _note:
+                it["override_note"] = _note
+            it["ticket"] = _early_ticket(code, name, eres, c, fees_c,
+                                         int(dec.get("movable") or 0), held)
+            if _note:
+                it["ticket"]["note"] = _note
+            if it.get("big_drop"):
+                it["ticket"]["big_drop"] = it["big_drop"]
+
+        elif early_pending:
+            # 有单子在等，但本轮没有到接回位 —— 这不是「不做」，是「在等」。
+            # 必须让人看见：① 单子还在 ② 差多少 ③ 期限到哪天。
+            it["early_pending"] = True
+            it["early"] = eres.get("order") or {}
+            if "提前抛单在等" not in (it.get("why") or ""):
+                it["why"] = ((it.get("why") or "") + " ｜ 提前抛单在等："
+                             + _early_wait_note).strip()
+            if not it.get("override_note"):
+                it["override_note"] = ("本轮趋势/异常减持已抑制：这笔提前抛单还在等接回"
+                                        "（%s）—— **只执行这一条**"
+                                        % _early_wait_note[:60])
+
+        _apply_risk_gates(it, quotes, positions, risk, risk_weights)
         items.append(it)
 
         # 方向对错与盈亏**分开报**（借鉴 TradingAgents performance.py 的教训）
@@ -2183,6 +2630,23 @@ def direction_accuracy(cur, hold_days: int = 3) -> dict:
 
 def _build_ticket(it: dict, dec: dict, c: dict, fees_c, price: float) -> dict:
     """三种状态都给执行单：可做 / 待接回 / 不可做（并说清差多少）。"""
+    if dec.get("action") == "t_fly":
+        # 卖飞提醒**不是交易单**：没有卖腿也没有买回腿，只给追回参考价。
+        t = execution_ticket(it.get("code"), it.get("name"), "t_sell", price,
+                              int(dec.get("shares") or 0),
+                              float(dec.get("threshold") or 0), c, fees_c,
+                              base_shares=int(it.get("base_shares") or 0),
+                              bias_label=dec.get("bias_label", ""),
+                              bias_why=dec.get("bias_why", ""),
+                              invalidate=it.get("invalidate", ""))
+        t["legs"] = "fly"
+        t["status"] = "info"
+        t["warn"] = "卖飞提醒：不是交易单，只提示追回参考价"
+        t["sell"] = None
+        t["buy_back"] = None
+        t["net"] = None
+        t["anchor_price"] = dec.get("anchor_price")
+        return t
     mv = int(it.get("movable") or 0)
     thr = float(dec.get("threshold") or 0)
     base_shares = int(it.get("base_shares") or 0)
@@ -2445,6 +2909,11 @@ CREATE TABLE IF NOT EXISTS sa_t_advisory_log (
 CREATE INDEX IF NOT EXISTS idx_tadv_code_time
     ON sa_t_advisory_log (code, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tadv_run ON sa_t_advisory_log (run_id);
+-- 2026-12-17：按时间倒序取「最近一轮 / 最近 N 轮」的主索引。
+-- 没有它时 ORDER BY created_at DESC 只能全表排序（22.7 万行），引擎状态
+-- 接口与日志回看都会退化成慢查询。
+CREATE INDEX IF NOT EXISTS idx_tadv_created
+    ON sa_t_advisory_log (created_at DESC, id DESC);
 """
 
 # 落库列（顺序即 _log_rows 行元组顺序，execute_values 按位置填）。
@@ -2460,6 +2929,12 @@ LOG_ROW_COLS = ("run_id", "run_type", "code", "name", "trade_date", "action",
                 "threshold_pct", "anchor_price", "trigger_price", "net",
                 "layer", "movable", "base_shares", "pending", "stabilizing",
                 "why", "invalidate", "created_at", "detail")
+
+# 读侧列（**去掉 detail**）：detail 是当轮完整 item 快照，也是每行最大的字段，
+# 整窗带上它，1 天窗口要 19 秒（2026-12-17 实测）。只有「最近一轮」需要保真的
+# detail，单独补取（见 _latest_detail）。detail 原本就在最后一列，列顺序不变，
+# 所以 _read_row 的下标仍然对得上（缺列 -> None -> 跳过解包）。
+LOG_ROW_COLS_NODETAIL = tuple(c for c in LOG_ROW_COLS if c != "detail")
 
 
 def _num_log(v):
@@ -2589,6 +3064,123 @@ def _read_row(row) -> dict:
     return d
 
 
+STATUS_COLS = ("created_at", "run_id", "run_type", "code", "name", "action",
+               "bias", "price", "cost", "pnl_pct", "edge_pct", "threshold_pct",
+               "why", "invalidate")
+
+
+def _status_row(row) -> dict:
+    """一行日志 -> 轻量 dict（Decimal->float、时间->字符串，**不解包 detail**）。"""
+    g = lambda i, k: _r(row, i, k)            # noqa: E731
+    return {
+        "created_at": str(g(0, "created_at") or ""),
+        "run_id": g(1, "run_id"), "run_type": g(2, "run_type"),
+        "code": g(3, "code"), "name": g(4, "name"),
+        "action": g(5, "action"), "bias": g(6, "bias"),
+        "price": _num_log(g(7, "price")), "cost": _num_log(g(8, "cost")),
+        "pnl_pct": _num_log(g(9, "pnl_pct")),
+        "edge_pct": _num_log(g(10, "edge_pct")),
+        "threshold_pct": _num_log(g(11, "threshold_pct")),
+        "why": (g(12, "why") or "")[:400],
+        "invalidate": (g(13, "invalidate") or "")[:300],
+    }
+
+
+def read_status(deps: dict, code: str = "", timeline: int = 12) -> dict:
+    """做T引擎状态（轻量、只读、**亚秒返回**）。
+
+    与 read_log 的分工：read_log 回看历史（重查询），read_status 只回答
+    「引擎在不在跑 / 最近一轮判了什么 / 某票最近一次判定」。
+
+    为什么必须有它（2026-12-17 实测）：/api/t/log 1 天窗口有 1.26 万行判定，
+    整窗 JSONB 拉取把接口拖到 9 分钟以上，微信机器人的 MCP 工具 20s 超时必然
+    踩爆 ⇒ 机器人读不到日志就编出「引擎压根没产出建议」（库里明明每轮都在判）。
+    这个接口只取**最近一轮**（几十行）+ 指定票最近 12 条 ⇒ 亚秒返回。
+    """
+    out: dict = {"ok": False, "code": code or None, "last_run": None,
+                 "code_verdict": None, "timeline": []}
+    code = (code or "").strip()
+    try:
+        with deps["get_conn"]() as conn, conn.cursor() as cur:
+            # 1) 最近一轮（靠 idx_tadv_created 倒序取 1 行）
+            cur.execute(
+                "SELECT run_id, run_type, created_at FROM sa_t_advisory_log "
+                "ORDER BY created_at DESC, id DESC LIMIT 1")
+            r = cur.fetchone()
+            if r:
+                out["last_run"] = {
+                    "run_id": _r(r, 0, "run_id"), "run_type": _r(r, 1, "run_type"),
+                    "created_at": str(_r(r, 2, "created_at") or ""), "items": []}
+                # 2) 最近一轮的全部判断（几十行，不取 detail）
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE run_id = %%s "
+                    "ORDER BY created_at DESC" % ",".join(STATUS_COLS),
+                    (out["last_run"]["run_id"],))
+                out["last_run"]["items"] = [_status_row(x) for x in cur.fetchall()]
+                out["last_run"]["n_items"] = len(out["last_run"]["items"])
+            # 3) 某票最近判定 + 时间线（走 idx_tadv_code_time）
+            if code:
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE code = %%s "
+                    "ORDER BY created_at DESC LIMIT %%s" % ",".join(STATUS_COLS),
+                    (code, max(1, int(timeline or 12))))
+                for i, row in enumerate(cur.fetchall()):
+                    d = _status_row(row)
+                    out["timeline"].append(d)
+                    if i == 0:
+                        out["code_verdict"] = d
+    except Exception as exc:                  # noqa: BLE001
+        out["error"] = str(exc)[:200]
+        return out
+    out["ok"] = True
+    return out
+
+
+def _latest_detail(cur, rows: list) -> dict:
+    """只取**最近一轮**的 detail（按 code 索引）。
+
+    2026-12-17：整窗带 detail JSONB 时 read_log 要 19 秒，微信机器人的 MCP
+    超时（20s）必被踩爆；把 detail 收窄到最近一轮，接口回到秒级。
+    """
+    out: dict = {}
+    if not rows:
+        return out
+    head = rows[0]
+    run_id = head.get("run_id") if isinstance(head, dict) else head[0]
+    if not run_id:
+        return out
+    try:
+        cur.execute("SELECT code, detail FROM sa_t_advisory_log "
+                    "WHERE run_id = %s", (run_id,))
+        for r in cur.fetchall():
+            code = r.get("code") if isinstance(r, dict) else r[0]
+            raw = r.get("detail") if isinstance(r, dict) else r[1]
+            if not (code and raw):
+                continue
+            try:
+                det = json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw)
+                if isinstance(det, dict):
+                    det.pop("detail", None)
+                    out[code] = det
+            except (ValueError, TypeError):
+                pass
+    except Exception as exc:                  # noqa: BLE001
+        print(f"[t-log] detail 补取失败（不影响主结果）: {exc}", flush=True)
+    return out
+
+
+def _recent_run_ids(cur, where: str, params: list, limit_runs: int) -> list:
+    """窗口内最近 N 轮的 run_id（先圈轮次、再取行，避免拉整窗 JSONB）。
+
+    2026-12-17：read_log 原来一次性拉整窗（1 天 1.26 万行），接口挂死，
+    微信机器人的 MCP 工具 20s 超时必然踩爆。
+    """
+    cur.execute(
+        "SELECT run_id, max(created_at) AS c FROM sa_t_advisory_log "
+        "WHERE %s GROUP BY run_id ORDER BY c DESC LIMIT %%s" % where,
+        list(params) + [max(1, int(limit_runs or 40))])
+    return [r[0] for r in cur.fetchall()]
+
 def read_log(deps: dict, days: int = 3, code: str = "",
              limit_runs: int = 40) -> dict:
     """读判断日志：每轮摘要 + 每只票的统计与最近原因 + 最近一轮完整判断。
@@ -2612,6 +3204,7 @@ def read_log(deps: dict, days: int = 3, code: str = "",
                  "latest": None, "history": []}
     since = (datetime.now() - timedelta(days=days)
              ).strftime("%Y-%m-%d %H:%M:%S")
+    latest_detail: dict = {}
     try:
         where = "created_at >= %s"
         params: list = [since]
@@ -2619,11 +3212,37 @@ def read_log(deps: dict, days: int = 3, code: str = "",
             where += " AND code = %s"
             params.append(code)
         with deps["get_conn"]() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT %s FROM sa_t_advisory_log WHERE %s "
-                "ORDER BY created_at DESC, id DESC"
-                % (",".join(LOG_ROW_COLS), where), params)
+            # ⚠️ 窗口行数是「轮次 × 持仓数」量级：2026-12-17 实测 1 天就有
+            # 1.26 万行（每轮 33 只票落一行、每轮约 1 分钟）。原来这里一次性
+            # fetchall 整窗 + 整窗 detail JSONB ⇒ 接口挂死 9 分钟以上，MCP 的
+            # 20s 超时必然踩爆 ⇒ 微信机器人读不到日志就误判「引擎没产出建议」。
+            # 现在：**先按 run_id 圈定最近 limit_runs 轮**，只拉这些轮的行。
+            if code:
+                # 单只票：每轮 1 行、行数很少，直接按时间倒序取前 400 条，
+                # 走 idx_tadv_code_time，不受窗口大小影响。
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE %s "
+                    "ORDER BY created_at DESC, id DESC LIMIT 400"
+                    % (",".join(LOG_ROW_COLS), where), params)
+            else:
+                run_ids = _recent_run_ids(cur, where, params, limit_runs)
+                if not run_ids:
+                    out["n_rows"] = 0
+                    return out
+                # ⚠️ 三个坑叠在一起：
+                #  1) 百分号格式化会把 ANY(%s) 里的 %s 也当成占位符 → run_ids 被
+                #     直接拼进 SQL 变成字面量 ANY([...]) ⇒ 语法错。必须写成 %%s。
+                #  2) psycopg2 的数组参数要包成**元组**传，list 会被当成一串
+                #     占位符参数。
+                #  3) **不带 detail**：整窗带 JSONB 是接口变慢的根因，只给最近一轮补。
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE run_id = ANY(%%s) "
+                    "ORDER BY created_at DESC, id DESC"
+                    % (",".join(LOG_ROW_COLS_NODETAIL),),
+                    (run_ids,))
             rows = cur.fetchall()
+            if not code and rows:
+                latest_detail = _latest_detail(cur, rows)
     except Exception as exc:                  # noqa: BLE001
         out["error"] = str(exc)[:160]
         return out
@@ -2684,6 +3303,12 @@ def read_log(deps: dict, days: int = 3, code: str = "",
         if code and len(out["history"]) < 400:
             out["history"].append(d)
 
+    # 最近一轮的 detail 补回（窗口内其余轮次不带 detail）
+    if latest_detail:
+        for _it in latest_items:
+            _extra = latest_detail.get(_it.get("code"))
+            if isinstance(_extra, dict):
+                _it.update(_extra)
     out["runs"] = list(runs.values())[:limit_runs]
     out["codes"] = sorted(codes.values(),
                           key=lambda x: (-x["total"], x["code"]))

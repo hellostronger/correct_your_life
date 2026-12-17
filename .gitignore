@@ -73,3 +73,17 @@ stock-advisor/_sep_attribution.json
 # 一次性诊断脚本的输出文件（.py 本体入库，输出不入库）
 stock-advisor/*.out
 stock-advisor/*.err
+
+# 2026-12-17：根目录一次性探针/合并脚本与历史合并目录（不入库）
+/_*.py
+/_merge/
+/_merge2/
+/_merge3/
+/_merge4/
+/_pay1215/
+/_sync_1215/
+/_deploy_1215/
+
+# 根目录 trading_mcp.py 是 mcp/trading_mcp.py 的**重复副本**（sha256 完全相同、
+# 无人 import）—— 容器里那份是历史 payload 拷贝留下的，别再当成两份源码。
+/stock-advisor/trading_mcp.py

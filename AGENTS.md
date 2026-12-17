@@ -4,6 +4,200 @@
 
 ---
 
+### 🔧 微信机器人「压根没产出建议」是假的：日志接口挂死 + 机器人据此编结论（2026-12-17，用户「看看这个服务为什么会这样」「微信机器人调用有问题」）
+
+**现象**：用户在微信问「智谱为什么不 t」，机器人回「不是引擎判智谱不做T，是**压根没产出建议**」
+· t_log 连续第四次调不通（8686 ReadTimeout）· 模拟盘 running=false、paper.enabled=false。
+
+**三个真因叠在一起（只有第 3 条才是关键）**：
+
+| # | 事实 | 证据 |
+|---|---|---|
+| 1 | **做T引擎一直在跑、一直在判** | 容器日志 `[t-adv] 判断落库 33 条` 连续；`sa_t_advisory_log` 里智谱 02513 今天 11:09~11:14 连判 6 轮，全是 `action=hold` |
+| 2 | **智谱今天确实判成「不做T」** | `bias=range`（震荡方向），浮盈 +0.26%~+1.32% < **门槛 3.30%**（震荡方向 ×1.0 = 往返成本 0.83% × 4）；`invalidate`=「价格方向明确后再动手」 |
+| 3 | 🔴 **机器人读不到日志，于是编了结论** | `/api/t/log` 一次性拉整窗 + 整窗 `detail` JSONB（1 天 **1.26 万行**、每轮 33 只票落一行、每轮约 1 分钟）⇒ 接口实测**挂死 9 分钟以上** ⇒ MCP 的 20s 超时必然踩爆 ⇒ 机器人只能报「8686 ReadTimeout」 |
+
+**注意**：hold 本来就**不推送**（推送只在「可操作信号集合变化」时触发，`sig` = (code, action) 且 shares_suggest>0）
+⇒ 「微信没消息」≠「引擎没判定」。这是 2026-12-16 以来最容易误判的一点。
+
+**本轮修复（已上线）**：
+
+| 组件 | 改动 |
+|---|---|
+| `t_trading.read_log` | 先 `GROUP BY run_id` 圈定最近 `limit_runs` 轮再取行；**整窗不带 detail**（detail 只给最近一轮补一次）⇒ 1 天窗口从「挂死 9 分钟」降到 **2.3s** |
+| `t_trading.read_status` | 新增：轻量状态读数（最近一轮 33 行 + 指定票最近 12 条），**亚秒** |
+| `sa_t_advisory_log` 索引 | 新增 `idx_tadv_created (created_at DESC, id DESC)`（原来只有 (code, created_at) 和 (run_id)）⇒ 幂等 DDL，随 init_db 建 |
+| `app.py` | 新增 `GET /api/t/status`（引擎在不在跑/最近一轮判了什么/某票最近判定；顺带回显 `t_adv.enabled` 与 `paper.enabled`） |
+| `mcp/trading_mcp.py` | 新增工具 `t_engine_status`（判断引擎死活**优先用它**，别拿 t_log 试）；失败时明确回「读不到状态≠引擎没跑」 |
+| `wx_chat.AGENT_STYLE` | 加硬规则：**工具超时/不可达 ≠ 引擎没跑**，只准说「日志接口超时，查不到」，不许据此断言引擎没产出/不做T |
+
+**12-17 午休部署（已上线）**：
+
+| 项 | 值 |
+|---|---|
+| 镜像 | `stock-advisor:1.0.50-tstatus`（FROM `stock-advisor:1.0.49-early`，**123 层**） |
+| 容器 | `stock-advisor`（healthy，18686→8686 / 8900→8900，config.yaml 挂载在位 ✅） |
+| 回滚容器 | `stock-advisor-old-1217-1133`（= 1.0.49-early） |
+| 基线来源 | **线上容器内文件回灌仓库**（见下条坑），再叠加本次补丁 |
+| 改动文件 | app.py、t_trading.py、wx_chat.py、mcp/trading_mcp.py（4 个文件合成 **1 层**，123/128 层） |
+| 验证 | read_log 2.3s、read_status 0.85s、/api/t/status 1.19s、trading_mcp_test 23/23、selfcheck_test 61/61、deploy_gate_test PASS |
+
+🔴 **坑：仓库比线上旧，部署前必须先回灌**。线上 app.py 有「盘中总资产极值」（intraday_range）、
+线上 t_trading.py 有「提前抛/反T」（t_early）—— 都是 12-17 凌晨/早上的功能，**仓库里没有**。
+拿仓库版直接覆盖线上 = 抹掉今早两个功能。正确做法：`docker cp` 出**线上那 4 个文件**当基线 →
+打补丁 → 写回仓库 → 从仓库构建。本次 diff 核对：仓库相对线上 **+37 / +165 / +7 / +19 行，零删除**（除被替换的旧 SQL）。
+
+🔴 **坑（psycopg2 两连坑）**：`ANY(%s)` 里的 `%s` 会被 `%` 格式化吃掉 ⇒ 必须写 `%%s`；
+数组参数必须**包成元组**传（`(run_ids,)`），直接传 list 会被当成一串占位符。
+
+🔴 **iLink 重启后照样断**：这次 11:33 notifystart ok、11:33:51 还推成功了一条（解禁潮），
+**11:34:37 又断**（prepare failed，自动 notifystart 自愈无效）⇒ 仍需用户在微信里给 bot 发一条任意消息。
+
+⚠️ **磁盘 99%（688M 可用）+ 镜像 123/128 层**：再叠 1~2 次就得 `docker export|import` 压平，
+但压平要先腾出 ~4G 临时空间 ⇒ 先清 docker（可回收 2.7G 镜像）再压平。
+
+
+
+### 🔇 容器漏挂 config.yaml ⇒ 全系统静默用 12-08 旧配置（2026-12-16，用户「做t引擎没有推送信息」）
+
+**现象**：用户问「做T引擎为什么没推送」。实测：引擎**一直在跑**（09:31 起每 ~33 秒一轮，落库 3267 条），
+信号也有（01888/06082 硬止损、002029 趋势减仓、300058 高抛），但微信**一条没收到**。
+
+**三个独立故障叠在一起**（缺一个都还会出事，所以要一起记）：
+
+| # | 故障 | 证据 |
+|---|---|---|
+| 1 | **微信出站会话反复断**（iLink `ret=-2 prepare failed`） | 09:16–09:47 全灭 → 开盘 4 条做T建议全丢；09:52 恢复 → 09:59/10:04/10:06/10:08 四条**送达**；10:39 又断、10:50 再恢复。程序化 `notifystart` 自愈**无效**（ret=0 但仍 prepare failed）→ 只能在微信里给 bot 发一条任意消息 |
+| 2 | **容器漏挂 config.yaml** → 应用读**镜像层里 12-08 的旧配置** | `docker inspect` 的 Mounts 只剩 `data/` 与 `/opt/.env`；容器内 `/opt/stock-advisor/config.yaml` 是 12-08 21:34 的 8610B 旧文件，宿主真源 `/opt/stock-advisor-data/config.yaml`（9561B, 12-15 01:32）**根本没进容器** |
+| 3 | **旧配置里的 LLM 档位已下线** → 模拟盘整轮全崩 | 旧配置 `llm.tiers.fast/standard/deep` 还是 `nvidia/nemotron-3-ultra-550b-a55b` ⇒ `paper_trading._llm_call(task="deep")` 每只票 400 `unknown model` ⇒ 每轮 **522 秒**、判断 0 成交 0 观望 |
+
+**故障 2 的连锁伤害（比推送丢失更贵）**：
+- 用户 12-10 起在对话里改过的配置（告警天数、宏观同步、LLM 档位…）**全部没生效**——写进宿主文件了，
+  但容器读的是另一份。
+- 页面、日志、**自检**都看不出来（自检读的也是容器内那份旧配置）。**纯静默失效。**
+- 为什么门禁没拦住：门禁的职责是「原样复刻旧容器参数」，而**旧容器本身就没这个挂载** ⇒
+  缺陷被忠实复刻，复制得越准，错得越彻底。
+
+**修法**：
+1. **线上不重启修复**（已做）：`docker cp /opt/stock-advisor-data/config.yaml stock-advisor:/opt/stock-advisor/config.yaml`
+   （sha256 逐字节一致 = `2e89c51d…`）。模块都是**每轮现读**配置（`llm_advisor.load_llm_conf()` 等），
+   改完立即生效，**不用重启容器**（重启会再次断掉 iLink 出站会话）。
+2. **永久修复**：重建容器必须带 `-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`。
+3. **门禁已加固**（仓库 `deploy_gate.py`，未上线）：`REQUIRED_MOUNTS` 自动补齐缺失挂载；
+   上线后比 sha256（宿主 vs 容器内），不一致判 **blocker → 回滚**。
+
+**12-16 午休部署（已上线）**：
+
+| 项 | 值 |
+|---|---|
+| 镜像 | `stock-advisor:1.0.34`（FROM `stock-advisor:1.0.33-tfix`，**120 层**） |
+| 容器 | `stock-advisor`（healthy，端口 18686→8686 / 8900→8900） |
+| 回滚容器 | `stock-advisor-old-1216`（= 1.0.33-tfix）、`stock-advisor-old-1215`（= 1.0.25） |
+| 基线来源 | 仓库 `D:\correct_your_life\stock-advisor`（先 scp 到宿主 `/opt/build/stock-advisor/`，逐个 sha256 核对后再构建） |
+| COPY 清单 | app.py、t_trading.py、paper_trading.py、wx_chat.py、config_schema.py、notifier.py、**selfcheck.py**、**risk_rules.py**、**chip_distribution.py**、**stock_picker.py**、**hk_sector.py**、**trade_reason.py**、mcp/trading_mcp.py |
+| 门禁结果 | 5 ok / 2 warn / 1 fail / 0 blocker → 不回滚；配置挂载校验 sha256 一致 ✅ |
+
+**部署前补的仓库硬伤（缺了必挂）**：
+- `trade_reason.py` 只在 `_pay1215\` 里、仓库没有 → 仓库 app.py:88 裸 import 它 ⇒ **容器起不来**。已归位。
+- `mcp/trading_mcp.py`：宿主构建目录那份（1162 行，含 trade_distill/trade_lessons/trade_reason_list/trade_set_reason）
+  是仓库那份（991 行）的**超集** ⇒ 按「线上先回灌仓库」规则取的宿主版。
+- `init_db` 里 `ddl += earnings_sync.DDL` 在合并时被丢掉（线上有、仓库无）⇒ 新建库不再建财报三张表。已补回。
+
+**坑**：
+1. 🔴 **overlay2 层数上限 128**：基线 1.0.33-tfix 已 **118 层**，一个文件一条 COPY 时 13 个文件就
+   撞上限，构建报 `max depth exceeded`。⇒ 门禁已改成**按目标目录合并 COPY**（13 个文件 → 2 层，
+   共 120 层），并加了层数护栏（>124 报警，提示要压平镜像）。再叠几次就得 `docker export|import` 压平。
+2. 🔴 **自检的「数据服务不可达」是误报**：selfcheck 默认探 `http://127.0.0.1:8080/health`，那是**宿主回环**，
+   容器内根本不通（数据服务 sa-data-service 是另一个容器，端口发布在宿主 8080）。真实地址在
+   `config.yaml` 的 `sector.data_service_url`（http://101.43.25.101:8080，容器内实测 200）。
+   已在 selfcheck.py 改成「优先按配置走」—— 不修的话每次部署都会挂一个假 action。
+3. 🔴 **模拟盘已按用户要求停用**（2026-12-16 用户「模拟盘不再启动了，只跑实盘，token 资源不足」）：
+   `paper.enabled=false` ⇒ 整轮跳过决策 **和收盘结算/复盘**（历史数据仍在库里，随时可开回来）。
+   实盘做T线程**不受影响**（它只读 paper 段的阈值参数，开关在顶层 `t_adv.enabled`）。
+4. ⚠️ **仓库≠线上仍剩 60 个模块**（镜像旧版）：本次只对齐了 13 个关键文件；已实测新 app.py 用到的
+   属性在旧模块里**全部存在**（0 缺失），但下次改 app.py 要留意这个坑。
+
+**坑**：
+1. 🔴 **每次重建容器都要 `docker inspect` 核对 Mounts**，不能只看 `-p` 端口。12-10 那次挂对了、
+   12-15 15:05 的 1.0.33-tfix 重建把它丢了 —— 端口照抄得对，配置挂载却没人看。
+2. 🔴 `CONFIG_FILE = BASE_DIR/"config.yaml"`（app/llm_advisor/notifier/wx_chat/model_watch/news_fetcher/web_chat
+   全都是）⇒ 容器内**只有一个** config.yaml 生效。宿主的 `data/config.yaml` 不会被自动读到。
+3. 🔴 **iLink 会话断了就是断了**，程序化恢复（notifystart / notifystop+notifystart）实测**无效**；
+   官方要求用户在微信里给 bot 发一条任意消息。今天它 09:52 自己好了（用户发过消息）、10:39 又断、
+   10:50 又好 ⇒ 断线是**周期性的**，任何"重启即恢复"的想法都不成立。
+4. 🔴 **微信对话里 bot 说"我不能主动盯盘或自动推送做T信号"是它自己瞎编的**（nanobot agent 的自由发挥，
+   sa_wx_chat id=310，09:58）。它**没有查系统状态的工具**。真实情况是引擎在跑、信号在推。
+   ⇒ 给 nanobot 补一个「查做T引擎状态/最新信号」的 MCP 工具（stock-advisor/mcp/ 下），否则它会继续瞎说。
+
+### 🚫 禁止直接改部署环境：代码必须先入仓库（2026-12-15 用户明确要求）
+
+**硬规则**：101 的 `/opt/build/`、容器内的 `/opt/stock-advisor/`、`/opt/stock-advisor-data/`
+都**不是代码仓库**。任何代码改动（.py / static / config_schema 等）**一律先落到本仓库
+`D:\correct_your_life\stock-advisor`，再从仓库构建镜像部署**。
+
+为什么（2026-12-15 实测，代价是用户亏钱）：
+- 凌晨那批「筹码/风险规则」直接改在 101 的 `/opt/build/stock-advisor/`，**没回仓库** →
+  仓库里根本没有 risk_rules.py / chip_distribution.py，仓库 app.py 也比线上旧 27 处线上增强
+  （trade_evidence / demands / t_fly 等）。仓库与线上从此对不上。
+- 部署时只能拿容器版 app.py 打补丁（拿仓库版会抹掉线上增强），于是「仓库」永远不是真源，
+  下一个会话接手既不知道线上真实长什么样，也无法从仓库复现部署。
+- 更贵的代价是**半补丁**：只更新 app.py、没同步 t_trading.py → 做T引擎每轮 TypeError，
+  静默死了一上午（异常只 print 到 stdout）。
+
+**因此**：
+1. **禁止**在 101 上直接编辑/新建 .py。101 上只允许出现**部署产物**：镜像、容器、
+   bind mount 的 data/ 与 config.yaml。
+2. **仓库与线上必须同源**：线上有新功能 → 先回灌仓库（docker cp 收回），再改仓库，
+   再从仓库构建部署。禁止「在服务器上改完直接上线」。
+3. **每次部署后必须跑自检 + 门禁**（`selfcheck.py` / `deploy_gate.py`）：跨模块签名、
+   守护线程、做T引擎新鲜度、模拟盘周期、推送通道、依赖、磁盘、关键配置。
+   **有 blocker 立即回滚**，只有「需用户操作」类（如微信会话断了）才放行并提示。
+4. **收尾**：部署完把镜像 tag、容器名、回滚容器名、基线来源写进 AGENTS.md；
+   下一次部署前先确认「仓库 = 线上」再动手。
+
+### 🚨 做T引擎全天没跑 + 微信推送全灭（2026-12-15，用户「为什么101今天做t引擎没生效、智谱没提醒，害我亏大钱」）
+
+三个根因叠在一起（**缺一个都不会出事**，所以要一起记）：
+
+1. **半补丁部署**：凌晨 01:20~01:41 连续重建 8 个镜像（1.0.26~1.0.32），最后上线 1.0.32 ——
+   只更新了 app.py（调 `t_trading.advisory(..., risk=, risk_ctx=)`），**t_trading.py 没同步**
+   （旧版没这两个参数）→ 每轮 `TypeError` → `_t_advisory_loop` 的 except 只 `print` 到
+   stdout → **上午两个交易时段零判定零提醒**。
+   证据：`sa_t_advisory_log` 12-15 第一条是 14:24（容器换回 1.0.25 之后）；
+   12-14 是 09:34~15:21 正常跑全天。
+2. **iLink 出站会话断了**：容器一重启，iLink 侧认为客户端离线，出站
+   `sendmessage ret=-2 prepare failed`。程序化恢复（notifystart / notifystop+notifystart）
+   **实测无效**，官方要求用户在微信里给 bot 发一条任意消息。
+   ⇒ **每次换容器/重启后都要让用户发一条**，否则提醒全部静默丢失。
+3. **模拟盘每轮全崩**：app.py 传 `check_stop_loss(..., anchor_code=)`，而
+   `paper_trading.check_stop_loss` 没有这个参数 → 今天 10:00~14:30 共 9 轮盘中周期
+   全部 TypeError（`sa_paper_cycles.error` 里就是这句话）。
+
+| 修复 | 位置 |
+|---|---|
+| `check_stop_loss` 补 `anchor_code`（锚定股豁免严格止损，且入 skipped 记账，不静默） | `paper_trading.py` |
+| 做T引擎异常 → **立刻推微信**（同一错误 30 分钟内只推一次） | `app.py` `_t_advisory_loop` |
+| 看门狗：交易时段内 20 分钟没有成功判定 → 推「做T引擎未运行」 | `app.py` `_t_adv_watchdog` |
+| 启动自检：AST 扫 app.py 里对 paper_trading/t_trading 的跨模块调用，比对实际签名，不一致就启动推 loud 告警 | `app.py` `_selfcheck_engine_contracts` |
+
+**部署**：叠层 `stock-advisor:1.0.33-tfix`（FROM 1.0.25 + app.py + paper_trading.py），
+旧容器保留为 `stock-advisor-old-1215` 可回滚。基线必须用**容器里的 app.py**
+（比仓库版多 27 处线上增强：trade_evidence / demands / t_fly 等），**别拿仓库版覆盖**。
+
+**坑**：
+1. 🔴 凌晨那批筹码/风险规则改的是 101 的 `/opt/build/stock-advisor/`，**没回仓库** ——
+   仓库里没有 risk_rules.py / chip_distribution.py，仓库 app.py 也比线上旧 ⇒ 部署基线以容器为准。
+2. 🔴 `sa_t_advisory_log` 是「做T引擎有没有真跑过」的**唯一硬证据**（落库即跑过）；
+   `docker logs` 会随换容器清空，DB 不会。
+3. 🔴 智谱今天（12-15）开盘 443.4 → 最高 **486.0** → 收 438.4（-3.22%）；高抛触发价 =
+   成本 455.2×(1+0.45%) = 457.25，**10:08~14:37 连续 125 分钟在触发价之上** ——
+   引擎没跑 + 推送全灭 ⇒ 整整一个上午的高抛窗口全丢。
+4. 🔴 做T引擎的报价源（tx_trend）与腾讯分时序列有几分钟的偏差（14:24 引擎记 453.4、
+   腾讯同刻 ≥457.4），差一点点就够不到门槛 —— 以后判定门槛要留缓冲。
+
+**待办（需要用户）**：在微信里给 bot 发一条任意消息 → 恢复出站会话（程序化恢复无效）。
+
+
 ### 🏆 财报跟踪加常备龙头清单（2026-12-14，用户「龙头企业财报日期也要记录」）
 
 原跟踪范围只有「持仓 + 持仓所属板块龙头（每板块 1 家）」，**ORCL（12/14 盘后）、美光 MU（12/17 盘后）**

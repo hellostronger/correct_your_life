@@ -800,3 +800,20 @@ web_chat:
 # 用于「101 常驻主力 + 本机调试」双跑场景，避免重复推送与落库互踩。
 instance:
   role: primary
+
+# 实盘风控硬规则（2026-12-13）。规则本体在 risk_rules.py，闸门接在实盘做T建议上。
+# **默认开启**：enabled: true 时 R1/R2/R3/R6 会把命中的建议降级成「不做」，
+# 并在理由里写明是哪条规则拦的（只拦建议、绝不自动下单）。
+risk:
+  enabled: true
+  max_position_pct: 15.0
+  max_theme_pct: 30.0
+  no_add_dd_pct: 15.0
+  crash_day_pct: -5.0
+  stale_review_days: 30
+  max_trades_per_month: 8
+  min_keep_pct: 20.0
+
+# 上线自检（2026-12-15）
+selfcheck:
+  interval_minutes: 30

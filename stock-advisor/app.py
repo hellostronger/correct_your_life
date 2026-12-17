@@ -81,6 +81,15 @@ import notify_events
 import project_api
 import skill_api
 import trade_snapshot
+import trade_evidence
+
+import demands
+import trade_amend
+import trade_reason
+import risk_rules
+import stock_picker
+import hk_sector
+import selfcheck
 import broker_cash
 import holding_metrics
 import account_anchors
@@ -88,6 +97,7 @@ import advice_followup
 import daily_assets
 import daily_pnl
 import intraday_assets
+import intraday_range
 import pnl_attribution
 import liquidation_sim
 import watch_fluct
@@ -316,6 +326,9 @@ def init_db():
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_triggered_at TIMESTAMPTZ;
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_peak_price NUMERIC(12,4);
     ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS strategy_ladder_step INTEGER NOT NULL DEFAULT 0;
+    -- 2026-12-13 需求 id 8「交易记录挂截图存证」：表里**只存文件名**，
+    -- 文件本体在 data/trade_evidence/（见 trade_evidence.py）。
+    ALTER TABLE sa_trades ADD COLUMN IF NOT EXISTS img_name VARCHAR(160) NOT NULL DEFAULT '';
     DROP INDEX IF EXISTS idx_sa_strategies_code;
     CREATE INDEX IF NOT EXISTS idx_sa_news_code_time ON sa_news (code, publish_time DESC);
     CREATE INDEX IF NOT EXISTS idx_sa_news_rel_code ON sa_news_related (code);
@@ -551,7 +564,7 @@ def init_db():
         ON sa_paper_strategy_exits (code, exit_date DESC);
     CREATE INDEX IF NOT EXISTS idx_sa_paper_se_bind
         ON sa_paper_strategy_exits (binding_id, exit_date DESC);
-    -- 财经日历手动事件（自定义特殊事件；FOMC/中·美 CPI 等已由 econ_calendar 自动生成）
+    -- 财经日历手动事件（FOMC/CPI 等非规则日期；规则事件由 econ_calendar 本地生成）
     CREATE TABLE IF NOT EXISTS sa_calendar_events (
         id          BIGSERIAL PRIMARY KEY,
         event_date  DATE NOT NULL,
@@ -762,6 +775,20 @@ def init_db():
         ddl += daily_pnl.DDL
     except Exception as exc:
         print(f"[init_db] 盈亏日历 DDL 跳过: {exc}", flush=True)
+    # 人工交易理由 + 理由蒸馏（2026-12-15）：sa_trades 加 reason 列、新建 sa_trade_lessons。
+    # ⚠️ 改 schema 需用户授权：本次已获用户明确同意（他要「每条交易记录加一条人工交易理由」）。
+    try:
+        ddl += trade_reason.DDL
+    except Exception as exc:
+        print(f"[init_db] 交易理由 DDL 跳过: {exc}", flush=True)
+    # 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
+    # sa_earnings_events(每条排期) + sa_earnings_map(板块映射) +
+    # sa_earnings_state(单行元信息)；earnings_sync.py 自带 DDL（幂等）。
+    # ⚠️ 2026-12-16 补回：12-15 合并到仓库时这段被丢掉 ⇒ 新建库不再建这三张表。
+    try:
+        ddl += earnings_sync.DDL
+    except Exception as exc:
+        print(f"[init_db] 财报排期落库 DDL 跳过: {exc}", flush=True)
     # 分钟级蜡烛K线（2026-11-23 用户裁决「必须经 101 取数、获取过的落库」）：
     # sa_kline_minute，kline_candle.py 自带 DDL（幂等）；新浪源经 101，
     # 历史日期库命中即回、当天重拉覆盖。
@@ -769,19 +796,24 @@ def init_db():
         ddl += kline_candle.DDL
     except Exception as exc:
         print(f"[init_db] 分钟K线 DDL 跳过: {exc}", flush=True)
+    # 每日总资产的盘中极值（2026-12-17 用户「每日总资产（折人民币）加上一个盘中最高最低」）：
+    # sa_intraday_range，逐日盘中最高/最低总资产；intraday_range.py 自带 DDL（幂等）。
+    # 只新增一张表，不动任何已有表/列。
+    try:
+        ddl += intraday_range.DDL
+    except Exception as exc:
+        print(f"[init_db] 盘中极值 DDL 跳过: {exc}", flush=True)
+    # 需求池（2026-12-10 用户需求「新增一张需求表，nanobot 记录对项目的不满，    # 人回家后拉取迭代」）：sa_demands；demands.py 自带 DDL（幂等）。
+    try:
+        ddl += demands.DDL
+    except Exception as exc:
+        print(f"[init_db] 需求池 DDL 跳过: {exc}", flush=True)
     # 实盘快照落库（2026-11-23 用户裁决「所有快照都落库」）：sa_trade_snapshots，
     # 一基准日一行 + payload JSONB；trade_snapshot.py 自带 DDL（幂等）。
     try:
         ddl += trade_snapshot.DDL
     except Exception as exc:
         print(f"[init_db] 快照落库 DDL 跳过: {exc}", flush=True)
-    # 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
-    # sa_earnings_events(每条排期) + sa_earnings_map(板块映射) +
-    # sa_earnings_state(单行元信息)；earnings_sync.py 自带 DDL（幂等）。
-    try:
-        ddl += earnings_sync.DDL
-    except Exception as exc:
-        print(f"[init_db] 财报排期落库 DDL 跳过: {exc}", flush=True)
     # 侧车落库（2026-11-30 用户要求「资金流水/持仓锚点/锚定配置落 101 数据库」）：
     # sa_account_anchors(单行) + sa_broker_cash_flows(每笔) +
     # sa_watch_anchor_targets/bindings；各模块自带 DDL（幂等）。
@@ -792,6 +824,13 @@ def init_db():
             ddl += _mod.DDL
         except Exception as exc:
             print(f"[init_db] {_mod_name}落库 DDL 跳过: {exc}", flush=True)
+    # 上线自检台账（2026-12-15）：sa_selfcheck_runs，selfcheck.py 自带 DDL（幂等）。
+    # 落库的意义：自检结果有历史可查 —— 部署门禁只是「上线那一刻有没有 blocker」，
+    # 而「今天上午那次做T引擎到底跑没跑」要看这张表的逐条记录。
+    try:
+        ddl += selfcheck.DDL
+    except Exception as exc:
+        print(f"[init_db] 自检 DDL 跳过: {exc}", flush=True)
     last_exc: Exception | None = None
     _conn_fail = 0  # 连接级失败计数（跨语句累计；连接级熔断判定见下方循环）
     # 旧版 sa_strategies 是「按股票建行」的，列结构与现在完全不同，
@@ -1549,6 +1588,77 @@ def list_watchlist(with_quotes: bool = True):
     return items
 
 
+# ---------------- 需求池（2026-12-10）：nanobot 记录不满，人回家后拉取迭代 ----------------
+# sa_demands：一条需求一行。写入走 demands.submit()（走 DB，失败回退文件后端），
+# 状态流转走 set_status()。查询只读，不过滤时按严重度 + 时间倒序。
+class DemandIn(BaseModel):
+    title: str = Field(min_length=1, max_length=255,
+                        description="一句话说清不满是什么（必填）")
+    detail: str = Field(default="", max_length=20000,
+                         description="补充说明：哪里别扭、当时在做什么、影响了什么")
+    severity: str = Field(default="minor",
+                          description="blocker=功能不可用 / major=明显影响 / minor=体验类")
+    category: str = Field(default="general", max_length=32,
+                          description="分类，如 api / ui / perf / bug / workflow")
+    module: str = Field(default="", max_length=64,
+                        description="涉及模块，如 trading_mcp / app.py / nanobot")
+    source: str = Field(default="agent", description="agent=nanobot 自述 / human=人手写")
+
+
+class DemandStatusIn(BaseModel):
+    id: int
+    status: str = Field(description="open / planned / fixed / rejected")
+    resolution: str = Field(default="", max_length=20000,
+                            description="处理结论：怎么改的，或为什么否决")
+
+
+@app.post("/api/demands")
+def submit_demand(body: DemandIn):
+    """记一条需求（agent 提不满 / 人手写）。返回落库后的记录。"""
+    try:
+        item = demands.submit(
+            title=body.title, detail=body.detail, severity=body.severity,
+            category=body.category, module=body.module, source=body.source)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item.get("created_at") is not None and hasattr(item["created_at"], "isoformat"):
+        item["created_at"] = item["created_at"].isoformat(timespec="seconds")
+    return {"ok": True, "demand": item}
+
+
+@app.get("/api/demands")
+def list_demands(status: str = "", severity: str = "", limit: int = 50):
+    """拉需求列表。status/severity 留空 = 不过滤；默认按严重度 + 时间倒序。"""
+    items = demands.list_demands(status=status, severity=severity, limit=limit)
+    for i in items:
+        for k in ("created_at", "updated_at"):
+            v = i.get(k)
+            if v is not None and hasattr(v, "isoformat"):
+                i[k] = v.isoformat(timespec="seconds")
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/demands/summary")
+def demands_summary():
+    """需求池概况：按状态 / 严重度统计。"""
+    return {"ok": True, **demands.summary()}
+
+
+@app.patch("/api/demands/status")
+def set_demand_status(body: DemandStatusIn):
+    """更新需求状态与处理结论（迭代后回填）。"""
+    try:
+        item = demands.set_status(body.id, body.status, body.resolution)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if item is None:
+        raise HTTPException(404, f"需求 {body.id} 不存在")
+    for k in ("created_at", "updated_at"):
+        v = item.get(k)
+        if v is not None and hasattr(v, "isoformat"):
+            item[k] = v.isoformat(timespec="seconds")
+    return {"ok": True, "demand": item}
+
 @app.post("/api/watchlist")
 def add_watchlist(stock: StockIn):
     code = _normalize_code(stock.code)
@@ -1774,6 +1884,8 @@ class TradeIn(BaseModel):
     trade_date: str = Field(default="", description="交易时间 YYYY-MM-DD [HH:MM:SS]，空=现在")
     note: str = Field(default="", max_length=255)
     strategy_id: int | None = Field(default=None, description="关联止盈策略 id（可空）")
+    img_name: str = Field(default="", max_length=160,
+                        description="截图存证文件名（data/trade_evidence/ 下，可空）")
 
 
 def calc_position(trades: list[dict]) -> dict:
@@ -1809,8 +1921,12 @@ def calc_position(trades: list[dict]) -> dict:
 
 def _query_trades(code: str | None = None, start: str | None = None,
                   end: str | None = None) -> list[dict]:
+    # 2026-12-15：带出人工交易理由（trade_reason.DDL 在 init_db 里加的列，
+    # 启动时 ALTER ... IF NOT EXISTS 建好；这里直接 SELECT 即可）。
     sql = ("SELECT t.id, t.code, t.trade_date, t.side, t.shares, t.price, t.note, "
+           "t.reason, "
            "t.created_at, t.strategy_id, t.strategy_triggered_at, t.strategy_peak_price, "
+           "t.img_name, "
            "t.strategy_ladder_step, "
            "s.name AS strategy_name, s.kind AS strategy_kind, "
            "s.target_pct AS strategy_target_pct, s.drawdown_pct AS strategy_drawdown_pct, "
@@ -1850,6 +1966,9 @@ def _query_trades(code: str | None = None, start: str | None = None,
                 r[k] = float(r[k])
         cfg = r.get("strategy_config")
         r["strategy_config"] = cfg if isinstance(cfg, dict) else (json.loads(cfg or "{}") if cfg else {})
+        # 2026-12-13 截图存证：表里只存文件名，这里补一个可直接用的 URL。
+        r["img_name"] = r.get("img_name") or ""
+        r["img_url"] = (f"/api/trades/evidence/{r['img_name']}" if r["img_name"] else "")
     return rows
 
 
@@ -2121,7 +2240,172 @@ def list_holdings():
     for r in rows:
         r["position_strategies"] = by_code.get(r["code"], [])
         r["advice"] = advice_by_code.get(r["code"])
+    # 风控硬规则体检（2026-12-13）：逐票集中度 / 主题 / 亏损超期标记。
+    # 纯附加字段，算不出来就整段跳过 —— **绝不让体检失败阻塞持仓页**。
+    rk = _risk_conf()
+    if rk.get("enabled", True):
+        try:
+            pa = risk_rules.position_audit(rows, _risk_total_cny(rows), rk)
+            wmap = {x["code"]: x for x in pa["rows"]}
+            smap = {s["code"]: s for s in risk_rules.stale_losses(rows, rk)}
+            # 阈值一起下发：前端徽标的 tooltip 得说清「超的是哪条线」，
+            # 不能让前端自己硬编一个数（配置改了文案就撒谎了）。
+            lim_pos = pa.get("max_position_pct")
+            lim_stale = int(rk.get("stale_review_days") or 30)
+            for r in rows:
+                x = wmap.get(r["code"]) or {}
+                r["risk"] = {"weight_pct": x.get("weight_pct"),
+                             "theme": x.get("theme"),
+                             "over_limit": bool(x.get("over_limit")),
+                             "max_position_pct": lim_pos,
+                             "stale_limit_days": lim_stale,
+                             "stale": smap.get(r["code"])}
+        except Exception as exc:           # noqa: BLE001
+            print("[holdings] 风控体检失败: %s" % str(exc)[:120])
     return rows
+
+
+def _risk_gate_evidence(days: int = 7) -> dict:
+    """近 N 天闸门**实际命中**的证据（从 sa_t_advisory_log 数真实命中）。
+
+    为什么要有这个：页面光写「R1/R2/R3/R6 已接进闸门」是**声称**。
+    这里从做T判断日志里读真实命中：detail JSONB 里带 risk_hits 的行，
+    按规则分条计数，并留几条样例（哪只票、因为什么被拦/被改）。
+    表不存在/查不到 -> 返回空结构，**绝不假装有数据**。
+
+    命中分两类，不能混着说：
+      blocked  = 动作真被拦（action→hold，不做）；
+      adjusted = 只是干预（取消大跌加仓 / 减仓夹股），动作本身还在。
+    """
+    out: dict = {"days": int(days or 7), "total": 0, "blocked": 0, "adjusted": 0,
+                 "overridden": 0, "enforced": 0,
+                 "by_rule": {}, "by_rule_codes": {}, "samples": [],
+                 "available": False}
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            # ⚠️ LIKE 里的 '%' 必须**用占位符传**，不能写进 SQL 字符串：
+            # psycopg2 传参时会按 %-格式解析 SQL 里的 '%r'，直接抛
+            # IndexError('tuple index out of range') -> 整段证据静默查不到
+            # （真机就是这么翻车的：gates 永远 available=false）。
+            cur.execute("""SELECT code, name, action, created_at, detail
+                            FROM sa_t_advisory_log
+                            WHERE created_at > now() - (%s || ' days')::interval
+                              AND detail::text LIKE %s
+                            ORDER BY created_at DESC LIMIT 200""",
+                        (str(int(days or 7)), "%risk_hits%"))
+            rows = cur.fetchall()
+    except Exception as exc:               # noqa: BLE001
+        print("[risk] 读闸门命中日志失败: %s" % str(exc)[:120])
+        return out
+    out["available"] = True
+    rule_codes: dict = {}
+    all_hits = []
+    for code, name, action, created_at, detail in rows:
+        hits = []
+        try:
+            det = detail if isinstance(detail, dict) else json.loads(detail or "{}")
+        except (TypeError, ValueError):
+            det = {}
+        for h in (det.get("risk_hits") or []):
+            if isinstance(h, dict) and h.get("rule"):
+                hits.append(h)
+        if not hits:
+            continue
+        ts = created_at.timestamp() if hasattr(created_at, "timestamp") else 0.0
+        ctime = (created_at.isoformat(timespec="seconds")
+                 if hasattr(created_at, "isoformat") else str(created_at or ""))
+        for h in hits:
+            rule = str(h.get("rule"))
+            out["by_rule"][rule] = out["by_rule"].get(rule, 0) + 1
+            rule_codes.setdefault(rule, set()).add(code)
+            # agent 仲裁（2026-12-13）：命中后交给 agent 裁决，
+            # 被放行的**根本没有生效** —— 必须单独计数，否则
+            # 「命中 N 次」会被读成「拦了 N 次」。
+            # 口径（2026-12-13 修正）：拦截 / 干预 / agent 放行 **三者互斥**，
+            # 三项相加正好等于命中总数。放行的那条**没有生效**，
+            # 再顺手算进「干预」会让三项之和 > 命中数，页面自己就自相矛盾。
+            _arb = h.get("arbitration") or {}
+            _ovr = str(_arb.get("decision") or "") == "override"
+            if _ovr:
+                out["overridden"] += 1
+            elif h.get("block"):
+                out["blocked"] += 1
+            else:
+                out["adjusted"] += 1
+            all_hits.append({
+                "code": code, "name": name, "action": action, "rule": rule,
+                "blocked": bool(h.get("block")),
+                "overridden": _ovr,
+                "arb_reason": str(_arb.get("reason") or "")[:200],
+                "why": str(h.get("why") or "").replace("**", "")[:200],
+                "created_at": ctime, "_ts": ts,
+            })
+    out["total"] = len(all_hits)
+    # 真正生效（没被 agent 放行）的命中次数
+    out["enforced"] = out["total"] - out["overridden"]    # 每条规则命中了几**只不同的票**（同一天多轮跑会重复命中同一只，
+    # 只报次数会显得比实际影响面大）
+    out["by_rule_codes"] = {k: len(v) for k, v in rule_codes.items()}
+    # 样例：**先给真拦下来的**（最要紧），其余按时间倒序；
+    # 文字用命中自己的解释（detail.risk_hits[].why），
+    # 不用建议列的 why —— 后者说的是「为什么不做 T」，跟这条规则没关系。
+    # 排序：先给**真正拦下来的**，再给干预，最后才是被 agent 放行的
+    #（放行的根本没生效，排最前面会让人以为「这条被拦了」）。
+    all_hits.sort(key=lambda x: (
+        2 if x.get("overridden") else (0 if x["blocked"] else 1), -x["_ts"]))
+    # 样例条数有限（页面只显示前几条），但被 agent 放行的**必须露脸**：
+    # 排序把放行排在最后，命中一多（>5 条）它就挤不进样例 —— 页面只剩
+    # 「agent 放行 N 次」却没有任何理由，等于让人自己猜为什么放行。
+    _top = [h for h in all_hits if not h.get("overridden")][:5]
+    _ovr = [h for h in all_hits if h.get("overridden")][:3]
+    for h in _top + _ovr:
+        out["samples"].append({"code": h["code"], "name": h["name"],
+                               "action": h["action"], "rules": [h["rule"]],
+                               "blocked": h["blocked"],
+                               "overridden": h.get("overridden", False),
+                               "arb_reason": h.get("arb_reason", ""),
+                               "why": h["why"],
+                               "created_at": h["created_at"]})
+    return out
+
+
+@app.get("/api/risk/audit")
+def risk_audit(days: int = 7):
+    """实盘风控体检（2026-12-13）：集中度 / 主题敞口 / 亏损超期 / 当月交易笔数。
+
+    规则本体 risk_rules.py，配置 config.yaml 顶层 `risk:` 段。
+    **只读**：不写任何表、不下单。R1/R2/R3/R6 已接进做T建议闸门（命中即拦截
+    或夹股），R4/R5 只在这里提示。
+    """
+    rk = _risk_conf()
+    if not rk.get("enabled", True):
+        return {"enabled": False, "note": "风控硬规则已关闭（config.yaml 顶层 risk.enabled）"}
+    try:
+        rows = _holdings_with_pnl(_derive_holdings())
+    except Exception as exc:               # noqa: BLE001
+        return {"enabled": True, "error": "取持仓失败：%s" % str(exc)[:120]}
+    ctx = _risk_ctx()
+    month = ctx.get("month") or datetime.now().strftime("%Y-%m")
+    trades = []
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT trade_date, side, shares, price FROM sa_trades
+                            WHERE to_char(trade_date, 'YYYY-MM') = %s
+                            ORDER BY trade_date""", (month,))
+            trades = [{"trade_date": r[0], "side": r[1], "shares": r[2],
+                       "price": r[3]} for r in cur.fetchall()]
+    except Exception as exc:               # noqa: BLE001
+        print("[risk] 读当月流水失败: %s" % str(exc)[:100])
+    out = risk_rules.audit(rows, trades, rk, month=month,
+                           total_cny=_risk_total_cny(rows))
+    # 闸门**实际拦过什么**：从做T判断日志里数真实命中（detail 带 risk_hits）。
+    # 页面光说「已接进闸门」是声称，这里给能查到的证据 —— 拦了哪条规则、
+    # 拦了几次、拦的是哪只票。日志表不存在/查不到就留空，绝不假装有数据。
+    out["gates"] = _risk_gate_evidence(days=max(1, min(int(days), 30)))
+    out["config"] = rk
+    out["fx_hkd"] = ctx.get("fx_hkd")
+    out["note"] = ("只读体检，不会下单；R1/R2/R3/R6 已接进做T建议闸门"
+                   "（命中即拦截或夹股），R4/R5 只提示")
+    return out
 
 
 @app.get("/api/advice-followup")
@@ -2363,6 +2647,12 @@ def _intraday_minute_prices(codes: list[str], date: str, today: str,
             finally:
                 conn.close()
             if not res.get("ok"):
+                # 回退：腾讯 5 日 1 分钟分时（2026-12-17）。
+                # 老问题：历史港股分钟K 在 101 取不到（东财被封）→ 港股整只被剔除
+                # → 曲线只剩 24% 仓位，「较昨收」直接是垃圾数字（12-16 实测 -409,605）。
+                tx = _tx_day_minute(code).get(date) if not is_today else []
+                if tx:
+                    return code, tx
                 return code, []
             return code, [(str(b.get("t") or ""), float(b.get("c") or 0))
                           for b in (res.get("bars") or [])]
@@ -2379,6 +2669,360 @@ def _intraday_minute_prices(codes: list[str], date: str, today: str,
             except Exception:                         # noqa: BLE001
                 out[code] = []
     return out
+
+
+# ---- 每日总资产的盘中最高/最低（2026-12-17）----
+# 逐日「当日总资产曲线」的极值：日级曲线每天只有一个收盘点，看不出盘中到过多高、
+# 砸到多低（12-15 就是典型：收盘 -14,393，盘中一度是红的）。
+# 口径与 /api/intraday-assets 同一套重演（intraday_range.build_day 直接复用
+# intraday_assets.build_intraday），差别只在「取哪几天、落不落库」。
+# ⚠️ 价格只读库里的 5 分钟K（sa_kline_minute），**不联网**：
+#    历史港股分钟K 在 101 拿不到（东财出口被封）→ 缺价票被剔除 → 极值不可信
+#    → price_complete=false，接口按「不完整」返回，前端不显示数字。
+#    补数：本机跑 scripts/backfill_minute_kline.py --month YYYY-MM（东财本机可达）。
+
+
+def _range_db_minute_prices(conn, codes, date: str) -> dict:
+    """库里某日 5 分钟K（不联网）：{code: [(hhmm, close)]}。"""
+    if not codes or conn is None:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT code, bar_time::text, close::float8 FROM sa_kline_minute"
+                " WHERE klt = 5 AND bar_time::date = %s::date AND code = ANY(%s)"
+                " ORDER BY code, bar_time", (date, list(codes)))
+            rows = cur.fetchall()
+    except Exception:                      # noqa: BLE001
+        return {}
+    out: dict[str, list] = {}
+    for code, bt, c in rows:
+        out.setdefault(str(code), []).append((str(bt)[11:16], float(c)))
+    return out
+
+
+# ---- 腾讯 5 日 1 分钟分时（2026-12-17）----
+# 为什么需要它：101 出口东财被封 → 历史**港股**分钟K取不到（新浪只有 A 股）；
+# 港股没了，整条曲线只剩 24% 仓位，「盘中最高/最低」直接失真。
+# 腾讯 web.ifzq.gtimg.cn/appstock/app/day/query 给最近 5 个交易日的 1 分钟分时，
+# A 股 + 港股都可用，而且**与盘中『日内』视图同源**（那边也是腾讯分时）——
+# 所以近 5 个交易日的极值能和用户当时在页面上看到的曲线对上。
+# 覆盖不到的日子（更早的）仍走库里 5 分钟K（需本机回填分钟K，见 scripts/）。
+_TX_DAY_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query"
+_TX_DAY_CACHE: dict = {}
+_TX_DAY_LOCK = threading.Lock()
+_TX_DAY_TTL = 300.0
+
+
+def _tx_day_minute(code: str, timeout: int = 20) -> dict:
+    """腾讯 5 日分时 → {date: [(hhmm, price)]}；取不到返回 {}。"""
+    now = time.time()
+    with _TX_DAY_LOCK:
+        hit = _TX_DAY_CACHE.get(code)
+        if hit and now - hit[0] < _TX_DAY_TTL:
+            return hit[1]
+    out: dict[str, list] = {}
+    try:
+        import requests as _rq
+        sess = _rq.Session()
+        sess.trust_env = False
+        # ⚠️ 腾讯要**带市场前缀**的符号：hk02513 / sz002029 / sh600839。
+        # 传裸代码（"02513"）不会报错，只会返回空 data —— 排查时很费时间。
+        sym = _tx_symbol(code)
+        resp = sess.get(_TX_DAY_URL, params={"code": sym}, timeout=timeout,
+                        headers={"User-Agent": "Mozilla/5.0",
+                                 "Referer": "https://gu.qq.com/"})
+        resp.raise_for_status()
+        node = ((resp.json() or {}).get("data") or {}).get(sym) or {}
+        for day in (node.get("data") or []):
+            ds = str(day.get("date") or "")
+            if len(ds) < 8:
+                continue
+            d = "%s-%s-%s" % (ds[:4], ds[4:6], ds[6:8])
+            pts = []
+            for line in (day.get("data") or []):
+                p = str(line).split()
+                if len(p) < 2:
+                    continue
+                try:
+                    px = float(p[1])
+                except ValueError:
+                    continue
+                if px <= 0:
+                    continue
+                pts.append(("%s:%s" % (p[0][:2], p[0][2:4]), px))
+            if pts:
+                out[d] = pts
+    except Exception as exc:                  # noqa: BLE001
+        print("[intraday-range] 腾讯分时取数失败 %s: %s" % (code, str(exc)[:80]), flush=True)
+        out = {}
+    with _TX_DAY_LOCK:
+        _TX_DAY_CACHE[code] = (now, out)
+    return out
+
+def _range_minute_prices(conn, codes, date: str) -> tuple:
+    """当日每只票的分钟价 + 来源统计。
+
+    顺序：**库里 5 分钟K 优先 → 腾讯 5 日 1 分钟分时兜底**。
+    与 _intraday_minute_prices（『日内』曲线用的那个）**逐字同序**。
+
+    为什么必须是同一个顺序（2026-12-17 实测踩到）：
+    月表的「盘中最高/最低」是用户对『日内』视图那条曲线的极值 ——
+    两条曲线对同一只票、同一时刻若取到不同的价（库里 5 分钟K 是复权价，
+    腾讯 1 分钟是当时的成交价），极值就会对不上：12-16 实测库里口径
+    583,385.87、腾讯口径 583,337.87，差 48 元。
+    口径分裂 = 两个地方显示的数字对不上，用户无从判断该信哪个。
+
+    返回 (prices, src_stats)：src_stats = {"db5m": n, "tx1m": n, "missing": [codes]}。
+    """
+    prices: dict[str, list] = {}
+    stats = {"db5m": 0, "tx1m": 0, "missing": []}
+    db = _range_db_minute_prices(conn, codes, date)
+    for code in codes:
+        # 库里 5 分钟K 优先（与『日内』曲线同序、且是前复权价）
+        if db.get(code):
+            prices[code] = db[code]
+            stats["db5m"] += 1
+            continue
+        # 腾讯 5 日 1 分钟分时兜底：港股在 101 上取不到分钟K（东财出口被封），
+        # 近 5 个交易日靠它才拿得到全仓。
+        tx = _tx_day_minute(code).get(date)
+        if tx:
+            prices[code] = tx
+            stats["tx1m"] += 1
+            continue
+        stats["missing"].append(code)
+    return prices, stats
+
+def _intraday_range_calc(conn, full_trades, rows, idx, d: str, fx: float,
+                         today: str) -> dict:
+    """算某一天的盘中极值（价格只读库里的 5 分钟K）。"""
+    i = idx[d]
+    day_row = rows[i]
+    prev_row = rows[i - 1] if i > 0 else None
+    close_pos = daily_assets._daily_positions(full_trades, [d]).get(d, {})
+    trades_on_day = []
+    for t in full_trades:
+        if str(t.get("trade_date") or "")[:10] != d:
+            continue
+        trades_on_day.append({
+            "code": t.get("code"), "side": t.get("side"),
+            "price": t.get("price"), "shares": t.get("shares"),
+            "hhmm": str(t.get("trade_date") or "")[11:16],
+            "is_hk": intraday_assets.is_hk_code(t.get("code")),
+        })
+    codes = sorted(set(close_pos) | {t["code"] for t in trades_on_day if t.get("code")})
+    prices, src = _range_minute_prices(conn, codes, d)
+    deps = {
+        "trades_on_day": lambda: trades_on_day,
+        "close_positions": lambda: close_pos,
+        "close_cash_cny": lambda: float(day_row.get("cash_cny") or 0.0),
+        "prev_close_total_cny": lambda: (float(prev_row["total_cny"]) if prev_row else None),
+        "minute_prices": lambda code: prices.get(code) or [],
+        "fx": lambda: fx,
+        "now_hhmm": (lambda: datetime.now().strftime("%H:%M")) if d == today else None,
+        "codes_total": len(codes),
+    }
+    row = intraday_range.build_day(deps, d)
+    # 价格来源写进 notes：库里 5 分钟K 与腾讯 1 分钟分时是两种口径，
+    # 页面要能让人知道这一天的极值是哪种价格算出来的。
+    row["notes"] = list(row.get("notes") or []) + [
+        "价格来源：腾讯1分钟分时 %d 只（同源，优先）/ 库5分钟K %d 只（兜底）"
+        % (src.get("tx1m", 0), src.get("db5m", 0))]
+    row["price_source"] = "tx1m=%d,db5m=%d" % (src.get("tx1m", 0), src.get("db5m", 0))
+    return row
+
+
+@app.get("/api/intraday-range")
+def intraday_range_get(month: str = "", date: str = ""):
+    """每日总资产的盘中最高/最低（逐日，折人民币）。
+
+    month=YYYY-MM → 该月逐日的盘中极值（已落库直接读；分钟K齐的现算并落库）
+    date=YYYY-MM-DD → 只算这一天
+    覆盖不全的日子不落库、不给数字，只在 pending 里点名缺哪几只票。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    d = (date or "").strip()
+    if d and not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
+        raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
+    m = (month or "").strip() or (d[:7] if d else today[:7])
+    if not re.match(r"^\d{4}-\d{2}$", m):
+        raise HTTPException(400, "month 格式应为 YYYY-MM")
+    if d and d > today:
+        raise HTTPException(400, "date 不能晚于今天")
+
+    fx, fx_source = _ts_fx()
+    full_trades = _query_trades(end="2100-01-01")
+    deps = {
+        "today": lambda: today,
+        "fx": lambda: fx,
+        "load_anchors": account_anchors.load_store,
+        "query_trades": lambda end: full_trades,
+        "list_flows": broker_cash.list_flows,
+        "kline": _da_kline,
+    }
+    try:
+        series = daily_assets.build_series(deps, month=m, today=today)
+    except Exception as exc:
+        raise HTTPException(500, "日级曲线计算失败：%s" % str(exc)[:120])
+    if not series.get("ready"):
+        return {"ok": True, "ready": False, "month": m, "rows": [], "pending": [],
+                "error": series.get("error") or "日级曲线不可用",
+                "notes": list(series.get("notes") or [])}
+    rows = series.get("rows") or []
+    idx = {str(r["date"])[:10]: i for i, r in enumerate(rows)}
+
+    out_rows, pending = [], []
+    conn = get_conn()
+    try:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(intraday_range.DDL)   # psycopg2 没有 conn.execute()
+            conn.commit()
+        except Exception:                  # noqa: BLE001  表已存在/权限不足
+            conn.rollback()
+        cached = intraday_range.load_month(conn, m)
+        for r in rows:
+            dd = str(r["date"])[:10]
+            if d and dd != d:
+                continue
+            row = cached.get(dd)
+            # 半成品不算数（2026-12-17）：盘中被 /api/intraday-assets 存下的
+            # 当天快照（basis 是 A10:30 这类）必须重算 —— 否则收盘后再看月表，
+            # 看到的还是上午那一版极值。
+            if row is not None and not intraday_range.is_final_basis(row.get("basis")):
+                row = None
+            if row is None:
+                row = _intraday_range_calc(conn, full_trades, rows, idx, dd, fx, today)
+                if not row.get("ready"):
+                    pending.append({"date": dd, "reason": row.get("error") or "该日无分钟数据"})
+                    continue
+                if not row.get("price_complete"):
+                    miss = row.get("missing_codes") or []
+                    pending.append({"date": dd,
+                                    "reason": "分钟K不全，缺 %d 只（已剔除，数字不可信）" % len(miss),
+                                    "missing_codes": miss})
+                    continue
+                intraday_range.save_row(conn, row)
+                conn.commit()
+            out_rows.append(intraday_range.json_row(row))
+    finally:
+        conn.close()
+
+    notes = [
+        "盘中最高/最低 = 当日总资产曲线（含真实现金）的极值，口径与『日内』视图完全一致",
+        "价格：库里 5 分钟K（sa_kline_minute）；近 5 个交易日缺失时用腾讯 1 分钟分时（与盘中『日内』同源）",
+        "末点基准 A15:00 = 只有A股收盘价，HK16:00 = 港股也收盘",
+        "覆盖不全的日子不给数字（缺价票会被剔除，剔除后的极值不可信）",
+    ]
+    return {"ok": True, "ready": True, "month": m, "date": d or None,
+            "rows": out_rows, "pending": pending, "fx": fx, "fx_source": fx_source,
+            "notes": notes}
+
+
+def _intraday_range_conf() -> dict:
+    """intraday_range 段（config.yaml 顶层）：盘中最高/最低的自动落库开关。"""
+    c = _conf_section("intraday_range") or {}
+    return {"enabled": bool(c.get("enabled", True)),
+            "capture_time": str(c.get("capture_time") or "16:15")}
+
+
+def _intraday_range_capture_once(limit_days: int = 5) -> dict:
+    """补算并落库最近几个交易日的盘中极值（收盘后调用）。
+
+    为什么必须有这个：腾讯 1 分钟分时**只给最近 5 个交易日**，库里 5 分钟K
+    只有回填过的日子才有 —— 哪天没人打开面板，过了窗口那天的盘中最高/最低
+    就**永久算不出来**（页面只能显示「—」）。所以每天收盘后主动补齐，
+    容器某天没开也能在窗口内补回来。
+
+    口径与页面完全一致：复用 intraday_range.build_day（→ intraday_assets.build_intraday），
+    价格优先腾讯 1 分钟（与『日内』视图同源），库里 5 分钟K 兜底。
+    """
+    today = datetime.now().strftime("%Y-%m-%d")
+    months = [today[:7]]
+    prev = (datetime.now() - timedelta(days=1)).strftime("%Y-%m")
+    if prev not in months:
+        months.append(prev)
+    saved, skipped = [], []
+    for m in months:
+        fx, _ = _ts_fx()
+        full_trades = _query_trades(end="2100-01-01")
+        deps = {
+            "today": lambda: today,
+            "fx": lambda: fx,
+            "load_anchors": account_anchors.load_store,
+            "query_trades": lambda end: full_trades,
+            "list_flows": broker_cash.list_flows,
+            "kline": _da_kline,
+        }
+        try:
+            series = daily_assets.build_series(deps, month=m, today=today)
+        except Exception as exc:                       # noqa: BLE001
+            print("[intraday-range] 日级曲线失败 %s: %s" % (m, str(exc)[:100]), flush=True)
+            continue
+        if not series.get("ready"):
+            continue
+        rows = series.get("rows") or []
+        idx = {str(r["date"])[:10]: i for i, r in enumerate(rows)}
+        targets = [str(r["date"])[:10] for r in rows][-max(1, limit_days):]
+        conn = get_conn()
+        try:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(intraday_range.DDL)   # psycopg2 没有 conn.execute()
+                conn.commit()
+            except Exception:                          # noqa: BLE001
+                conn.rollback()
+            cached = intraday_range.load_month(conn, m)
+            for dd in targets:
+                old = cached.get(dd)
+                if old and intraday_range.is_final_basis(old.get("basis")):
+                    skipped.append(dd)
+                    continue
+                row = _intraday_range_calc(conn, full_trades, rows, idx, dd, fx, today)
+                if not row.get("ready") or not row.get("price_complete"):
+                    continue
+                intraday_range.save_row(conn, row)
+                conn.commit()
+                saved.append(dd)
+        finally:
+            conn.close()
+    return {"ok": True, "saved": saved, "skipped": skipped}
+
+
+def _intraday_range_loop():
+    """守护线程：收盘后自动补算并落库「盘中最高/最低」。
+
+    每 5 分钟醒一次，到点（默认 16:15，港股 16:00 收）后当天跑一次；
+    跑的是**最近 5 个交易日**（腾讯窗口）—— 容器某天没开也能在窗口内补回来。
+    失败会重试（最多 12 次 ≈ 1 小时），避免一次网络抖动就丢掉一整天。
+    """
+    attempts: dict = {}
+    while True:
+        try:
+            conf = _intraday_range_conf()
+            if conf.get("enabled"):
+                hhmm = _parse_hhmm(conf.get("capture_time"))
+                now = datetime.now()
+                today = now.strftime("%Y-%m-%d")
+                if hhmm and (now.hour, now.minute) >= hhmm:
+                    tries = attempts.get(today, 0)
+                    if tries < 12:
+                        attempts[today] = tries + 1
+                        try:
+                            res = _intraday_range_capture_once()
+                            if res.get("ok"):
+                                if res.get("saved"):
+                                    print("[intraday-range] 自动落库 %s" % res.get("saved"),
+                                          flush=True)
+                            else:
+                                print("[intraday-range] 自动落库未成功: %s" % res.get("error"),
+                                      flush=True)
+                        except Exception as exc:        # noqa: BLE001
+                            print("[intraday-range] 自动落库失败: %s" % str(exc)[:120], flush=True)
+        except Exception:                              # noqa: BLE001
+            pass
+        time.sleep(300)
 
 
 @app.get("/api/intraday-assets")
@@ -2460,6 +3104,23 @@ def intraday_assets_get(date: str = "", klt: int = 5):
         "now_hhmm": (lambda: datetime.now().strftime("%H:%M")) if is_today else None,
     }
     out = intraday_assets.build_intraday(deps2, d)
+    # 顺带把当日极值落库：供「每日总资产」面板的盘中最高/最低用（覆盖不全不落库，
+    # 免得把「剔除缺价票后的极值」当成结论写进库里）。
+    try:
+        if out.get("ready") and out.get("price_complete"):
+            _rr = intraday_range.row_from_intraday(
+                out, d, codes_total=len(set(close_pos) | {t["code"] for t in trades_on_day
+                                                          if t.get("code")}))
+            _rc = get_conn()
+            try:
+                with _rc.cursor() as _cur:
+                    _cur.execute(intraday_range.DDL)   # psycopg2 没有 conn.execute()
+                intraday_range.save_row(_rc, _rr)
+                _rc.commit()
+            finally:
+                _rc.close()
+    except Exception as exc:                      # noqa: BLE001
+        print("[intraday-range] 当日极值落库跳过: %s" % str(exc)[:80], flush=True)
     out["fx"] = fx
     out["fx_source"] = fx_source
     out["source"] = ("分时（1 分钟，经101）" if is_today
@@ -2871,6 +3532,68 @@ def kline_candle_get(code: str = "", date: str = "", klt: int = 5,
     return out
 
 
+@app.get("/api/chip-distribution")
+def chip_distribution_get(code: str = "", days: int = 250):
+    """筹码分布（成本分布）：获利比例 / 平均成本 / 90%-70% 成本区间 / 筹码峰 / 密集区。
+
+    口径（**自算**，不是抄官方接口）：三角分布 + 换手率衰减，前复权价，
+    窗口默认 250 根日 K（≈1 年）。换手率取日 K 的 f61（经 101 data_service），
+    **不是**交易所逐笔成交还原 —— 密集区是概率密度，不是真实持仓成本。
+    code：A 股 6 位 / 港股 4-5 位；美股无换手率口径，不支持。
+    """
+    import chip_distribution as chip
+    import market_data as _md
+    c = _normalize_code(code)
+    if c.startswith("us"):
+        raise HTTPException(400, "美股暂不支持筹码分布（缺换手率口径，衰减模型不成立）")
+    try:
+        n_days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        n_days = 250
+    now = datetime.now()
+    end = now.strftime("%Y-%m-%d")
+    # 交易日 ≈ 日历天的 0.72 倍，再留 10 天余量（周末+节假日）
+    start = (now - timedelta(days=int(n_days * 1.6) + 10)).strftime("%Y-%m-%d")
+    try:
+        rows = _md.fetch_kline(c, start, end, timeout=45)
+    except Exception as exc:      # noqa: BLE001
+        raise HTTPException(502, "日K取数失败 %s: %s" % (c, str(exc)[:160]))
+    if not rows:
+        raise HTTPException(404, "没有 %s 的日K数据（%s~%s）" % (c, start, end))
+    partial = rows[0].pop("_partial", None) or []
+    src = rows[0].get("source") or ""
+    bars = []
+    for r in rows:
+        tr = r.get("turnover_rate")
+        bars.append({"date": r.get("trade_date"),
+                     "high": r.get("high"), "low": r.get("low"),
+                     "close": r.get("close"),
+                     # f61 是**百分数**（0.22 = 0.22%），计算层只认分数
+                     "turnover": (float(tr) / 100.0) if tr is not None else None})
+    # 现价：优先实时行情（盘中也能答），取不到就用最后一根收盘
+    cur_price = None
+    try:
+        q = (fetch_quotes([c]) or {}).get(c) or {}
+        if q.get("price") and not q.get("error"):
+            cur_price = float(q["price"])
+    except Exception:             # noqa: BLE001
+        cur_price = None
+    out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
+    if not out.get("ok"):
+        raise HTTPException(400, out.get("error") or "筹码分布计算失败")
+    try:
+        nm = (_stock_names([c]) or {}).get(c) or ""
+    except Exception:             # noqa: BLE001
+        nm = ""
+    if nm and nm != c:
+        out["name"] = nm
+    out["source"] = src
+    out["notes"] = list(partial)
+    out["window_days"] = n_days
+    out["disclaimer"] = "筹码分布为模型估算（三角分布+换手率衰减），非交易所真实持仓成本"
+    return out
+
+
 def _parse_trade_date(value: str, field: str = "日期") -> str | None:
     """校验 YYYY-MM-DD，返回原串（空 → None）。
 
@@ -2925,6 +3648,132 @@ def list_trades(code: str = "", limit: int = 200, date: str = "",
     return rows
 
 
+# ---------------- 交易记录截图存证（2026-12-13 需求 id 8） ----------------
+# sa_trades.img_name 只存文件名；文件本体在 data/trade_evidence/（trade_evidence.py）。
+#
+# ⚠️ 路由顺序很重要：/api/trades/evidence/* 必须排在 /api/trades/{trade_id}/evidence
+#    之前 —— FastAPI 按声明顺序匹配，"/api/trades/evidence/upload" 与
+#    "/api/trades/{trade_id}/evidence" 段数一样；后者先声明会把 "evidence"
+#    当 trade_id 解析成 int → 422，静态路由再也匹配不上。
+
+class EvidenceUploadIn(BaseModel):
+    data_b64: str = Field(description="图片内容的 base64（前端 FileReader 读出）")
+    ext: str = Field(default="png", description="扩展名 png/jpg/jpeg/gif/webp/bmp")
+
+
+class EvidenceRefIn(BaseModel):
+    name: str = Field(max_length=160, description="存证目录下的文件名")
+    # 来源：chat=网页对话附件（默认） / wx=微信入站图片（bot 记账时挂存证）
+    source: str = Field(default="chat", description="来源：chat=聊天附件 / wx=微信入站图片")
+
+
+@app.post("/api/trades/evidence/upload")
+def trade_evidence_upload(body: EvidenceUploadIn):
+    """上传一张成交截图（base64 走 JSON，不引 multipart 依赖；与 /api/chat/upload 同款）。
+
+    返回的 name 直接填进 sa_trades.img_name，url 用来预览。
+    """
+    import base64 as _b64
+    try:
+        data = _b64.b64decode(body.data_b64, validate=False)
+    except Exception as exc:
+        raise HTTPException(400, f"base64 解析失败：{exc}")
+    try:
+        name = trade_evidence.save_image(bytes(data), body.ext)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"ok": True, "name": name, "url": f"/api/trades/evidence/{name}"}
+
+
+@app.post("/api/trades/evidence/adopt")
+def trade_evidence_adopt(body: EvidenceRefIn):
+    """把已经上传过的图片复制一份进存证目录。
+
+    聊天附件（chat_uploads）和微信入站原件（wx_media）都是临时的、随时可能被清理；
+    交易存证要长期跟着交易行，所以复制一份而不是直接引用。
+
+    source=chat（默认）取聊天附件；source=wx 取微信入站图片
+    （2026-12-13：微信发图记账时，bot 把用户发来那张截图顺手挂成存证）。
+    """
+    src = None
+    if (body.source or "chat").strip().lower() == "wx":
+        import wx_media
+        src = wx_media.image_path(body.name)
+    else:
+        src = web_chat.upload_path(body.name)
+    if src is None:
+        raise HTTPException(404, f"图片不存在：{body.name}")
+    try:
+        name = trade_evidence.copy_in(src)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc))
+    return {"ok": True, "name": name, "url": f"/api/trades/evidence/{name}"}
+
+
+@app.get("/api/trades/evidence/{name}")
+def trade_evidence_get(name: str):
+    """取一张存证截图（前端 <img> 直接用这个 URL）。"""
+    p = trade_evidence.image_path(name)
+    if p is None:
+        raise HTTPException(404, "图片不存在")
+    return FileResponse(p, media_type=trade_evidence.media_type(name))
+
+
+@app.delete("/api/trades/evidence/{name}")
+def trade_evidence_delete_unused(name: str):
+    """删掉一张**还没被任何交易引用**的存证图（前端预览条上的「移除」用）。
+
+    已被交易引用的必须拒绝 —— 那是证据本体，删了找不回来。
+    ⚠️ 路由必须排在 @app.delete("/api/trades/{trade_id}/evidence") 之前：两者段数
+    一样，谁先声明谁先生效（否则 "evidence" 被当 trade_id 解析 → 422）。
+    """
+    if trade_evidence.image_path(name) is None:
+        return {"ok": True, "name": name, "deleted": False}
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM sa_trades WHERE img_name = %s", (name,))
+        used = cur.fetchone()[0]
+    if used:
+        raise HTTPException(409, f"这张截图已被 {used} 笔交易引用，不能直接删")
+    deleted = trade_evidence.delete_image(name)
+    return {"ok": True, "name": name, "deleted": deleted}
+
+
+@app.post("/api/trades/{trade_id}/evidence")
+def trade_evidence_attach(trade_id: int, body: EvidenceRefIn):
+    """给已存在的交易行挂截图（补挂 / 换挂）。换挂时旧文件一并删掉，不留孤儿。"""
+    if trade_evidence.image_path(body.name) is None:
+        raise HTTPException(404, f"图片不存在：{body.name}")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        old = row[0] or ""
+        cur.execute("UPDATE sa_trades SET img_name = %s WHERE id = %s",
+                    (body.name, trade_id))
+    if old and old != body.name:
+        trade_evidence.delete_image(old)
+    return {"ok": True, "trade_id": trade_id, "img_name": body.name,
+            "url": f"/api/trades/evidence/{body.name}"}
+
+
+@app.delete("/api/trades/{trade_id}/evidence")
+def trade_evidence_detach(trade_id: int):
+    """摘掉这笔交易的截图存证（交易记录本身保留，文件删掉）。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        # 先取旧文件名再改列：UPDATE ... RETURNING 返回的是**改完之后的新值**
+        # （这里已经被清空），拿它去删文件会删不到 —— 真机自检就踩过这个坑。
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        old = row[0] or ""
+        cur.execute("UPDATE sa_trades SET img_name = '' WHERE id = %s", (trade_id,))
+    if old:
+        trade_evidence.delete_image(old)
+    return {"ok": True, "trade_id": trade_id, "img_name": ""}
+
+
 @app.post("/api/trades")
 def add_trade(trade: TradeIn):
     code = _normalize_code(trade.code)
@@ -2938,6 +3787,9 @@ def add_trade(trade: TradeIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
+    # 2026-12-13 截图存证：先确认文件真的在存证目录里，别写进一个打不开的名字。
+    if trade.img_name and trade_evidence.image_path(trade.img_name) is None:
+        raise HTTPException(400, f"截图不存在：{trade.img_name}")
     with LOCK:
         existing = _query_trades(code)
         # 卖出校验：按日期归位后回放，若该日还有更早插入的同日单，按 id 序自然处理
@@ -2957,24 +3809,225 @@ def add_trade(trade: TradeIn):
                 raise HTTPException(404, f"止盈策略 #{trade.strategy_id} 不存在")
         with get_conn() as conn, conn.cursor() as cur:
             cur.execute(
-                "INSERT INTO sa_trades (code, trade_date, side, shares, price, note, strategy_id) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                "INSERT INTO sa_trades (code, trade_date, side, shares, price, note, "
+                "strategy_id, img_name) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
                 (code, trade_date, side, trade.shares, trade.price, trade.note.strip(),
-                 trade.strategy_id))
+                 trade.strategy_id, trade.img_name or ""))
             trade_id = cur.fetchone()[0]
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "id": trade_id, "code": code, "side": side,
-            "shares": trade.shares, "price": trade.price, "trade_date": trade_date}
+            "shares": trade.shares, "price": trade.price, "trade_date": trade_date,
+            "img_name": trade.img_name or "",
+            "img_url": (f"/api/trades/evidence/{trade.img_name}" if trade.img_name else "")}
 
 
 @app.delete("/api/trades/{trade_id}")
 def remove_trade(trade_id: int):
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("DELETE FROM sa_trades WHERE id = %s", (trade_id,))
-        if cur.rowcount == 0:
+        # 2026-12-13 截图存证：先拿到文件名，删行之后好把文件一起带走（不留孤儿）。
+        cur.execute("SELECT img_name FROM sa_trades WHERE id = %s", (trade_id,))
+        row = cur.fetchone()
+        if not row:
             raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        cur.execute("DELETE FROM sa_trades WHERE id = %s", (trade_id,))
+    if row[0]:
+        trade_evidence.delete_image(row[0])
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
     return {"ok": True, "removed": trade_id}
+
+
+# ---------------- 交易记录「矫正」（2026-12-13 用户「除了记账，还要包含矫正」） ----------------
+# agent 从截图/口述里读数字必然有偏差（最常见的是成交时刻差几十秒），已经落库之后
+# 必须能**改**，而不是「删了重记」：删了会丢掉这笔挂着的成交截图存证、打乱已经
+# 报给用户的 id、丢掉原始时点。
+# 规则本体在 trade_amend.py（纯逻辑、不 import app、可离线单测）；
+# 这里只做「取行 → 校验 → 回放账本 → 写库 → 留痕」这层接线。
+
+class TradeAmendIn(BaseModel):
+    trade_date: str = Field(default="",
+        description="新的成交时刻 YYYY-MM-DD[ HH:MM[:SS]]；也可只给时刻或只给日期（缺的那半沿用原记录）")
+    delta_seconds: int = Field(default=0, description="相对原时刻偏移的秒数（与 trade_date 二选一）")
+    price: float | None = Field(default=None, description="新成交价（不改就别传）")
+    shares: int | None = Field(default=None, description="新股数（不改就别传）")
+    side: str | None = Field(default=None, description="新方向 buy / sell（不改就别传）")
+    note: str | None = Field(default=None, description="新备注（不改就别传）")
+    reason: str = Field(default="", max_length=255, description="改的理由（写进留痕）")
+    source: str = Field(default="api", max_length=40, description="来源标记：api / wx / agent")
+
+
+@app.patch("/api/trades/{trade_id}")
+def amend_trade(trade_id: int, body: TradeAmendIn):
+    """矫正已记的那一笔（改成交时刻 / 价 / 股数 / 方向 / 备注）。
+
+    三道闸门（缺一不可）：
+      1. 合法性 + **必须真的改到东西**（trade_amend.normalize_patch）；
+      2. 改完**重放账本**：卖出不能超过持股（与 add_trade 同一把尺子）；
+      3. 改完不能和该股另一笔撞成重复（同日 + 同向 + 同股数 + 同价）。
+
+    **股票代码不可改**：把一笔成交搬到另一只票等于两笔不同的成交语义，
+    代码错了只能删了重记（截图原件仍在 data/wx_media/，可重新 adopt 挂存证）。
+
+    截图存证（img_name）**不动** —— 这正是「改」比「删了重记」强的地方。
+    每次修改都留痕 data/trade_amends.jsonl（append-only，不建表）。
+    """
+    with LOCK:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id, code, trade_date, side, shares, price, note, img_name "
+                        "FROM sa_trades WHERE id = %s", (trade_id,))
+            row = cur.fetchone()
+        if not row:
+            raise HTTPException(404, f"交易记录 #{trade_id} 不存在")
+        before = {"id": int(row[0]), "code": str(row[1]),
+                  "trade_date": trade_amend.ts_str(row[2]),
+                  "side": str(row[3] or ""), "shares": int(row[4] or 0),
+                  "price": float(row[5] or 0), "note": str(row[6] or ""),
+                  "img_name": str(row[7] or "")}
+        changes, err = trade_amend.normalize_patch(before, body.model_dump())
+        if err:
+            raise HTTPException(400, err)
+
+        # 闸门②：改完重放账本（卖出不能超过持股）—— 与记账同一把尺子
+        code = before["code"]
+        existing = _query_trades(code)
+        replay = []
+        for t in existing:
+            t2 = dict(t)
+            if int(t2.get("id") or 0) == trade_id:
+                t2.update(changes)
+            replay.append(t2)
+        try:
+            calc_position(replay)
+        except ValueError as exc:
+            raise HTTPException(400, f"改完账本不合法：{exc}")
+
+        # 闸门③：不能和该股另一笔撞成重复
+        target = {"code": code,
+                  "day": (changes.get("trade_date") or before["trade_date"])[:10],
+                  "side": changes.get("side") or before["side"],
+                  "shares": changes.get("shares", before["shares"]),
+                  "price": changes.get("price", before["price"])}
+        dup = trade_amend.find_duplicate(existing, trade_id, target)
+        if dup:
+            raise HTTPException(409, f"改完会和 #{dup.get('id')} 那笔撞成重复"
+                                      f"（同日同向同股数同价），先处理掉那一笔")
+
+        sets = []
+        params = []
+        for k in ("trade_date", "price", "shares", "side", "note"):
+            if k in changes:
+                sets.append(f"{k} = %s")
+                params.append(changes[k])
+        params.append(trade_id)
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE sa_trades SET " + ", ".join(sets) + " WHERE id = %s", params)
+
+        after = dict(before)
+        after.update(changes)
+        summary = trade_amend.describe_changes(before, changes)
+        trade_amend.append_audit({
+            "trade_id": trade_id, "code": code,
+            "before": {k: before[k] for k in ("trade_date", "price", "shares", "side", "note", "img_name")},
+            "after": {k: after[k] for k in ("trade_date", "price", "shares", "side", "note", "img_name")},
+            "changes": changes, "summary": summary,
+            "reason": (body.reason or "").strip(),
+            "source": (body.source or "api").strip(),
+        })
+    daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
+    return {"ok": True, "id": trade_id, "code": code, "changes": changes,
+            "summary": summary, "before": before, "after": after,
+            "img_name": before["img_name"],
+            "img_url": (f"/api/trades/evidence/{before['img_name']}" if before["img_name"] else "")}
+
+
+
+# ---------------- 人工交易理由 + 理由蒸馏（2026-12-15） ----------------
+# 每笔实盘交易挂一条「人工交易理由」：他在微信里说一句就记上，供后续蒸馏成教训。
+# ⚠️ 与 trade_amend 分工明确：trade_amend 改的是**成交事实**（时刻/价/股数/方向），
+# 要重放账本、要查重复；这里**只写 reason 一列**，不回放账本、不碰成交事实。
+# ⚠️ 不复用现有 note 列：生产 310 笔里 174 笔已被自动备注占用，人工/自动混一起
+# 就再也分不清哪些是「人说的」—— 而蒸馏要学的恰恰是人的判断。
+
+
+class TradeReasonIn(BaseModel):
+    reason: str = Field(default="", max_length=2000, description="人工交易理由（原文，不润色）")
+    trade_id: int | None = Field(default=None, description="交易 id；不传就按 code 匹配最近一笔")
+    code: str = Field(default="", description="股票代码（没给 id 时用）")
+    side: str = Field(default="", description="方向 buy/sell（辅助消歧）")
+    source: str = Field(default="api", max_length=40, description="来源标记：api / wx / agent")
+
+
+class LessonStatusIn(BaseModel):
+    status: str = Field(default="", description="adopted（采纳，会回注到 agent 上下文）/ rejected / new")
+
+
+@app.patch("/api/trades/{trade_id}/reason")
+def set_trade_reason(trade_id: int, body: TradeReasonIn):
+    """给**指定 id** 的那笔交易写/改人工交易理由。
+
+    只写 reason 一列：不重放账本、不校验持股、不碰价/股数/方向。
+    理由原文存，不替他改词 —— 蒸馏要学的是当时的真实判断。
+    """
+    res = trade_reason.set_reason(trade_id, body.reason)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "写理由失败")
+    return {"ok": True, **res}
+
+
+@app.post("/api/trades/reason")
+def set_trade_reason_auto(body: TradeReasonIn):
+    """**不指定 id**：按股票代码匹配最近一笔写理由。
+
+    同代码有多笔时按最近的一笔处理，并在 notice 里说清挑的是哪个 id
+    （用户裁决「id 或代码都能说，agent 自己判断」—— 但不默默贴错）。
+    """
+    trades = trade_reason.list_trades_with_reason(code=body.code, limit=200)
+    row, note = trade_reason.pick_target(trades, trade_id=body.trade_id,
+                                        code=body.code, side=body.side)
+    if row is None:
+        raise HTTPException(400, note or "没找到对应的交易")
+    res = trade_reason.set_reason(int(row["id"]), body.reason)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "写理由失败")
+    out = {"ok": True, **res}
+    if note:
+        out["notice"] = note
+    return out
+
+
+@app.get("/api/trade-reasons")
+def list_trade_reasons(code: str = "", limit: int = 100):
+    """带人工理由的交易流水 + 配对后的已实现结果（蒸馏的输入）。"""
+    trades = trade_reason.list_trades_with_reason(code=code, limit=limit)
+    samples = trade_reason.build_samples(trades)
+    return {"count": len(samples), "items": samples,
+            "trades": trades,
+            "note": "只列有理由的（无理由的不进蒸馏样本）"}
+
+
+@app.get("/api/trade-lessons")
+def list_trade_lessons(status: str = "", limit: int = 50):
+    """蒸馏出的教训。只有 status=adopted 的会回注到 agent 上下文。"""
+    rows = trade_reason.list_lessons(status=status, limit=limit)
+    return {"count": len(rows), "items": rows}
+
+
+@app.patch("/api/trade-lessons/{lesson_id}")
+def update_trade_lesson(lesson_id: int, body: LessonStatusIn):
+    """采纳 / 否决一条教训。采纳后才会进入 agent 的上下文。"""
+    res = trade_reason.set_lesson_status(lesson_id, body.status)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "更新失败")
+    return res
+
+
+@app.post("/api/trade-lessons/distill")
+def distill_trade_reasons():
+    """手动跑一次理由蒸馏（定时任务每天也会自动跑一次）。"""
+    res = trade_reason.distil_now()
+    if not res.get("ok") and not res.get("skipped"):
+        raise HTTPException(502, res.get("error") or "蒸馏失败")
+    return res
 
 
 @app.delete("/api/holdings/{code}")
@@ -2982,11 +4035,17 @@ def remove_holding(code: str):
     """清账：删除该股票的全部交易流水（持仓由流水推导，删完即清）。"""
     normalized = _normalize_code(code)
     with get_conn() as conn, conn.cursor() as cur:
+        # 2026-12-13 截图存证：清账要把这批流水的截图文件一并清掉。
+        cur.execute("SELECT img_name FROM sa_trades WHERE code = %s", (normalized,))
+        imgs = [r[0] for r in cur.fetchall() if r and r[0]]
         cur.execute("DELETE FROM sa_trades WHERE code = %s", (normalized,))
         if cur.rowcount == 0:
             raise HTTPException(404, f"{normalized} 无交易流水")
+    for _img in imgs:
+        trade_evidence.delete_image(_img)
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
-    return {"ok": True, "removed": normalized, "trades_deleted": cur.rowcount}
+    return {"ok": True, "removed": normalized, "trades_deleted": cur.rowcount,
+            "evidence_deleted": len(imgs)}
 
 
 # ---------------- 实盘快照 & 操作胜率（trade_snapshot.py，只读复盘） ----------------
@@ -4733,7 +5792,7 @@ class CalendarEventIn(BaseModel):
 
 @app.get("/api/calendar")
 def calendar_upcoming(months: int = 3):
-    """未来 N 个月的财经日历（规则事件 + 手动 + 宏观数据 + 财报排期，按日期排序）。"""
+    """未来 N 个月的财经日历（规则事件自动生成 + 手动事件 + CPI 同步，按日期排序）。"""
     months = max(1, min(months, 6))
     with get_conn() as conn:
         events = econ_calendar.upcoming_events(conn, months=months)
@@ -5481,9 +6540,9 @@ def _earn_roster() -> dict:
 
 @app.post("/api/calendar/sync")
 def calendar_sync_all():
-    """手动触发日历数据同步（宏观数据排期 + 财报排期），后台跑，完成后页面「刷新」可见。
+    """手动触发日历数据同步（CPI 排期 + 财报排期），后台跑，完成后页面「刷新」可见。
 
-    - 宏观数据：逐日扫百度经济日历（白名单，中/美/欧/日约 30 类），窗口 calendar.sync_days（默认 60 天），约 1 分钟。
+    - CPI：逐日扫百度经济日历，窗口 calendar.sync_days（默认 60 天），约半分钟。
     - 财报：A股预约披露（东财）+ 美股财报日历（Nasdaq），窗口 calendar.earn_days
       （默认 60 天）；板块龙头映射仅在首次/持仓变化时调 LLM（可能几分钟）。
     两边各自互斥；已有任务在跑时返回 busy，不排队。
@@ -5548,10 +6607,10 @@ def _calendar_loop():
 
 
 def _econ_sync_loop():
-    """日历数据同步守护线程（宏观数据 + 财报排期）：每 sync_interval_hours（默认 24h，可网页改）
+    """日历数据同步守护线程（CPI + 财报排期）：每 sync_interval_hours（默认 24h，可网页改）
     滚动同步一轮。
 
-    为什么独立线程：宏观数据全窗口扫描约 60 次请求、1 分钟左右；财报一轮约 45 次
+    为什么独立线程：CPI 全窗口扫描约 60 次请求、半分钟左右；财报一轮约 45 次
     Nasdaq 请求 +（仅首次/持仓变动）一次 LLM 映射，可能几分钟。塞进
     _calendar_loop 会让盘前提醒晚发；手动触发走 /api/calendar/sync 的临时线程，
     与这里互斥不排队。
@@ -5568,7 +6627,7 @@ def _econ_sync_loop():
                 if econ_calendar.sync_due(interval):
                     days = max(7, min(int(conf.get("sync_days", 60) or 60), 180))
                     res = econ_calendar.sync_cpi_events(days=days)
-                    print(f"[calendar] 宏观数据同步: {res}", flush=True)
+                    print(f"[calendar] CPI 同步: {res}", flush=True)
             if conf.get("earn_enabled", True):
                 if earnings_sync.sync_due(interval):
                     edays = max(7, min(int(conf.get("earn_days", 60) or 60), 180))
@@ -5603,6 +6662,52 @@ def _conf_section(section: str) -> dict:
         return data.get(section) or {}
     except Exception:
         return {}
+
+
+# ---------------- 实盘风控硬规则（2026-12-13） ----------------
+# 规则本体在 risk_rules.py（纯计算，不 import app），配置在 config.yaml 顶层 `risk:` 段。
+# 这两条规则把 2026 全年实盘流水的复盘结论固化成闸门：R1/R2/R3/R6 拦建议，R4/R5 只提示。
+
+
+def _risk_conf() -> dict:
+    """风控硬规则配置（顶层 risk: 段）。读不到就用模块默认值。"""
+    return _conf_section("risk") or {}
+
+
+def _risk_ctx(need_fx: bool = False) -> dict:
+    """风控闸门需要的组合上下文：港币汇率 / 当月。
+
+    ⚠️ 这里**故意不提供占比分母**：集中度的分母统一是「持仓市值合计」
+    （risk_rules.BASIS_TEXT），由各调用方拿**自己手里那批持仓的实时市值**
+    现算 —— 持仓页徽标、体检端点、做T闸门三处必须是同一个数。
+    曾经这里读 sa_daily_pnl 的 total_cny（账户总资产，含现金，而且是**日终
+    快照**），那张表在 101 上现在是空的；一旦回填，三处的占比就会分叉成
+    两个数（页面显示一个、闸门按另一个判）。所以这里只留 fx 与月份。
+    """
+    out: dict = {"fx_hkd": None, "month": datetime.now().strftime("%Y-%m")}
+    if need_fx:
+        try:
+            r = _hkd_cny_rate()
+            if r:
+                out["fx_hkd"] = float(r)
+        except Exception:                  # noqa: BLE001
+            pass
+    return out
+
+
+def _risk_total_cny(rows: list[dict] | None = None) -> float:
+    """集中度占比的**唯一分母**：持仓市值合计（实时市值折人民币，不含现金）。
+
+    与 risk_rules.BASIS_TEXT 同一口径。app 的两处（/api/holdings 的逐票徽标、
+    /api/risk/audit 的组合体检）都调它；做T闸门在 t_trading 内部按同一口径
+    自己算（它手里只有 quotes × shares）。
+    """
+    total = 0.0
+    for r in rows or []:
+        if int(r.get("net_shares") or 0) <= 0:
+            continue
+        total += float(r.get("market_value_cny") or 0)
+    return round(total, 2)
 
 
 # ---------------- 调度设置（config.yaml schedule 段 + 各模块抓取周期，网页可改） ----------------
@@ -6905,6 +8010,236 @@ def _global_early_brief() -> list[str]:
         return [f"【日韩早盘领先参考】取数失败：{str(exc)[:120]}"]
 
 
+# ---------------- 做T引擎健康状态 + 看门狗（2026-12-15 用户事故修复） ----------------
+# 背景：2026-12-15 上午做T引擎整整两个交易时段**一条判定都没跑**，用户没收到任何智谱提醒。
+# 根因：凌晨那批「筹码/风险规则」补丁只更新了 app.py、没同步 t_trading.py：容器里 app.py 调
+# t_trading.advisory(..., risk=..., risk_ctx=...) 而 t_trading.advisory 没这两个参数 →
+# 每轮 TypeError → 循环只往 stdout 打一行，**微信一个字都没有**。静默失效 = 用户直接亏钱。
+#
+# 对策（三层）：
+# 1. 每轮异常立刻推微信（同一错误 30 分钟内只推一次）；
+# 2. 看门狗：交易时段内 20 分钟没有成功轮次 → 推「做T引擎未运行」；
+# 3. 启动自检：跨模块调用签名对不上 → 启动即推 loud 告警。
+_T_ADV_STATE: dict = {
+    "last_ok": 0.0,        # 最近一次**成功**判定的时间戳（time.time()）
+    "started_at": time.time(),
+    "last_err": "",
+    "err_count": 0,
+    "err_at": 0.0,
+    "rounds": 0,
+    "alerted_at": 0.0,     # 上次告警时间（去重）
+    "alert_sig": "",
+    "watch_alerted_at": 0.0,
+}
+
+
+def _t_adv_alarm(title: str, body: str, sig: str, *, cooldown: int = 1800) -> None:
+    """做T引擎异常/停摆告警。**同一条错误 30 分钟内只推一次**（否则刷屏=没报警）。"""
+    now = time.time()
+    if (sig and _T_ADV_STATE.get("alert_sig") == sig
+            and now - float(_T_ADV_STATE.get("alerted_at") or 0) < cooldown):
+        return
+    _T_ADV_STATE["alert_sig"] = sig or title
+    _T_ADV_STATE["alerted_at"] = now
+    print(f"[t-adv] 告警: {title} {body}", flush=True)
+    _notifier_notify_safe(title, body, event="t_advisory")
+
+
+def _t_adv_watchdog() -> None:
+    """做T引擎看门狗：交易时段内引擎不跑就喊人。**只报警、绝不做任何交易动作。**"""
+    while True:
+        try:
+            now = datetime.now()
+            hm = now.hour * 60 + now.minute
+            in_session = ((9 * 60 + 30 <= hm <= 11 * 60 + 35)
+                          or (13 * 60 <= hm <= 15 * 60 + 20))
+            if in_session:
+                try:
+                    _td = holiday_calendar.is_trading_day(now.date())
+                    in_session = paper_trading.calendar_gate(_td, allow_when_unknown=True)
+                except Exception:
+                    in_session = False
+            last_ok = float(_T_ADV_STATE.get("last_ok") or 0)
+            started = float(_T_ADV_STATE.get("started_at") or 0)
+            stale = bool(last_ok) and (time.time() - last_ok) > 20 * 60
+            never = (not last_ok) and (time.time() - started) > 10 * 60
+            if in_session and (stale or never):
+                _t_adv_alarm(
+                    "做T引擎未运行",
+                    "实盘做T建议线程在交易时段内%s。"
+                    % ("超过 20 分钟没有成功判定" if stale
+                       else "进程启动后从未成功跑过一轮")
+                    + "这意味着你可能正在错过做T窗口（2026-12-15 上午就因此没提醒智谱）。"
+                      "请查 101 上 stock-advisor 容器日志的 [t-adv] 段。",
+                    "watchdog:%s" % ("stale" if stale else "never"),
+                    cooldown=1800)
+            time.sleep(60)
+        except Exception as exc:      # noqa: BLE001
+            print(f"[t-adv] watchdog error: {exc}", flush=True)
+            time.sleep(60)
+
+
+def _selfcheck_engine_contracts() -> list[str]:
+    """启动自检：跨模块调用的签名必须对得上。
+
+    2026-12-15 事故：容器里 app.py 是新版、t_trading.py 是旧版，
+    t_trading.advisory(..., risk=...) 直接 TypeError，做T引擎死了一上午；
+    另一个是 paper_trading.check_stop_loss(..., anchor_code=...)。
+    这类「半补丁」部署在**启动时**就能查出来 —— 不必等到盘中漏了信号才知道。
+    """
+    import ast
+    import inspect
+    problems: list[str] = []
+    targets = {
+        "check_stop_loss": (paper_trading.check_stop_loss, "paper_trading"),
+        "advisory": (t_trading.advisory, "t_trading"),
+    }
+    try:
+        with open(__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+    except Exception as exc:
+        return ["app.py 源码读取失败，无法自检: %s" % exc]
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if not (isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name)):
+            continue
+        if fn.value.id not in ("paper_trading", "t_trading"):
+            continue
+        if fn.attr not in targets:
+            continue
+        real, mod = targets[fn.attr]
+        try:
+            params = inspect.signature(real).parameters
+        except Exception as exc:
+            problems.append("%s.%s 签名读取失败: %s" % (mod, fn.attr, exc))
+            continue
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        for kw in node.keywords:
+            if kw.arg is None or kw.arg in params or has_varkw:
+                continue
+            problems.append("%s.%s 不接受参数 %s（app.py 第 %d 行调用）"
+                            % (mod, fn.attr, kw.arg, node.lineno))
+    return problems
+
+
+# ---------------- 上线自检 + 部署门禁（2026-12-15） ----------------
+# 自检模块在 selfcheck.py（纯计算，**不 import app** —— app 一 import 就连库建表，
+# 耗时 80 秒起；部署门禁的 fallback 还要在容器外单独跑它）。app 这边只做三件事：
+#   1) 建表（sa_selfcheck_runs，见 init_db）+ 注入依赖；
+#   2) 开两个端点：GET /api/selfcheck（看最近一次）、POST /api/selfcheck/run（立刻跑一次）；
+#   3) 起一个守护线程，周期跑自检并落库，**有 blocker 就推微信**（只推不重启）。
+#
+# 为什么两样都要：**自检是「上线后发现问题」，门禁是「上线前就不让上」**。
+# 2026-12-15 那次做T引擎死了一上午，只有事后自检是来不及的 —— 必须有门禁在
+# 部署那一刻就把「app.py 调了、t_trading.py 没调」的半补丁挡下来并自动回滚。
+def _selfcheck_deps() -> dict:
+    """自检模块的依赖注入。
+
+    ⚠️ 这里只注入「自检需要的东西」，**不 import app**（selfcheck.py 必须能
+    在容器外独立跑：deploy_gate.py 的 fallback 就是 docker exec 跑它）。
+    """
+    conf: dict = {}
+    try:
+        import yaml
+        conf = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
+    except Exception:                  # noqa: BLE001
+        conf = {}
+    deps = {
+        "get_conn": get_conn,
+        "conf": conf,
+        # 容器内自己探自己：8686 是容器里的端口（宿主的 18686 才是对外那个）
+        "base_url": "http://127.0.0.1:8686",
+        "role": _INSTANCE_ROLE,
+        "is_trading_day": lambda d: bool(holiday_calendar.is_trading_day(d)),
+        "daemon_names_started": getattr(sys, "sa_started_daemons", None) or set(),
+    }
+    # 微信会话状态：直接把 notifier 的模块级字典给自检（自检**只读状态**，
+    # 绝不为自检发一条真消息去打扰用户）。
+    try:
+        import notifier as _notifier_mod
+        deps["notifier_module"] = _notifier_mod
+    except Exception:                  # noqa: BLE001
+        pass
+    return deps
+
+
+@app.get("/api/selfcheck")
+def selfcheck_status():
+    """最近一次自检结果（从 sa_selfcheck_runs 读）。没有就返回空结构。
+
+    **不假装有数据** —— 没跑过就是 status=none，别让页面显示一片绿。
+    """
+    try:
+        return selfcheck.latest(_selfcheck_deps())
+    except Exception as exc:           # noqa: BLE001
+        return {"status": "error", "error": "%s: %s" % (type(exc).__name__, exc),
+                "results": [], "blockers": [], "actions": [], "ok": 0,
+                "warn": 0, "fail": 0, "na": 0, "at": "", "trigger": ""}
+
+
+@app.post("/api/selfcheck/run")
+def selfcheck_run(body: dict | None = None):
+    """立刻跑一次全量自检并落库，返回完整结果。
+
+    部署门禁（deploy_gate.py，跑在 101 宿主机上）上线后打的就是这个端点：
+    **有 blocker → 自动回滚**；只有 actions（要用户操作，比如微信会话断了）
+    → 打印醒目警告 + 退出码 0（不能因为「让用户在微信里发条消息」就把一次
+    好部署回滚掉）。
+    """
+    deps = _selfcheck_deps()
+    res = selfcheck.run_all(deps)
+    selfcheck.persist(deps, res, trigger="api")
+    return res
+
+
+def _selfcheck_loop():
+    """自检守护线程：周期跑全量自检 → 落库 → **有 blocker 推微信**。
+
+    间隔读 config 顶层 selfcheck 段的 interval_minutes（默认 30 分钟）。
+    推送去重靠「blocker 集合的签名」：集合没变就不重复喊 —— 否则同一个
+    故障每 30 分钟喊一次，等于没报警。
+    """
+    last_sig = ""
+    # 启动预热：DB 表刚建好、行情还没热、第一个做T周期还没跑完，
+    # 这时候立刻自检容易把「还没开始」误判成「坏了」（假 blocker）。
+    time.sleep(180)
+    while True:
+        try:
+            try:
+                iv = int((_conf_section("selfcheck") or {}).get("interval_minutes") or 30)
+            except Exception:          # noqa: BLE001
+                iv = 30
+            iv = max(5, min(1440, iv))
+        except Exception:              # noqa: BLE001
+            iv = 30
+        try:
+            deps = _selfcheck_deps()
+            res = selfcheck.run_all(deps)
+            selfcheck.persist(deps, res, trigger="loop")
+            blockers = list(res.get("blockers") or [])
+            sig = "|".join(sorted(blockers))
+            if blockers and sig != last_sig:
+                lines = []
+                for r in res.get("results") or []:
+                    if r.get("name") in blockers:
+                        lines.append("· %s：%s" % (r.get("name"), r.get("detail")))
+                        if r.get("fix"):
+                            lines.append("  → " + str(r.get("fix")))
+                _notifier_notify_safe(
+                    "上线自检发现 blocker",
+                    "以下检查项不通过：\n" + "\n".join(lines)
+                    + "\n\n详情：GET /api/selfcheck（或容器日志 [selfcheck]）。",
+                    event="t_advisory")
+                last_sig = sig
+            elif not blockers:
+                last_sig = ""
+        except Exception as exc:       # noqa: BLE001
+            print(f"[selfcheck] 自检循环异常: {exc}", flush=True)
+        time.sleep(iv * 60)
+
+
 def _t_advisory_loop():
     """实盘做T建议守护线程：**只读、只通知、绝不下单**。
 
@@ -6976,13 +8311,18 @@ def _t_advisory_loop():
                 # `interval_minutes` 因此保留，语义从「轮次间隔」变成「早退重试间隔」。
                 time.sleep(iv * 60)
                 continue
-            res = t_trading.advisory(deps, tc, positions)
+            res = t_trading.advisory(deps, tc, positions,
+                                          risk=_risk_conf(),
+                                          risk_ctx=_risk_ctx(need_fx=True))
             if res.get("error"):
                 print(f"[t-adv] 判定失败: {res['error']}", flush=True)
                 # 同空仓分支：判定失败要退避，不能立刻重试 —— 失败多半是 101 行情
                 # 或配置问题，连续重试只会把上游打得更惨。
                 time.sleep(iv * 60)
                 continue
+            # 成功判定一轮 —— 看门狗靠这个时间戳判断引擎还活着
+            _T_ADV_STATE["last_ok"] = time.time()
+            _T_ADV_STATE["rounds"] = int(_T_ADV_STATE.get("rounds") or 0) + 1
             # 全量判断落库（含 hold/不做的）——「为什么其他股票不适合做T」
             # 也要可回看（2026-10-18 用户要求）。失败在 persist 内部吞掉，
             # 不影响推送主流程。
@@ -7057,7 +8397,39 @@ def _t_advisory_loop():
                 for i in acts[:8]:
                     tk = i.get("ticket") or {}
                     act = i.get("action")
-                    if act in t_trading.TREND_ACTIONS:
+                    if act in t_trading.EARLY_ACTIONS:
+                        # 提前抛/反T（2026-12-17）：卖出腿 + 接回腿 + 到期，
+                        # 一次说全 —— 只给建议，下单由本人手动做。
+                        _e = tk.get("early") or {}
+                        _bb = tk.get("buy_back") or {}
+                        if act == "t_early_sell":
+                            lines.append(
+                                "⏳ 提前抛 %s %s %s 卖 %s 股"
+                                "｜跌到 %s 接回（须确认止跌）"
+                                "｜净赚约 %s 元｜%s 前没跌到位就到期认账"
+                                % (i["code"], i.get("name", ""),
+                                   (tk.get("sell") or {}).get("price"),
+                                   (tk.get("sell") or {}).get("shares"),
+                                   _bb.get("price"), tk.get("net"),
+                                   _e.get("deadline")))
+                        elif act == "t_early_buy":
+                            lines.append(
+                                "🧲 接回 %s %s %s 买 %s 股"
+                                "｜已到接回位且确认止跌，这笔做T结清"
+                                % (i["code"], i.get("name", ""),
+                                   _bb.get("price"), tk.get("shares")))
+                        elif act == "t_early_expire":
+                            lines.append(
+                                "⌛ 提前抛到期 %s %s｜没跌到位："
+                                "追回或认作减仓（二选一）"
+                                % (i["code"], i.get("name", "")))
+                        else:
+                            lines.append(
+                                "🛫 提前抛卖飞 %s %s｜现价已高于卖出价 %s："
+                                "追回 %s 股，或认作减仓"
+                                % (i["code"], i.get("name", ""), tk.get("price"),
+                                   i.get("shares_suggest")))
+                        continue
                         sl = tk.get("sell") or {}
                         pnl_txt = ""
                         try:
@@ -7071,6 +8443,16 @@ def _t_advisory_loop():
                             f"{pnl_txt}｜只卖不买回，仓位永久降低")
                         continue
                     b = tk.get("buy_back") or {}
+                    if act == "t_fly":
+                        # 卖飞提醒（2026-12-11）：卖完它反而涨了 —— 提醒追回参考价，
+                        # 但**不下单建议**，买不买他自己定。
+                        lines.append(
+                            "🛫 卖飞 %s %s 现价 %s 已高于你的卖出价 %s（%s 股）"
+                            "｜追回价 %s｜追不追你自己定"
+                            % (i["code"], i.get("name", ""), i.get("price"),
+                               i.get("anchor_price"), i.get("shares_suggest"),
+                               i.get("anchor_price")))
+                        continue
                     if act == "t_sell":
                         lines.append(
                             f"⬆ 高抛 {i['code']} {i.get('name','')} "
@@ -7085,8 +8467,14 @@ def _t_advisory_loop():
                             f"（{i.get('bias_label')}）")
                 _trend = [i for i in acts
                           if i.get("action") in t_trading.TREND_ACTIONS]
-                _title = ("🔁 实盘做T/趋势建议" if _trend
-                          else "🔁 实盘做T建议")
+                _fly = [i for i in acts if i.get("action") == "t_fly"]
+                _early = [i for i in acts
+                          if i.get("action") in t_trading.EARLY_ACTIONS]
+                _title = ("⏳ 实盘提前抛建议" if _early and len(_early) == len(acts)
+                          else ("🔁 实盘做T/趋势建议" if _trend
+                                else ("🛫 实盘卖飞提醒"
+                                      if _fly and len(_fly) == len(acts)
+                                      else "🔁 实盘做T建议")))
                 _n_codes = len({i["code"] for i in acts})
                 _notifier_notify_safe(
                     _title, f"{_n_codes} 只达到门槛：\n" + "\n".join(lines),
@@ -7099,6 +8487,16 @@ def _t_advisory_loop():
             # `sa_t_advisory_log` 的增速随「轮次/天」线性放大。
         except Exception as exc:      # noqa: BLE001
             print(f"[t-adv] loop error: {exc}", flush=True)
+            _T_ADV_STATE["err_count"] = int(_T_ADV_STATE.get("err_count") or 0) + 1
+            _T_ADV_STATE["err_at"] = time.time()
+            _T_ADV_STATE["last_err"] = str(exc)[:300]
+            # 异常必须喊人：只往 stdout 打一行的话，做T引擎可以悄悄
+            # 死一整天（2026-12-15 实测：上午两段交易时段全崩、用户零提醒）。
+            _t_adv_alarm("做T引擎报错",
+                         "实盘做T建议线程异常：%s: %s\n本轮不会给做T建议，"
+                         "引擎可能已停摆。详情看 101 上 stock-advisor 容器日志 [t-adv]。"
+                         % (type(exc).__name__, str(exc)[:200]),
+                         "err:%s:%s" % (type(exc).__name__, str(exc)[:80]))
             time.sleep(120)
 
 
@@ -7638,7 +9036,9 @@ def t_advisory(max_codes: int = 0):
                              "first_date": h.get("first_date")}
                  for h in (_derive_holdings() or [])
                  if int(h.get("net_shares") or 0) > 0}
-    res = t_trading.advisory(deps, tc, positions, max_codes=max_codes)
+    res = t_trading.advisory(deps, tc, positions, max_codes=max_codes,
+                                  risk=_risk_conf(),
+                                  risk_ctx=_risk_ctx(need_fx=True))
     # 全量判断落库（含 hold/不做），用户打开页面看到的与库里存的一致。
     # 落库失败在 persist 内部吞掉，绝不影响建议返回。
     t_trading.persist_advisory(deps, res, "api", tc)
@@ -7657,6 +9057,43 @@ def t_log(days: int = 3, code: str = "", limit_runs: int = 40):
     conf = _conf_section("paper") or {}
     deps = _paper_deps(conf)
     return t_trading.read_log(deps, days=days, code=code, limit_runs=limit_runs)
+
+
+@app.get("/api/t/status")
+def t_status(code: str = "", timeline: int = 12):
+    """做T引擎状态（轻量只读、**秒回**）。
+
+    为什么单独开一个接口（2026-12-17 实测）：/api/t/log 是**回看历史**
+    （重查询），1 天窗口就有 1.26 万行判定记录，整窗拉取把接口拖到 9 分钟
+    以上 ⇒ 微信机器人的 MCP 工具 20s 超时必然踩爆 ⇒ 机器人读不到日志就编出
+    「引擎压根没产出建议」（库里明明每轮都在判）。这个接口只回答三件事：
+      · 引擎在不在跑（后台线程最近一次成功判定、轮数、最近错误）
+      · 最近一轮判了什么（每只票的动作/理由/浮盈）
+      · 指定票最近一次判定与时间线
+    """
+    conf = _conf_section("paper") or {}
+    t_adv_conf = _conf_section("t_adv") or {}
+    st = _T_ADV_STATE
+    now = time.time()
+    last_ok = float(st.get("last_ok") or 0)
+    started = float(st.get("started_at") or 0)
+    engine = {
+        "running": bool(last_ok) and (now - last_ok) <= 20 * 60,
+        "last_ok_at": (datetime.fromtimestamp(last_ok).strftime("%Y-%m-%d %H:%M:%S")
+                       if last_ok else ""),
+        "last_ok_age_s": int(now - last_ok) if last_ok else None,
+        "started_at": (datetime.fromtimestamp(started).strftime("%Y-%m-%d %H:%M:%S")
+                       if started else ""),
+        "rounds": int(st.get("rounds") or 0),
+        "err_count": int(st.get("err_count") or 0),
+        "last_err": (st.get("last_err") or "")[:200],
+        # 开关一并回显，省得机器人再去猜「是不是开关没开」
+        "t_adv_enabled": bool(t_adv_conf.get("enabled", True)),
+        "paper_enabled": bool(conf.get("enabled", False)),
+    }
+    res = t_trading.read_status(_paper_deps(conf), code=code, timeline=timeline)
+    res["engine"] = engine
+    return res
 
 
 # ---------------- 交易评审（只读建议：支持 / 谨慎 / 劝住 / 无法评审） ----------------
@@ -7849,11 +9286,18 @@ def t_record(rec: TRecordIn):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     note = (t_trading.T_TAG + " " + (rec.note or "手动做T")).strip()[:255]
+    # ⚠️ `sa_trades` **没有 name 列**（2026-12-11 实测：这里 SELECT name 直接
+    #    500「column name does not exist」，整个「记一次做T」按钮不可用）。
+    #    名字去持仓推导里取，取不到就用代码本身。
+    name = rec.code
+    try:
+        for _h in (_derive_holdings() or []):
+            if _h.get("code") == rec.code:
+                name = (_h.get("name") or "") or rec.code
+                break
+    except Exception:                   # noqa: BLE001
+        pass
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT name FROM sa_trades WHERE code=%s ORDER BY id DESC LIMIT 1",
-                    (rec.code,))
-        r = cur.fetchone()
-        name = (r[0] if r else "") or rec.code
         cur.execute("""INSERT INTO sa_trades (code, trade_date, side, shares, price, note)
                        VALUES (%s,%s,%s,%s,%s,%s) RETURNING id""",
                     (rec.code, d, rec.side, int(rec.shares), float(rec.price), note))
@@ -9900,6 +11344,434 @@ def discover_new_listings(days: int = 30, only_unwatched: bool = True,
     return {"days": days, "n": len(out), "items": out}
 
 
+# ---------------------------------------------------------------------------
+# 选股打分器（2026-12-15）
+# ---------------------------------------------------------------------------
+# 机制本体在 stock_picker.py（纯计算、可离线测）；这里只负责「喂数据」。
+# 三条纪律（照 AGENTS.md）：
+#   1. 「高胜率」是数字 —— 数字只来自 /api/stock-picker/backtest 的真实回测；
+#      样本不足 30 笔（strategy_gate 同口径）时只说样本不足，不给数字。
+#   2. 缺数据 ≠ 中性分 —— 拿不到就标 missing，不拿 50 分充数。
+#   3. 建议 ≠ 下单 —— 本块**只读**，不写任何账户数据。
+
+_PICKER_BACKTEST_CACHE: dict = {}      # (日期, 关键参数) -> 回测结果
+
+
+def _picker_conf() -> dict:
+    """选股机制配置（顶层 stock_picker: 段）。读不到就用 stock_picker 的默认值。"""
+    return _conf_section("stock_picker") or {}
+
+
+def _hk_sector_conf() -> dict:
+    """港股板块评分配置（顶层 hk_sector: 段）。读不到就用 hk_sector 的默认值。"""
+    return _conf_section("hk_sector") or {}
+
+
+_HK_SECTOR_CACHE: dict = {}       # 配置指纹 -> (取数时刻, 结果)
+
+
+def _hk_sector_bundle(ttl_min: int = 10) -> dict:
+    """港股板块分 + 健康度（默认缓存 10 分钟）。
+
+    为什么缓存：算一次要读 1 万行港股日线 + 合成上百个板块指数，
+    而港股板块分一天变一次就够；每次扫描都重算会把只读端点拖慢。
+    """
+    conf = _hk_sector_conf()
+    key = json.dumps(conf, sort_keys=True, default=str)
+    hit = _HK_SECTOR_CACHE.get(key)
+    now = time.time()
+    if hit and (now - hit[0]) < max(1, int(ttl_min)) * 60:
+        return hit[1]
+    try:
+        out = hk_sector.load_board_scores(get_conn, conf)
+    except Exception as exc:                       # noqa: BLE001
+        print("[picker] 港股板块评分失败: %s" % str(exc)[:150])
+        out = {"scores": {}, "health": {"as_of": "", "stale": True,
+                                        "error": str(exc)[:200]}}
+    _HK_SECTOR_CACHE[key] = (now, out)
+    return out
+
+
+def _hk_sector_loop():
+    """港股板块归属采集线程（东财 slist -> sa_hk_stock_boards）。
+
+    为什么单独一个线程：港股板块归属只能一只只查（板块指数行情在 101 上取不到），
+    109 只港股一轮约 1 分钟，放在后台跑，扫描时不阻塞。
+    """
+    conf = _hk_sector_conf()
+    try:
+        hk_sector.collect_loop(get_conn, sector_mod.fetch_stock_boards, conf)
+    except Exception as exc:                       # noqa: BLE001
+        print("[hk_sector] 采集线程退出: %s: %s" % (type(exc).__name__, str(exc)[:150]))
+
+
+def _picker_universe(cur) -> list[dict]:
+    """打分池 = 自选股 + 候选池高分票（去重）。
+
+    为什么不是全市场 5000 只：每只票都要取行情/基本面/均线/板块，
+    全市场会把只读端点拖成分钟级；而「用户盯着的 + 系统挖出来的」
+    才是这个机制的真实使用场景。
+    """
+    out: list = []
+    seen = set()
+    cur.execute("SELECT code, name FROM sa_watchlist ORDER BY code")
+    for code, name in cur.fetchall():
+        if code:
+            out.append({"code": code, "name": name or "", "source": "watchlist"})
+            seen.add(code)
+    try:
+        cur.execute("""SELECT code, name, score FROM sa_discover_candidates
+                        WHERE status = 'new' ORDER BY score DESC NULLS LAST LIMIT 60""")
+        for code, name, score in cur.fetchall():
+            if code and code not in seen:
+                out.append({"code": code, "name": name or "", "source": "discover",
+                            "discover_score": float(score) if score is not None else None})
+                seen.add(code)
+    except Exception as exc:                   # noqa: BLE001
+        print("[picker] 候选池读取失败: %s" % str(exc)[:120])
+    return out
+
+
+def _picker_deps(conf: dict, run_backtest: bool = True) -> dict:
+    """给 stock_picker 注入依赖。**全部只读**。
+
+    契约见 stock_picker.collect() 的注释 —— 离线测试用假实现替换同一批键。
+    """
+    qcache: dict = {}
+
+    def _watchlist():
+        with get_conn() as conn, conn.cursor() as cur:
+            return _picker_universe(cur)
+
+    def _quotes(codes):
+        codes = list(codes)
+        qcache.update(fetch_quotes(codes))
+        return qcache
+
+    def _fundamentals(codes):
+        codes = list(codes)
+        quotes = qcache or fetch_quotes(codes)
+        dps_map = {}
+        try:
+            payload = _svc_get("/dividend", {"codes": ",".join(codes)}, timeout=45)
+            dps_map = payload.get("dividends") or {}
+        except Exception as exc:               # noqa: BLE001
+            # 分红/财务源挂掉 -> 增长与股息列缺失（那一项会按「缺字段」处理，不是 0 分）
+            print("[picker] 分红/财务源失败: %s" % str(exc)[:120])
+        out = {}
+        for c in codes:
+            out[c] = watch_fundamental.fundamental_row(quotes.get(c) or {}, dps_map.get(c))
+        return out
+
+    def _ma(codes):
+        try:
+            kmap = watch_fluct.fetch_klines(_da_kline, list(codes))
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 均线取数失败: %s" % str(exc)[:120])
+            return {}
+        out = {}
+        for c in codes:
+            closes = [p for _, p in watch_fluct.parse_series(kmap.get(c))]
+            out[c] = {f"ma{n}": watch_fluct.ma_last(closes, n)
+                      for n in (5, 10, 20, 30, 60)}
+        return out
+
+    def _boards(codes):
+        """个股 -> 所属板块。**分批取**：stock_board_exposure 一次最多 30 只，
+        整池 100+ 只时不分批的话，后面的票会静默没有板块（会被当成「没有板块数据」）。
+        """
+        codes = list(codes)
+        out: dict = {}
+        for i in range(0, len(codes), 30):
+            try:
+                out.update(sector_mod.stock_board_exposure(codes[i:i + 30]) or {})
+            except Exception as exc:           # noqa: BLE001
+                print("[picker] 板块归属读取失败: %s" % str(exc)[:120])
+        return out
+
+    def _sector_health():
+        """板块数据的新鲜度。**stale 与 healthy 必须一起看**：
+        healthy 只看连续失败次数，9 天前的快照 healthy 仍是 True（2026-12-15 实测）。
+        """
+        h: dict = {}
+        try:
+            h = dict(sector_mod.collect_health() or {})
+        except Exception as exc:               # noqa: BLE001
+            h = {"healthy": False, "error": str(exc)[:120]}
+        try:
+            ov = sector_mod.build_overview(with_details=False) or {}
+            h["snap_date"] = ov.get("snap_date") or h.get("latest_snap_date") or ""
+            if ov.get("stale_days") is not None:
+                h["stale_days"] = ov.get("stale_days")
+            h["stale"] = bool(ov.get("stale")) or bool(h.get("stale"))
+            h["stale_note"] = ov.get("stale_note") or ""
+        except Exception as exc:               # noqa: BLE001
+            h.setdefault("error", str(exc)[:120])
+        # 港股板块的新鲜度**单独算**：它看的是 sa_hk_kline，不是 A 股板块快照
+        hk = _hk_sector_bundle()
+        h["hk"] = hk.get("health") or {}
+        return h
+
+    def _sector_scores():
+        """板块评分（0~100）。
+
+        A 股：sector 官方口径（涨幅40+资金30+涨停20+动量10，data_service 算好）。
+        港股：**没有现成口径** —— data_service 没有港股板块，东财也没有港股板块指数行情
+        （101 实测 secid 全 null），只有「个股 -> 板块归属」；所以用 hk_sector 自算
+        （涨幅40+量能30+动量10，**涨停家数不计** —— 港股无涨跌停）。
+        两边**不是同一把尺子**，各自带 note 说明口径，别混着比。
+        """
+        out: dict = {}
+        try:
+            ov = sector_mod.build_overview(with_details=True) or {}
+            out.update({b.get("code"): b for b in (ov.get("boards") or []) if b.get("code")})
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 板块概览失败: %s" % str(exc)[:120])
+        hk = _hk_sector_bundle()
+        for code, info in (hk.get("scores") or {}).items():
+            row = dict(info)
+            row["market"] = "hk"
+            out[code] = row
+        return out
+
+    def _factor():
+        try:
+            with get_conn() as conn, conn.cursor() as cur:
+                r = factor_zoo.load_latest_all(cur)
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 因子快照读取失败: %s" % str(exc)[:120])
+            return {"as_of": "", "codes": {}}
+        d = (r or {}).get("data") or {}
+        return {"as_of": d.get("as_of") or "", "codes": d.get("codes") or {}}
+
+    def _market_temp():
+        try:
+            d = market_temperature.read() or {}
+        except Exception as exc:               # noqa: BLE001
+            return {"temp": None, "band": {"key": "na", "label": "无数据"},
+                    "as_of": "", "error": str(exc)[:120]}
+        if not d or d.get("error"):
+            # read() 出错时返回 {"error": ...} 而不是 None —— 别把「报错」当「有数据但为空」
+            return {"temp": None, "band": {"key": "na", "label": "无数据"},
+                    "as_of": "", "error": str((d or {}).get("error") or "无数据")[:120]}
+        mk = None
+        for m in (d.get("markets") or []):
+            if m.get("group") == "a":
+                mk = m
+                break
+        mk = mk or (d.get("markets") or [{}])[0] or {}
+        return {"temp": mk.get("temp"), "band": mk.get("band") or {},
+                "as_of": d.get("as_of") or "", "prev_temp": mk.get("prev_temp"),
+                "group": mk.get("group") or "a"}
+
+    def _news(codes, days):
+        out: dict = {}
+        codes = list(codes)
+        if not codes:
+            return out
+        try:
+            with get_conn() as conn, conn.cursor(
+                    cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT n.url, n.title, n.source, n.media, n.publish_time,
+                           n.sentiment, COALESCE(r.code, n.code) AS code
+                      FROM sa_news n
+                      LEFT JOIN sa_news_related r ON r.url = n.url
+                     WHERE (n.code = ANY(%s) OR r.code = ANY(%s))
+                       AND n.publish_time IS NOT NULL
+                       AND n.publish_time >= now() - make_interval(days => %s)
+                     ORDER BY n.publish_time DESC
+                     LIMIT 400
+                """, (codes, codes, int(days)))
+                rows = cur.fetchall()
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 新闻读取失败: %s" % str(exc)[:120])
+            return out
+        for r in rows:
+            code = r.get("code")
+            if not code:
+                continue
+            pt = r.get("publish_time")
+            out.setdefault(code, []).append({
+                "title": r.get("title") or "", "source": r.get("source") or "",
+                "media": r.get("media") or "", "url": r.get("url") or "",
+                "publish_time": pt.isoformat() if pt else "",
+                "sentiment": r.get("sentiment") or ""})
+        return out
+
+    def _candidates(limit):
+        try:
+            return stock_discovery.list_candidates(_discover_deps(), status="new",
+                                                   limit=limit)
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 候选池原文证据读取失败: %s" % str(exc)[:120])
+            return []
+
+    def _trade_wins():
+        try:
+            with get_conn() as conn, conn.cursor(
+                    cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute("""SELECT code, trade_date, side, shares, price
+                                 FROM sa_trades ORDER BY code, trade_date""")
+                rows = [dict(r) for r in cur.fetchall()]
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 成交记录读取失败: %s" % str(exc)[:120])
+            return {}
+        return stock_picker.compute_trade_wins(rows, conf)
+
+    def _holdings():
+        try:
+            return _holdings_with_pnl(_derive_holdings())
+        except Exception as exc:               # noqa: BLE001
+            print("[picker] 持仓读取失败: %s" % str(exc)[:120])
+            return []
+
+    def _backtest():
+        return _picker_run_backtest(conf) if run_backtest else None
+
+    return {"watchlist": _watchlist, "quotes": _quotes, "fundamentals": _fundamentals,
+            "ma": _ma, "boards": _boards, "sector_health": _sector_health,
+            "sector_scores": _sector_scores, "factor": _factor,
+            "market_temp": _market_temp, "news": _news, "candidates": _candidates,
+            "trade_wins": _trade_wins, "holdings": _holdings,
+            "risk_conf": lambda: _risk_conf(), "backtest": _backtest}
+
+
+def _picker_run_backtest(conf: dict) -> dict:
+    """真实回测：库里的日线 + 估值 → 月频截面选票 → 统计**卖出笔数**胜率。
+
+    样本不足 30 笔时**不给胜率数字**（与 strategy_gate 同口径）。
+    数据区间以库里实际有的为准（当前日线只到 2026-09-30，输出里会写明）。
+    """
+    key = (datetime.now().strftime("%Y-%m-%d"), conf.get("backtest_top_n"),
+           conf.get("momentum_days"), conf.get("hold_days"), conf.get("cost_bps"),
+           conf.get("backtest_start"))
+    cached = _PICKER_BACKTEST_CACHE.get(key)
+    if cached:
+        return cached
+    start = str(conf.get("backtest_start") or "")
+    if not start:
+        start = (datetime.now() - timedelta(days=730)).strftime("%Y-%m-%d")
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute("SELECT code FROM sa_watchlist")
+        codes = [r[0] for r in cur.fetchall() if r[0]]
+        try:
+            cur.execute("""SELECT code FROM sa_discover_candidates
+                            WHERE status = 'new' ORDER BY score DESC NULLS LAST LIMIT 100""")
+            for (c,) in cur.fetchall():
+                if c and c not in codes:
+                    codes.append(c)
+        except Exception:                      # noqa: BLE001
+            pass
+        if not codes:
+            return {"status": "insufficient", "n_trades": 0,
+                    "note": "库里没有可回测的标的（自选与候选池都是空）"}
+        cur.execute("""SELECT code, trade_date, close FROM sa_market_kline
+                        WHERE code = ANY(%s) AND close IS NOT NULL AND trade_date >= %s
+                        ORDER BY code, trade_date""", (codes, start))
+        prices_a: dict = {}
+        for code, d, close in cur.fetchall():
+            # NUMERIC 回来是 Decimal，和 float 混算会 TypeError（2026-09-16 实炸过）
+            prices_a.setdefault(code, {})[str(d)] = float(close)
+        # 港股：**单独一张表** sa_hk_kline（factor_zoo.ensure_tables 建表）。
+        # 绝不能混进 sa_market_kline —— volume 单位（股 vs 手）不同，
+        # A 股回测会把 5 位港股代码当成 A 股标的选进来。
+        prices_hk: dict = {}
+        try:
+            cur.execute("""SELECT code, trade_date, close FROM sa_hk_kline
+                            WHERE close IS NOT NULL AND trade_date >= %s
+                            ORDER BY code, trade_date""", (start,))
+            for code, d, close in cur.fetchall():
+                prices_hk.setdefault(code, {})[str(d)] = float(close)
+        except Exception as exc:                   # noqa: BLE001
+            print("[picker] 港股日线读取失败: %s" % str(exc)[:120])
+        cur.execute("""SELECT code, trade_date, pe_ttm FROM sa_stock_valuation
+                        WHERE code = ANY(%s) AND pe_ttm IS NOT NULL AND pe_ttm > 0
+                          AND trade_date >= %s
+                        ORDER BY code, trade_date""", (codes, start))
+        vals: dict = {}
+        for code, d, pe in cur.fetchall():
+            vals.setdefault(code, {})[str(d)] = float(pe)
+    # **分市场各做一次截面**：A 股「动量+低PE」，港股没有历史估值 -> 纯动量。
+    # 两个市场成分不同、交易日历也不同，混在一起做截面等于拿两把尺子量同一张表。
+    picks_a = stock_picker.build_historical_picks(prices_a, vals, conf)
+    picks_hk = stock_picker.build_historical_picks(prices_hk, {}, conf)
+    picks = picks_a + picks_hk
+    prices: dict = dict(prices_a)
+    prices.update(prices_hk)
+    bt = stock_picker.backtest_score(picks, prices, conf)
+    bt["rule"] = ("月频截面，**分市场各算各的**：A股 = %d 日动量 z + 截面低 PE z 各 50%%，"
+                  "取前 %d 只；港股 = 库里没有历史估值（sa_stock_valuation 只有 A 股）"
+                  "只能纯动量 %d 日，取前 %d 只；持有 %d 个交易日"
+                  % (int(conf.get("momentum_days") or 60),
+                     int(conf.get("backtest_top_n") or 5),
+                     int(conf.get("momentum_days") or 60),
+                     int(conf.get("backtest_top_n") or 5),
+                     int(conf.get("hold_days") or 10)))
+    dates = [p["date"] for p in picks]
+    bt["data_range"] = ("%s ~ %s" % (min(dates), max(dates))) if dates else ""
+    bt["n_codes"] = len(prices)
+    bt["n_codes_by_market"] = {"a": len(prices_a), "hk": len(prices_hk)}
+    n_hk_univ = len([c for c in codes if len(str(c)) == 5])
+    n_hk_univ_data = len([c for c in codes if len(str(c)) == 5 and c in prices_hk])
+    bt["pool_note"] = ("A股回测池 = 自选 + 候选池（%d 只有日线）；"
+                       "港股回测池 = sa_hk_kline 全池（%d 只）—— 不是自选池："
+                       "自选+候选池里的港股只有 %d 只、其中 %d 只有日线，做不出横截面"
+                       % (len(prices_a), len(prices_hk), n_hk_univ, n_hk_univ_data))
+    bt["n_picks"] = len(picks)
+    bt["n_picks_by_market"] = {"a": len(picks_a), "hk": len(picks_hk)}
+    _PICKER_BACKTEST_CACHE[key] = bt
+    return bt
+
+
+@app.get("/api/stock-picker/scan")
+def stock_picker_scan(top: int = 0, backtest: int = 1):
+    """选股打分：候选池 + 每只票的分项得分 + 买/等/不买的建议。**只读**。
+
+    top=0 表示用配置里的 top_n；backtest=0 表示跳过回测（回测较慢）。
+    """
+    conf = stock_picker.conf_of(_picker_conf())
+    if top:
+        conf["top_n"] = int(top)
+    return stock_picker.scan(_picker_deps(conf, run_backtest=bool(backtest)), conf)
+
+
+@app.get("/api/hk-sector/boards")
+def hk_sector_boards():
+    """港股板块评分（自算口径）。**只读**。
+
+    为什么单独一个端点：港股板块分是**另一把尺子**（涨幅40+量能30+动量10，
+    涨停家数不计 —— 港股无涨跌停），要能单独看到口径说明，
+    不能混进 A 股板块列表让人直接比大小。
+    """
+    out = _hk_sector_bundle()
+    scores = out.get("scores") or {}
+    items = sorted(scores.values(), key=lambda x: -(x.get("score") or 0))
+    return {"ok": True,
+            "as_of": (out.get("health") or {}).get("as_of") or "",
+            "health": out.get("health") or {},
+            "n": len(items),
+            "items": items[:60],
+            "disclaimer": "港股板块分为自算口径（成分等权合成指数），"
+                          "与 A 股板块分不是同一把尺子，不可直接比较；"
+                          "仅供建议，不构成下单指令。"}
+
+
+@app.get("/api/stock-picker/backtest")
+def stock_picker_backtest():
+    """本机制的真实回测 —— **胜率数字只从这儿来**。
+
+    样本不足 30 笔时只返回「样本不足」，不给胜率数字（strategy_gate 同口径）。
+    """
+    conf = stock_picker.conf_of(_picker_conf())
+    bt = _picker_run_backtest(conf)
+    return {"ok": True, "backtest": bt,
+            "win_rate": stock_picker.win_rate_note(bt),
+            "rule": bt.get("rule") or "",
+            "data_range": bt.get("data_range") or "",
+            "disclaimer": stock_picker.DISCLAIMER}
+
+
 @app.post("/api/paper/strategies/scan")
 def paper_strategy_scan():
     """手动触发一次扫描。与守护线程复用同一个函数，运行态也会更新。"""
@@ -11347,9 +13219,14 @@ def _wx_deps() -> dict:
 
 @app.get("/api/notify/wx/inbound")
 def notify_wx_inbound_status():
-    """入站轮询状态：有没有在跑、最近收到什么、上次回什么。"""
+    """入站轮询状态：有没有在跑、最近收到什么、上次回什么。
+
+    `session` = 出站会话健康度（notifier.wx_session_status）：推送一直
+    `prepare failed` 时这里能直接看到「断了多久、怎么恢复」，不用翻日志。
+    """
     return {"inbound": wx_inbound.get_status(), "chat": wx_chat.get_status(),
             "commands": wx_commands.get_status(),
+            "session": notifier.wx_session_status(),
             "supported": sorted(set(wx_commands.ALIASES.values()))}
 
 
@@ -13602,6 +15479,7 @@ if _BOOTSTRAP:
 if _BOOTSTRAP:
     for _mod_name, _mod, _tbl in (
             ("持仓锚点", account_anchors, "sa_account_anchors"),
+            ("需求池", demands, "sa_demands"),
             ("银证转账", broker_cash, "sa_broker_cash_flows"),
             ("锚定配置", watch_anchor, "sa_watch_anchor_targets/bindings")):
         try:
@@ -13611,20 +15489,6 @@ if _BOOTSTRAP:
         except Exception as exc:
             _mod.configure_db(None)
             print(f"[{_mod_name}] 落库初始化失败，保持文件后端: {exc}", flush=True)
-
-# 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
-# 与快照/侧车同款——DDL 建好后注入 DB 工厂，排期/板块映射都读写
-# sa_earnings_events / sa_earnings_map / sa_earnings_state；侧车 JSON 只在库空时
-# 导入一次（只插不覆盖）。DB 不可用则退回文件后端，不阻断启动。
-if _BOOTSTRAP:
-    try:
-        earnings_sync.configure_db(get_conn)
-        _ea_added, _ea_skipped = earnings_sync.migrate_file_to_db()
-        print(f"[earnings] 存储=postgres/sa_earnings_events 迁移新增 {_ea_added} "
-              f"跳过 {_ea_skipped}", flush=True)
-    except Exception as exc:
-        earnings_sync.configure_db(None)
-        print(f"[earnings] 落库初始化失败，保持文件后端: {exc}", flush=True)
 
 # 币圈白名单/行情表（幂等 DDL + 8 只种子合约，ON CONFLICT DO NOTHING）
 if _BOOTSTRAP:
@@ -13704,6 +15568,52 @@ if _BOOTSTRAP:
         print(f"[wx] notifystart 未成功（{_wx_session_state.get('error')}），"
               f"微信推送可能失败", flush=True)
 
+# ---------------- 交易理由蒸馏（每日自动，2026-12-15 用户裁决「每天定时自动跑」） ----------------
+# 输入：每笔实盘交易**人工手写**的理由 + FIFO 配对后的已实现盈亏。
+# 输出：sa_trade_lessons 里的交易教训；**只有被采纳（adopted）的才回注到 agent 上下文**。
+# 不自动下单、不自动采纳 —— 教训只是建议层，采纳与否由本人决定。
+
+
+def _trade_distill_conf() -> dict:
+    """trade_reason 段（config.yaml 顶层）。缺段/坏值 → 走默认。"""
+    c = _conf_section("trade_reason")
+    return {"enabled": bool(c.get("enabled", True)),
+            "distill_time": str(c.get("distill_time") or "18:10")}
+
+
+def _trade_distill_loop():
+    """每天到点跑一次「人工理由 → 交易教训」蒸馏。
+
+    每 5 分钟醒一次：**到点**且**今天还没蒸馏过**才跑。
+    「今天跑过没有」看 sa_trade_lessons 的 lesson_date —— 所以重启容器不会重复跑，
+    错过了点（容器当时没开）当天晚些时候会补跑一次。
+    """
+    while True:
+        try:
+            conf = _trade_distill_conf()
+            if conf.get("enabled"):
+                hhmm = _parse_hhmm(conf.get("distill_time"))
+                now = datetime.now()
+                if hhmm and (now.hour, now.minute) >= hhmm:
+                    if not trade_reason.distilled_today():
+                        try:
+                            res = trade_reason.distil_now()
+                            print("[trade-reason] 蒸馏: %s" % res, flush=True)
+                            if res.get("ok") and res.get("titles"):
+                                notifier.notify(
+                                    "交易理由蒸馏完成",
+                                    "新提炼 %d 条教训（采纳后才会进 agent 上下文）：\n%s"
+                                    % (len(res["titles"]),
+                                       "\n".join("- %s" % t for t in res["titles"])),
+                                    event="trade_reason")
+                        except Exception as exc:  # noqa: BLE001
+                            print("[trade-reason] 蒸馏失败: %s: %s"
+                                  % (type(exc).__name__, exc), flush=True)
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(300)
+
+
 # 自动新闻抓取后台线程（fetch_interval_minutes=0 时轮内直接跳过）
 _start_daemon(_auto_fetch_loop, "sa_auto_fetch")
 
@@ -13720,11 +15630,21 @@ _start_daemon(_xhs_auto_loop, "sa_xhs")
 # 多主体：zai→02513、minimax→00100；model_watch.interval_minutes=0 时轮内直接跳过）
 _start_daemon(_model_watch_loop, "sa_model_watch")
 
+# 交易理由蒸馏后台线程（每天一次，跑到点且今天没跑过才执行）
+_start_daemon(_trade_distill_loop, "sa_trade_distill")
+
+# 每日总资产「盘中最高/最低」落库守护线程（收盘后补算最近 5 个交易日，
+# 防腾讯 5 日窗口滚过后那天的极值永久丢失）
+_start_daemon(_intraday_range_loop, "sa_intraday_range")
+
 # 止盈策略监控后台线程（交易时段每 60s 扫一次，触发即通知）
 _start_daemon(_strategy_loop, "sa_strategy")
 
 # 板块轮动快照后台线程（交易日收盘后自动采集当日板块全量，供轮动分析）
 _start_daemon(sector_mod._sector_auto_loop, "sa_sector")
+
+# 港股板块归属采集线程（东财 slist 逐票查归属 -> sa_hk_stock_boards，港股板块分靠它）
+_start_daemon(_hk_sector_loop, "sa_hk_sector")
 
 # 板块盘中监控线程（交易时段每 5 分钟采样 + 急拉/涨停骤增预警；config.yaml sector 段可配）
 _start_daemon(sector_mod._intraday_loop, "sa_intraday")
@@ -13735,7 +15655,7 @@ _start_daemon(_withdrawal_loop, "sa_withdrawal")
 # 财经日历盘前提醒线程（交易日早 8–12 点窗口，今明事件/重要预告推微信）
 _start_daemon(_calendar_loop, "sa_calendar")
 
-# 宏观数据同步线程（国内外重大数据公布时间 → data/econ_sync.json，默认每日一轮）
+# CPI 排期同步线程（中/美 CPI 公布时间 → data/econ_sync.json，默认每日一轮）
 _start_daemon(_econ_sync_loop, "sa_econ_sync")
 
 # 财报披露前/后避险预案线程（持仓 ∩ 预约披露日窗口：披露前推 if/else 分支，
@@ -13777,10 +15697,8 @@ if _IS_REPLICA:
     import daily_pnl as _daily_pnl_mod
     _notifier_mod.SUPPRESS = True
     _daily_pnl_mod.INHIBIT = True
-    # 财报排期：replica 只读，不回写排期/映射（否则会用本机的旧副本覆盖 primary）
-    earnings_sync.SUPPRESS = True
     print("[instance] role=replica（只读调试实例）：通知已抑制、模拟盘不跑、"
-          "落库不失效、财报排期不写库", flush=True)
+          "落库不失效", flush=True)
 else:
     print(f"[instance] role={_INSTANCE_ROLE}", flush=True)
 
@@ -13793,6 +15711,27 @@ _start_daemon(_paper_strategy_loop, "sa_paper_strategy")
 # 你没看页面就错过了，而做T本来就是抓瞬时波动。
 # 只在「有可执行单」且「与上次通知的集合不同」时推，否则噪音等于没报警。
 _start_daemon(_t_advisory_loop, "sa_t_advisory")
+
+# 做T引擎看门狗（2026-12-15）：交易时段内引擎不跑就喊人。
+_start_daemon(_t_adv_watchdog, "sa_t_adv_watchdog")
+
+# 上线自检守护线程（2026-12-15）：周期跑全量自检 → 落库 → 有 blocker 推微信。
+# 与「启动自检」（_selfcheck_engine_contracts）分工：那个只查跨模块签名、
+# 跑一次；这个是**持续**的，能发现「上线时好的、跑一小时后坏了」。
+_start_daemon(_selfcheck_loop, "sa_selfcheck")
+
+# 启动自检：跨模块调用签名必须对得上（2026-12-15 事故根因是「半补丁部署」）。
+try:
+    _problems = _selfcheck_engine_contracts()
+    if _problems:
+        print("[selfcheck] 跨模块签名不一致: " + " | ".join(_problems), flush=True)
+        _notifier_notify_safe(
+            "部署版本不一致",
+            "以下跨模块调用的参数对不上，相关引擎可能直接报错停摆：\n"
+            + "\n".join("· " + p for p in _problems),
+            event="t_advisory")
+except Exception as exc:
+    print(f"[selfcheck] 自检异常: {exc}", flush=True)
 
 # 聚宽策略每日结论线程（2026-10-23）。**只出结论、绝不下单**：按每套策略
 # 的前置条件跑最后一个交易日，给出「买/卖哪只、多少股」，汇总后推通知。
@@ -13832,7 +15771,17 @@ _start_daemon(_inst_loop, "sa_inst")
 # 微信入站长轮询线程（wx_inbound.py + wx_chat.py）。
 # 它同时负责**给 iLink token 保活** —— 没有持续的长轮询，token 几小时内就会失效，
 # 所以即使把 wx_chat.enabled 关掉，这个线程也不能停。
-_start_daemon(wx_chat.run_forever, "sa_wx_inbound", args=(_wx_deps(),))
+#
+# 🔴 只有 primary 才轮询（2026-12-06）：两个实例拿同一个 bot_token（凭据在云库
+# sa_wx_ilink 共享）同时长轮询，会抢同一条 getupdates 队列、交替推进同一个游标 ——
+# 表现就是「微信机器人自动断开 / 消息时有时无」，而且 replica 还会自己回一遍
+# 造成重复回复（replica 只抑制了 notifier，wx_inbound.send_text 是直连 iLink 的）。
+# replica 的网页与 API 仍全部可用，只是不碰微信通道。
+if not _IS_REPLICA:
+    _start_daemon(wx_chat.run_forever, "sa_wx_inbound", args=(_wx_deps(),))
+else:
+    print("[instance] replica：不启动微信入站长轮询（避免与 primary 抢 iLink 会话）",
+          flush=True)
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8686)

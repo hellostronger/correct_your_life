@@ -133,6 +133,60 @@ def extract_text(msg: dict) -> str:
     return "\n".join(out)
 
 
+def extract_images(msg: dict) -> list:
+    """抽出消息里的图片 item（type=2 = MessageItemType.IMAGE）。
+
+    微信的图片**一直都在消息体里**（image_item.media.encrypt_query_param 等），
+    以前这里是直接丢掉 —— 所以 bot 只能回「没收到截图」。
+    真正的取图在 wx_media.py（CDN 下载 + AES-128-ECB 解密）。
+    """
+    import wx_media
+    return wx_media.image_items(msg)
+
+
+def _image_block(images: list) -> str:
+    """把图片取回来 + 读出内容，生成给 agent 的文本块。
+
+    agent（nanobot）只收纯文本，所以图片必须先转成文字：下载解密 → 视觉模型
+    （web_chat.describe_image，MiniMax-M3.1-Flash）读内容。
+
+    **取不到就如实说取不到**：绝不能编「我看到一张截图」—— 那会让模型对着空气
+    回答，比明说失败更糟。
+    """
+    parts = []
+    for img in (images or [])[:2]:        # 一次最多看 2 张，别让长轮询卡住
+        try:
+            import wx_media
+            raw = wx_media.download_image(img)
+        except Exception as exc:          # noqa: BLE001
+            print(f"[wx-in] 图片下载/解密失败: {type(exc).__name__}: {exc}", flush=True)
+            parts.append("[用户发来一张图片，但这次没能取到内容：%s]"
+                         % str(exc)[:100])
+            continue
+        fname = ""
+        try:
+            import wx_media
+            fname = wx_media.save_image(raw)
+        except Exception as exc:          # noqa: BLE001
+            print(f"[wx-in] 图片落盘失败（不影响识别）: {exc}", flush=True)
+        note, vmodel = None, None
+        try:
+            import web_chat
+            note, vmodel = web_chat.describe_image(raw, web_chat.load_conf())
+        except Exception as exc:          # noqa: BLE001
+            print(f"[wx-in] 图片识别失败: {type(exc).__name__}: {exc}", flush=True)
+        if note:
+            # 把落盘文件名一并给出 —— bot 记账时要靠它把截图挂成存证
+            parts.append("[用户发来的一张图片（原件 %s），视觉模型 %s 识别如下"
+                         "（可能看错，仅供参考，不要当事实复述）]:\n%s"
+                         % (fname or "未落盘", vmodel or "?", note))
+        else:
+            parts.append("[用户发来的一张图片，但这次没能识别出内容"
+                         "（你看不到图）——请如实告诉用户识别失败，"
+                         "可请他用文字描述或稍后重发一次。]")
+    return "\n\n".join(parts)
+
+
 def describe_media(msg: dict) -> str:
     """媒体消息的占位描述（只用于日志和页面展示，不进 LLM）。"""
     kinds = {2: "图片", 3: "语音", 4: "文件", 5: "视频"}
@@ -210,6 +264,13 @@ def poll_once(deps: dict, reply_fn=None) -> dict:
             record_inbound_context(user_id, ctx)      # 缓存了，出站就能挂对对话
         text = extract_text(msg)
         media = describe_media(msg)
+        images = extract_images(msg)
+        if images:
+            # 图片在消息体里一直都有（image_item），以前直接丢掉 → bot 只能
+            # 说「没收到截图」。现在取回来 + 读成文字，和网页端一个口径。
+            block = _image_block(images)
+            if block:
+                text = (block + "\n\n用户的话：" + text) if text else block
         if not text:
             if media:
                 _set(last_inbound={"user": user_id, "text": f"[{media}]", "ts":

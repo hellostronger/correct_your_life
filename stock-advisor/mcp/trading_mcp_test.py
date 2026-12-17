@@ -109,9 +109,18 @@ import trading_mcp as TM  # noqa: E402
 # ---------------- 1. 工具注册面 ----------------
 ck("watchlist_add" in _FakeFastMCP.registered, "watchlist_add 已注册为 MCP 工具")
 expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add",
-          "stock_news", "mp_articles", "t_log", "account_summary",
-          "trade_summary", "paper_status"}
-ck(set(_FakeFastMCP.registered) == expect, f"注册集恰好 10 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+          "stock_news", "mp_articles", "t_log",
+          "trade_summary", "paper_status", "t_engine_status",
+          # 以下工具是 2026-11 之后陆续加的，断言一直没跟上（2026-12-17 修）
+          "chip_distribution", "inst_signals", "market_context", "market_quotes",
+          "paper_status", "sector_rank", "stock_candidates", "stock_screen",
+          "trade_add", "trade_amend", "trade_delete", "trade_distill",
+          "trade_lessons", "trade_list", "trade_reason_list", "trade_review",
+          "trade_set_reason"}
+ck(set(_FakeFastMCP.registered) == expect,
+   f"注册集与工具清单一致（实际 {len(set(_FakeFastMCP.registered))} 个）")
+ck("t_engine_status" in _FakeFastMCP.registered,
+   "t_engine_status 已注册（判断做T引擎死活用它，不用 t_log 试）")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -153,12 +162,12 @@ out = json.loads(TM.watchlist_add("   "))
 ck("error" in out and len(_FakeRequests.calls) == 0, "空 code 直接拒绝，不发请求")
 
 # ---------------- 4. _cap 截断纪律 ----------------
-_FakeRequests.next_resp = _FakeResp(payload={"code": "x", "blob": "字" * 9000})
+_FakeRequests.next_resp = _FakeResp(payload={"code": "x", "blob": "字" * (TM._MAX_CHARS + 500)})
 out = TM.watchlist_add("300676")
 import re as _re
 m = _re.search(r"原 (\d+) 字符", out)
 ck(m is not None and int(m.group(1)) > TM._MAX_CHARS and "截断" in out,
-   "超限响应截断并标注真实原长（>6000，不靠心算的具体数字）")
+   "超限响应截断并标注真实原长（按当前 _MAX_CHARS 构造，不写死数字）")
 
 # ---------------- 5. 红线静态断言（AST 级，数子串会撞 docstring） ----------------
 src = (BASE / "trading_mcp.py").read_text(encoding="utf-8-sig")
@@ -174,15 +183,39 @@ for node in ast.walk(tree):
         names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
         app_imports |= {n for n in names if n == "app" or n.startswith("app.")}
 
-ck(not write_attrs, f"无 delete/put/patch/request 调用，实际 {write_attrs or '无'}")
+# 写操作白名单：2026-12-13 起用户裁决放开「记账/矫正/写理由/蒸馏」，所以红线
+# 不再是「零写操作」，而是「**写操作只出现在这几个工具里，其余工具全只读**」。
+# （2026-12-17 修：断言还停在只有 watchlist_add 一个写操作的旧契约）
+WRITE_TOOLS_EXPECTED = {"watchlist_add", "trade_add", "trade_delete",
+                        "trade_amend", "trade_set_reason", "trade_distill"}
+
+
+def _is_tool(node):
+    for d in node.decorator_list:
+        fn = d.func if isinstance(d, ast.Call) else d
+        if getattr(fn, "attr", None) == "tool":
+            return True
+    return False
+
+
+write_tools = set()
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and _is_tool(node):
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            f = sub.func
+            if isinstance(f, ast.Name) and f.id in {"_post", "_patch", "_delete", "_put"}:
+                write_tools.add(node.name)
+            elif isinstance(f, ast.Attribute) and f.attr in {"post", "patch", "delete", "put"}:
+                write_tools.add(node.name)
+ck(write_tools == WRITE_TOOLS_EXPECTED,
+   f"写操作只出现在白名单工具里，实际 {sorted(write_tools)}")
 ck(not app_imports, f"不 import app，实际 {app_imports or '无'}")
 
-post_sites = [n for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_post"]
-ck(len(post_sites) == 1, f"全文件只有 1 处 _post 调用点（watchlist_add），实际 {len(post_sites)}")
-
 mod_doc = ast.get_docstring(tree) or ""
-ck("唯一写操作" in mod_doc and "watchlist_add" in mod_doc, "模块头声明唯一写操作")
+ck(all(t in mod_doc for t in WRITE_TOOLS_EXPECTED),
+   "模块头声明了全部写操作工具")
 ck("不下单" in mod_doc and "不 import app" in mod_doc, "红线其余部分保持")
 
 tool_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "watchlist_add")

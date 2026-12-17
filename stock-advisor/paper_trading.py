@@ -2708,7 +2708,8 @@ def _settle_buy_rows(cur, code: str, sell_shares: int, sell_price: float,
 _STOPLOSS_ALERTED: set = set()
 
 
-def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None) -> dict:
+def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None,
+                    anchor_code: str | None = None) -> dict:
     """盘中免 LLM 的止损扫描：持仓现价跌破各自 stop_loss_pct 立即市价卖出。
 
     这是「每 N 分钟判断一次」最值钱的一半 —— 止损是最该发生在盘中的动作，
@@ -2718,6 +2719,13 @@ def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None) ->
     过宽的止损收紧 —— 防止它给个 -15% 形同虚设的止损。上限只收紧、不会把过窄的
     止损放宽（min 而非 max，见下面 sl = min(sl, cap) 那行的说明）。
     逐股 try/except 隔离。
+
+    anchor_code（**2026-12-15 补**）：锚定股代码。锚定股豁免严格止损
+    （2026-11-09 用户要求「锚定策略的股，不适用严格止损」）。
+    本参数以前**根本没有**，而 app.py 一直按这个契约传 anchor_code=
+    每轮盘中轮次都 TypeError 崩掉（2026-12-15 实测：模拟盘 10:00~14:30 的 9/9
+    轮全崩，止损与做T一步没跑）。豁免**必须记账**：静默豁免 = 没人知道风控
+    对它没生效，所以入 skipped 并在返回里单独报。
     """
     get_conn, quote_fn = deps["get_conn"], deps["quote_fn"]
     conf = {**DEFAULTS, **(deps.get("conf") or {})}
@@ -2735,11 +2743,19 @@ def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None) ->
         stops = {r["code"]: r for r in cur.fetchall()}
         positions = _derive_paper_positions(cur)
     targets = [c for c in positions if c in stops]
+    # 锚定股豁免严格止损（2026-11-09 用户要求「锚定策略的股，不适用严格止损」）。但保留一行记录，不能静默。
+    anchored: list[str] = []
+    if anchor_code:
+        _ac = str(anchor_code).strip()
+        if _ac in targets:
+            targets.remove(_ac)
+            anchored.append(_ac)
+            print(f"[paper] 锚定股 {_ac} 豁免严格止损（用户要求）", flush=True)
     if not targets:
         # ⚠️ 早退也要给全字段：调用方/前端可能直接取 skipped、off_session、
         #   failed，少一个键就变成 KeyError（与下面「混装类型」同一类坑）。
         return {"date": today, "slot": slot, "checked": 0, "sold": [],
-                "skipped": [], "off_session": [], "failed": []}
+                "skipped": [], "off_session": [], "failed": [], "anchored": []}
     # 收市后**不成交**，但仍然要报：否则「止损触发了却没走」会静默。
     # 停牌/隔夜的止损要等下一个交易时段的第一轮处理。
     off_session = [c for c in targets if not market_session_state(c)["open"]]
@@ -2766,6 +2782,9 @@ def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None) ->
         {"code": c, "name": (positions.get(c) or {}).get("name", ""),
          "reason": "非交易时段（收盘/休市），止损待下一交易时段处理"}
         for c in off_session]
+    for c in anchored:
+        skipped.append({"code": c, "name": (positions.get(c) or {}).get("name", ""),
+                        "reason": "锚定股豁免严格止损（用户 2026-11-09 要求）"})
     for code in tradable:
         try:
             q = quotes.get(code) or {}
@@ -2860,7 +2879,7 @@ def check_stop_loss(deps: dict, slot: str = "", max_pct: float | None = None) ->
                       flush=True)
     return {"date": today, "slot": slot, "checked": len(tradable), "sold": sold,
             "skipped": skipped, "off_session": off_session,
-            "failed": [s.get("code") for s in fresh]}
+            "failed": [s.get("code") for s in fresh], "anchored": anchored}
 
 
 def record_cycle(deps: dict, cycle_date: str, slot: str, kind: str = "intraday",

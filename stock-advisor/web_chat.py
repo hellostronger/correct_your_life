@@ -7,8 +7,7 @@
 
 - 微信 session id = `wx:<uid>`（wx_chat 内部拼，逐字节不变）
 - 网页 session id = `web:<sid>`，**存库时就是完整串**，直接传给 agent 做 session key
-- 两边共用同一份 `wx_chat.AGENT_STYLE`（2026-12-10 起该提示词也包含
-  「改配置」硬规则 —— 网页对话同样能改平台配置，工具前缀 mcp_config_）
+- 微信侧 `AGENT_STYLE` 等任何代码不动（test_wx_chat_agent.py 钉死）
 
 ## 历史
 
@@ -19,14 +18,13 @@ agent 请求（同 wx_chat「不拼历史」的道理）。
 
 ## 图片
 
-网关主力是文本模型，实测（2026-11-08，真实 PNG 「BLUE-42」，须 max_tokens>=3000，
-推理模型会把小预算花在思考上 —— AGENTS.md 老坑）可读图的只有两个：
+2026-12-13 迁移到 **MiniMax 订阅端点**（不再是 101 网关）后实测：
+能读图的只有 **MiniMax-M3.1-Flash**（走 OpenAI 兼容端点 /v1/chat/completions，
+实测能读出图片内容）；MiniMax-M4 返回空、M2.7 只吐思考文本 —— 都不算能读图。
 
-    nvidia/nemotron-3.5-super-vl-120b-a3b   → 3.6s  正确读出
-    nvidia/nemotron-3-nano-omni-30b-a3b-reasoning → 6.2s 正确读出
-
-（已驳回：llama-3.2-11b/90b-vision（410 EOL / >200s 超时）、phi-3-vision 与
-gemma-3-4b/12b（NIM deployment 404）、embed-vl 两个（是 embedding 不是对话）。）
+⚠️ 端点形状：base_url 现在是 https://api.minimax.cn/anthropic（Anthropic 协议，
+文本走 /v1/messages），但**图片走 OpenAI 兼容根** https://api.minimax.cn
+—— 直接 base_url + /v1/chat/completions 会 404，必须过 llm_advisor.openai_base()。
 
 `describe_image()` 按列表顺序逐个试，拿到非空且非错误信封的内容为止；全部失败
 返回 None，调用方如实写「无法自动识别」，**不编**。识别结果只当「vision 描述」
@@ -55,7 +53,7 @@ DEFAULTS = {
     "history_limit": 200,      # 每个会话最多拉多少条历史渲染
     "max_upload_mb": 10,       # 单张图片上限
     # 逗号分隔；留空 = 不看图（上传仍可以，agent 提示里写「请描述图片内容」）
-    "vision_models": "nvidia/nemotron-3.5-super-vl-120b-a12b,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "vision_models": "MiniMax-M3.1-Flash",
     "img_note_chars": 1200,    # 图片描述截断长度
 }
 
@@ -154,11 +152,21 @@ def generate_reply(deps, conf: dict, sid: str, agent_text: str) -> None:
         print(f"[web-chat] agent 调用异常: {type(exc).__name__}: {exc}", flush=True)
         reply = None
     if not reply:
-        src = "llm"
+        # 2026-12-13：src 带**真实原因**（llm:timeout / llm:down / llm:empty…），
+        # 前端据此说「超时 / 连不上 / 上游报错」，而不是笼统的「agent 不可用」——
+        # 那句把「超时」说成「服务挂了」，排查时容易走错方向。
+        # src 列是 VARCHAR(16)，够放短码。
+        code = ""
+        try:
+            code = wx_chat.agent_fail_code()
+        except Exception:
+            code = ""
+        src = ("llm:" + (code or "unknown"))[:16]
         try:
             import llm_advisor as _la
             llm_conf = _la.load_llm_conf()
             if not (llm_conf.get("enabled") and llm_conf.get("api_key")):
+                src = "llm:noconf"
                 reply = ("（LLM 没配好，所以我暂时没法说话。请在「AI 配置」里填 llm.api_key。）")
             else:
                 reply = _la.ask(wx_chat.SYSTEM, agent_text, conf=llm_conf)
@@ -222,7 +230,12 @@ def delete_session(deps, sid: str) -> int:
 def save_upload(data: bytes, ext: str, conf: dict | None = None) -> str:
     """落盘一张图片，返回可放 URL 的文件名。格式/大小都在这里闸住。"""
     conf = conf or load_conf()
-    ext = (ext or "").lower()
+    ext = (ext or "").strip().lower()
+    # 🔴 2026-12-13 修：前端传的是**不带点**的文件名后缀（f.name.split(".").pop() → "png"），
+    #    而白名单里是 ".png" → 原先每次都 422，网页对话的图片根本传不上去
+    #    （连带「对话截图 → 带去记一笔」也用不了）。这里补上点，两种写法都收。
+    if ext and not ext.startswith("."):
+        ext = "." + ext
     if ext not in _IMG_EXT:
         raise ValueError("不支持的图片格式（只收 png/jpg/jpeg/gif/webp/bmp）")
     cap = float(conf.get("max_upload_mb") or 10) * 1024 * 1024
@@ -283,10 +296,16 @@ def describe_image(data: bytes, conf: dict | None = None,
         base_url = str((conf_llm or {}).get("base_url") or "").strip().rstrip("/")
         api_key = str((conf_llm or {}).get("api_key") or "")
         if not (base_url and api_key):
-            print("[web-chat] 无网关配置（llm.base_url/api_key），跳过图片识别", flush=True)
+            print("[web-chat] 无 LLM 配置（llm.base_url/api_key），跳过图片识别", flush=True)
             return None, None
         b64 = base64.b64encode(data).decode()
-        url = base_url + "/v1/chat/completions"
+        # ⚠️ 必须用 openai_base：MiniMax 订阅端点的 base 带 /anthropic（那是
+        # Anthropic 协议的文本端点），图片走的是 OpenAI 兼容根。
+        try:
+            import llm_advisor as _lla
+            url = _lla.openai_base(base_url) + "/v1/chat/completions"
+        except Exception:
+            url = base_url + "/v1/chat/completions"
         headers = {"Authorization": "Bearer " + api_key}
         body = {"messages": [{"role": "user", "content": [
             {"type": "text", "text": system_prompt or _SYSTEM_PROMPT},
