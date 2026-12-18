@@ -122,7 +122,8 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           "stock_news", "mp_articles", "t_log",
           "trade_summary", "paper_status", "t_engine_status",
           # 以下工具是 2026-11 之后陆续加的，断言一直没跟上（2026-12-17 修）
-          "chip_distribution", "inst_signals", "market_context", "market_quotes",
+          "chip_distribution", "chip_pressure",
+          "inst_signals", "market_context", "market_quotes",
           "paper_status", "sector_rank", "stock_candidates", "stock_screen",
           "trade_add", "trade_amend", "trade_delete", "trade_distill",
           "trade_lessons", "trade_list", "trade_reason_list", "trade_review",
@@ -577,6 +578,38 @@ _FakeRequests.queue = [_FakeResp(status_code=400, text="换手率缺失 30/40 �
 r2 = json.loads(TM.chip_distribution("000001"))
 ck("error" in r2 and "换手率缺失" in r2["error"],
    "筹码分布：后端拒绝原因原文透传")
+
+# ---------------- 区间抛压工具 chip_pressure（2026-12-18） ----------------
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={
+    "ok": True, "code": "600519", "name": "贵州茅台", "price": 1539.8,
+    "low": 1500.0, "high": 1600.0, "pct": 12.34, "avg_price": 1548.2,
+    "shares": 12345678.0, "amount": 1.9e10, "free_float": 1e9,
+    "side": "overhead", "side_label": "套牢盘（现价上方）",
+    "profit_ratio": 62.11, "avg_cost": 1500.25})]
+out = json.loads(TM.chip_pressure("600519", 1500, 1600))
+c1 = _FakeRequests.calls[-1]
+ck(c1["kind"] == "get"
+   and c1["url"] == ("http://127.0.0.1:8686/api/chip-pressure?code=600519"
+                     "&low=1500.0&high=1600.0&days=250"),
+   "区间抛压：GET /api/chip-pressure（带 low/high/days）")
+ck(out["pct"] == 12.34 and out["shares"] == 12345678.0,
+   "区间抛压：区间占比与套牢股数原样返回")
+ck(out["side"] == "overhead" and "套牢盘" in out["side_label"],
+   "区间抛压：区间在现价上方时标成套牢盘")
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = []
+r = json.loads(TM.chip_pressure("600519", 0, 1600))
+ck("error" in r and not _FakeRequests.calls,
+   "区间抛压：low 非法直接报错且不发请求")
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(status_code=400, text="请给出有效的价位区间")]
+r2 = json.loads(TM.chip_pressure("600519", 1500, 1600))
+ck("error" in r2 and "价位区间" in r2["error"],
+   "区间抛压：后端拒绝原因原文透传")
 
 _FakeRequests.queue = []
 print()

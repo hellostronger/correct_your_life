@@ -3530,24 +3530,21 @@ def kline_candle_get(code: str = "", date: str = "", klt: int = 5,
     return out
 
 
-@app.get("/api/chip-distribution")
-def chip_distribution_get(code: str = "", days: int = 250):
-    """筹码分布（成本分布）：获利比例 / 平均成本 / 90%-70% 成本区间 / 筹码峰 / 密集区。
+def _chip_volume_mult(code: str) -> int:
+    """日K成交量的「手 -> 股」换算倍数。
 
-    口径（**自算**，不是抄官方接口）：三角分布 + 换手率衰减，前复权价，
-    窗口默认 250 根日 K（≈1 年）。换手率取日 K 的 f61（经 101 data_service），
-    **不是**交易所逐笔成交还原 —— 密集区是概率密度，不是真实持仓成本。
-    code：A 股 6 位 / 港股 4-5 位；美股无换手率口径，不支持。
+    A 股日K成交量单位是**手**（1 手 = 100 股），港股是**股**。
+    混用会让流通盘反推差 100 倍 —— 套牢股数/市值直接错到离谱。
     """
-    import chip_distribution as chip
+    c = str(code or "")
+    if len(c) == 5 or c.startswith("hk"):
+        return 1
+    return 100
+
+
+def _load_chip_bars(c: str, n_days: int):
+    """取日K -> 筹码计算层的 bars。返回 (bars, source, partial)。"""
     import market_data as _md
-    c = _normalize_code(code)
-    if c.startswith("us"):
-        raise HTTPException(400, "美股暂不支持筹码分布（缺换手率口径，衰减模型不成立）")
-    try:
-        n_days = max(30, min(int(days or 250), 1200))
-    except (TypeError, ValueError):
-        n_days = 250
     now = datetime.now()
     end = now.strftime("%Y-%m-%d")
     # 交易日 ≈ 日历天的 0.72 倍，再留 10 天余量（周末+节假日）
@@ -3560,22 +3557,58 @@ def chip_distribution_get(code: str = "", days: int = 250):
         raise HTTPException(404, "没有 %s 的日K数据（%s~%s）" % (c, start, end))
     partial = rows[0].pop("_partial", None) or []
     src = rows[0].get("source") or ""
+    mult = _chip_volume_mult(c)
     bars = []
     for r in rows:
         tr = r.get("turnover_rate")
+        vol = r.get("volume")
+        try:
+            vol = float(vol) if vol is not None else None
+        except (TypeError, ValueError):
+            vol = None
         bars.append({"date": r.get("trade_date"),
                      "high": r.get("high"), "low": r.get("low"),
                      "close": r.get("close"),
                      # f61 是**百分数**（0.22 = 0.22%），计算层只认分数
-                     "turnover": (float(tr) / 100.0) if tr is not None else None})
-    # 现价：优先实时行情（盘中也能答），取不到就用最后一根收盘
-    cur_price = None
+                     "turnover": (float(tr) / 100.0) if tr is not None else None,
+                     # 统一换算成**股**（A 股手 -> 股 x100），供流通盘反推用
+                     "volume_shares": (vol * mult) if vol is not None else None})
+    return bars, src, partial
+
+
+def _chip_quote(c: str):
+    """实时现价 + 名称。取不到就返回 (None, "")。"""
+    price, name = None, ""
     try:
         q = (fetch_quotes([c]) or {}).get(c) or {}
         if q.get("price") and not q.get("error"):
-            cur_price = float(q["price"])
+            price = float(q["price"])
+        if q.get("name"):
+            name = str(q["name"]).strip()
     except Exception:             # noqa: BLE001
-        cur_price = None
+        pass
+    return price, name
+
+
+@app.get("/api/chip-distribution")
+def chip_distribution_get(code: str = "", days: int = 250):
+    """筹码分布（成本分布）：获利比例 / 平均成本 / 90%-70% 成本区间 / 筹码峰 / 密集区。
+
+    口径（**自算**，不是抄官方接口）：三角分布 + 换手率衰减，前复权价，
+    窗口默认 250 根日 K（≈1 年）。换手率取日 K 的 f61（经 101 data_service），
+    **不是**交易所逐笔成交还原 —— 密集区是概率密度，不是真实持仓成本。
+    code：A 股 6 位 / 港股 4-5 位；美股无换手率口径，不支持。
+    """
+    import chip_distribution as chip
+    c = _normalize_code(code)
+    if c.startswith("us"):
+        raise HTTPException(400, "美股暂不支持筹码分布（缺换手率口径，衰减模型不成立）")
+    try:
+        n_days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        n_days = 250
+    bars, src, partial = _load_chip_bars(c, n_days)
+    cur_price, qname = _chip_quote(c)
     out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
     if not out.get("ok"):
         raise HTTPException(400, out.get("error") or "筹码分布计算失败")
@@ -3583,13 +3616,76 @@ def chip_distribution_get(code: str = "", days: int = 250):
         nm = (_stock_names([c]) or {}).get(c) or ""
     except Exception:             # noqa: BLE001
         nm = ""
+    nm = nm or qname
     if nm and nm != c:
         out["name"] = nm
     out["source"] = src
     out["notes"] = list(partial)
     out["window_days"] = n_days
+    out["free_float_note"] = ("流通盘按『成交量/换手率』逐日反推取中位数"
+                              "（窗口内历史中位值，非交易所登记口径）")
     out["disclaimer"] = "筹码分布为模型估算（三角分布+换手率衰减），非交易所真实持仓成本"
     return out
+
+
+@app.get("/api/chip-pressure")
+def chip_pressure_get(code: str = "", low: float = 0, high: float = 0,
+                      days: int = 250):
+    """区间抛压：查 [low, high] 这个价位区间里压着多少筹码。
+
+    回答的是「涨到 X 元会遇到多少卖盘」。除了占比，还给**股数与市值**
+    （流通盘反推 -> 区间筹码占比 x 流通盘 = 区间套牢股数）。
+
+    现价上方的区间 = 套牢盘（解套卖压）；现价下方 = 获利盘（了结压力）。
+    """
+    import chip_distribution as chip
+    c = _normalize_code(code)
+    if c.startswith("us"):
+        raise HTTPException(400, "美股暂不支持筹码分布（缺换手率口径，衰减模型不成立）")
+    try:
+        lo = float(low)
+        hi = float(high)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "low/high 必须是数字")
+    if not (lo > 0 and hi > 0):
+        raise HTTPException(400, "请给出有效的价位区间（low/high 都必须大于 0）")
+    if lo > hi:
+        lo, hi = hi, lo
+    try:
+        n_days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        n_days = 250
+    bars, src, partial = _load_chip_bars(c, n_days)
+    cur_price, qname = _chip_quote(c)
+    out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
+    if not out.get("ok"):
+        raise HTTPException(400, out.get("error") or "筹码分布计算失败")
+    leg = chip.pressure_between(out.get("grid") or [], lo, hi)
+    free_float = out.get("free_float")
+    shares = amount = None
+    if free_float:
+        shares = round(free_float * float(leg["pct"]) / 100.0, 0)
+        if leg.get("avg_price"):
+            amount = round(shares * float(leg["avg_price"]), 2)
+    ref = out.get("price") or cur_price
+    above = bool(ref and hi > ref)
+    below = bool(ref and hi <= ref)
+    return {
+        "ok": True, "code": c, "name": out.get("name") or qname,
+        "price": ref,
+        "low": round(lo, 4), "high": round(hi, 4),
+        "pct": leg["pct"], "avg_price": leg["avg_price"],
+        "shares": shares, "amount": amount,
+        "free_float": free_float,
+        "side": "overhead" if above else ("below" if below else "mixed"),
+        "side_label": "套牢盘（现价上方）" if above else "获利盘（现价下方）",
+        "profit_ratio": out.get("profit_ratio"),
+        "avg_cost": out.get("avg_cost"),
+        "source": src, "notes": list(partial),
+        "free_float_note": ("流通盘按『成交量/换手率』逐日反推取中位数"
+                            "（窗口内历史中位值，非交易所登记口径）"),
+        "disclaimer": "筹码分布为模型估算（三角分布+换手率衰减），非交易所真实持仓成本",
+    }
 
 
 def _parse_trade_date(value: str, field: str = "日期") -> str | None:

@@ -28,6 +28,9 @@
   - trade_distill  POST /api/trade-lessons/distill      立刻跑一次理由蒸馏
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
   - chip_distribution GET /api/chip-distribution?code=  筹码/成本分布（获利比例/成本区间/筹码峰）
+  - chip_pressure   GET /api/chip-pressure?code=&low=&high=
+                   **区间抛压**：某个价位区间压着多少筹码（占比/股数/市值），
+                   用来回答「涨到 X 元会遇到多少卖盘」
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 ⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
@@ -282,6 +285,7 @@ def chip_distribution(code: str, days: int = 250) -> str:
     主要密集区、筹码支撑位/压力位、数据区间与口径说明。
     回答「XX 的筹码分布怎么样 / 获利比例多少 / 成本区间在哪 / 套牢盘在哪」
     这类问题时**先调这个工具拿真实数字**，不许凭印象答。
+    要问「某个价位区间压着多少筹码 / 涨到 X 会有多少卖盘」→ 用 chip_pressure。
     ⚠ 口径：三角分布+换手率衰减的**模型估算**（前复权价），不是交易所真实持仓成本。
     """
     code = str(code or "").strip()
@@ -312,6 +316,53 @@ def chip_distribution(code: str, days: int = 250) -> str:
     if isinstance(data, dict):
         # curve 是给前端画分布图用的（120 点），别塞进模型上下文
         data = {k: v for k, v in data.items() if k != "curve"}
+    return _cap(data)
+
+
+@mcp.tool()
+def chip_pressure(code: str, low: float, high: float, days: int = 250) -> str:
+    """区间抛压 / 套牢盘查询（只读）：某个价位区间里压着多少筹码。
+
+    回答「12.6 到 13.0 这段压着多少筹码 / 涨到 13 块会遇到多少卖盘 /
+    这段套牢盘值多少钱 / 上方压力位在哪」这类问题时**先调这个工具**，
+    不要凭印象估，也不要拿获利比例代替（那是全量口径，不是这个区间）。
+    low/high 是**价格**（不是涨跌幅；涨跌幅要用上面那张抛压阶梯表）。
+    返回：区间筹码占比(%)、区间均价、套牢股数、套牢市值、流通盘、
+    该区间在现价上方还是下方（上方=套牢盘/解套卖压，下方=获利盘/了结压力）。
+    ⚠ 口径：三角分布+换手率衰减的**模型估算**；股数由「成交量/换手率」反推
+    流通盘后换算，不是交易所登记口径。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    try:
+        lo = float(low)
+        hi = float(high)
+    except (TypeError, ValueError):
+        return json.dumps({"error": "low/high 必须是数字（价格）"}, ensure_ascii=False)
+    if not (lo > 0 and hi > 0):
+        return json.dumps({"error": "low/high 都必须大于 0"}, ensure_ascii=False)
+    try:
+        days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        days = 250
+    url = ("/api/chip-pressure?code=%s&low=%s&high=%s&days=%s"
+           % (code, lo, hi, days))
+    try:
+        data = _cached_get("chip_pressure", "%s:%s:%s:%s" % (code, lo, hi, days),
+                            url, timeout=50)
+    except Exception as exc:           # noqa: BLE001
+        detail = ""
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                detail = str(getattr(resp, "text", "") or "")[:160]
+            except Exception:          # noqa: BLE001
+                detail = ""
+        return json.dumps({"error": "区间抛压查询失败：%s%s"
+                           % (exc, ("（后端：%s）" % detail) if detail else "")},
+                          ensure_ascii=False)
     return _cap(data)
 
 

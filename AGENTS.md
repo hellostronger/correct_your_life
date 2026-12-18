@@ -10877,3 +10877,58 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 - **网页端还没做可视化入口**（900KB 单文件 `static/index.html`，27 个 tab；本轮只接了微信 + HTTP）。
   需要的话再加一个「筹码分布」tab（分布曲线 + 密集区条形图）。
 
+
+### 🎯 筹码分布 + 区间抛压上线（2026-12-18，用户「别人能获悉一个股票的筹码分布，为什么我们的没有」「别人能知道某个价格区间的抛压有多少，能不能拉上去」）
+
+**为什么「我们的没有」**：筹码分布的**计算层 12-15 就有了**（`chip_distribution.py`，三角分布+换手率衰减，自算口径，离线 49 项测试全绿），线上 `/api/chip-distribution` 也早就能跑 —— 但
+① **网页前端一个入口都没有**（`index.html` 里搜不到任何 chip 调用），用户只能在微信里问；
+② **没有「按价位区间查抛压」的接口**，只能给整体获利比例和 3 个密集区，没法问「12.6~13.0 上方压着多少」；
+③ 抛压只有百分比没有绝对量（套牢股数/市值）。
+
+**不是抄官方接口的理由**：官方口径不可解释、不可离线复现、依赖外部可用性；自算口径透明、能被离线断言钉死、还能与官方数交叉验证。
+
+#### 新增能力
+
+| 文件 | 改动 |
+|---|---|
+| `stock-advisor/chip_distribution.py` | 新增 `build_grid`（完整价格网格，cum 累计占比）、`pressure_between`（区间筹码占比/均价）、`infer_free_float`（成交量/换手率反推流通盘，取中位数）；主计算新增 `grid`/`overhead`/`below`/`pressure_steps`/`free_float` |
+| `stock-advisor/app.py` | `/api/chip-distribution` 扩展；新增 `GET /api/chip-pressure?code=&low=&high=`（区间抛压）；抽出 `_load_chip_bars`/`_chip_quote`/`_chip_fetch`（取数缓存 5 分钟） |
+| `stock-advisor/mcp/trading_mcp.py` | 新增工具 `chip_pressure`（27 个工具）；`chip_distribution` docstring 指路 |
+| `stock-advisor/wx_chat.py` | AGENT_STYLE 加 `chip_pressure` 工具说明 + 路由规则 + 绝对量口径说明 |
+| `stock-advisor/static/index.html` | 新增筹码弹窗（横条图 + 指标卡 + 区间抛压查询 + 抛压阶梯）；**持仓表每行加「筹码」按钮** |
+
+#### 口径纪律（本轮新增）
+
+- **流通盘是反推值**：`流通股本 = 成交量/换手率` 逐日算完取**中位数**（单日解禁/大宗不带偏整体），样本 <30 根就**不给**（宁可不给也不编）。窗口内是**历史中位值**，不是交易所登记口径。
+- **A 股日K成交量单位是「手」，港股是「股」** —— 混用会让流通盘差 100 倍，套牢市值直接错到离谱（`_chip_volume_mult` 按 5 位/非 5 位代码分流）。
+- **抽样的密集区不是持仓成本**，是概率密度；页/接口/微信三处都必须带这句口径。
+- 区间股数 = 区间筹码占比 × 流通盘；现价上方 = 套牢盘（解套卖压），下方 = 获利盘（了结压力）。
+
+#### 三个真坑（本轮踩的）
+
+① 🔴 **`_stock_names` 只查 `sa_watchlist` 表**（自选股表）—— 非自选股返回**代码本身**，所以筹码接口的名字一直是空的；而且它连**远程共享云库**（单次往返 ~65ms，连接慢时能拖 9 秒），把它放在主路径上会让整个接口慢到不能忍。
+   正解：名字**优先走 101 的 `/quote`**（毫秒级、含真名），`_stock_names` 只当兜底。
+② 🔴 **生产 app.py ≠ 仓库 app.py**：生产比仓库 HEAD **多 21 行**（线上热修），仓库 `wx_chat.py` 又比生产**多 72 行**。直接 COPY 仓库版 = 抹掉线上功能。
+   正解：**以生产文件为基线、把本轮功能块用锚点补丁打进去**（`_load_chip_bars`/`_chip_quote`/`/api/chip-pressure`），打完 diff 校验「生产独有内容丢失 0 行」。
+③ 🔴 **镜像层数上限 125，当前 123 层** —— 5 个文件逐个 COPY 会变 128 层、镜像建得出来却**跑不起来**。正解：**单次 `COPY payload/ /opt/stock-advisor/`**（124 层封顶）。
+   另外容器 `Cmd` 是 `["sh","-c","..."]` 两参数形式：`docker run` 时必须写 `sh -c '...'`（写成单个参数会被当成可执行文件名 → `no such file or directory`）。
+
+#### 验证
+
+- 离线：`chip_distribution_test.py` **82/82**（原 49 + 新 33）、`chip_distribution_render_test.js` **10/10**、`mcp/trading_mcp_test.py` **102/102**
+- 全项目闸门 `run_tests.py`：PASS 47 / FAIL 6 / SKIP 5 —— **那 6 项失败是既有的做T引擎问题**（`git stash` 后在 HEAD 原版上同样失败），与本轮无关
+- 真机（101，镜像 `1.0.53-chip`、124 层、端口 18686）：
+  - 600737 中粮糖业：现价 12.42、获利比例 39.82%、平均成本 13.56、上方套牢盘 60.18%（12.88 亿股 / 188.3 亿市值）、90% 成本区间 11.41~17.01
+  - 区间抛压 `12.6~13.0`：筹码 7.55%、均价 12.74、套牢 **1.61 亿股 / 20.58 亿**（现价上方=套牢盘）
+  - 抛压阶梯：涨到 +3% 遇 12.18% 筹码（2.61 亿股）、+10% 遇 19.02%（4.07 亿股）
+  - 港股 02513 智谱：获利比例 78.89%、流通盘推算 2.23 亿股（总市值对应 4.88 亿总股本，差的是非流通内资股）
+  - **流通盘反推与行情 market_cap 交叉验证吻合**：600737 推 21.40 亿股 vs 265.64 亿市值/12.42 = 21.39 亿股 ✅；600839 四川长虹 46.15 vs 46.16 ✅
+  - 美股正确拒绝（无换手率口径，衰减模型不成立）
+
+#### 101 部署提示
+
+- 叠层镜像 `FROM stock-advisor:1.0.50-tstatus`（123 层）+ **单次 COPY** payload → 124 层
+- 必须带 config 挂载：`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`；本轮**无需改生产 config**
+- 换容器命令照抄原 `Cmd`：`sh -c 'python -m uvicorn app:app --host 0.0.0.0 --port 8686 & APP=$!; /opt/nanobot-venv/bin/python -m nanobot serve --port 8900 & NANO=$!; wait $APP; ...'`；端口映射 `18686:8686`、`8900:8900`
+- 改了 `mcp/trading_mcp.py` → **必须重启容器**（MCP 是 nanobot 拉起的 stdio 子进程）
+- **磁盘仍是 99%（约 560M 可用）**：旧镜像已清到只剩 2 个，但整体水位没降 —— 后续发版前先看 `docker system df`

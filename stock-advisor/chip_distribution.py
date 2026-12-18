@@ -57,6 +57,10 @@ MISSING_TURNOVER_LIMIT = 0.2   # 缺换手率的 bar 占比超过 20% 就拒绝�
 CURVE_POINTS = 120          # 输出给前端画曲线的压缩点数
 BAND_FLOOR = 0.3            # 筹码峰带宽：密度掉到峰值 30% 以下即出带
 
+GRID_MAX_POINTS = 1500       # 输出给前端的完整价格网格点上限（画图 + 区间查询共用）
+PRESSURE_STEPS = (1, 3, 5, 10, 20)   # 现价上方的抛压阶梯（百分比）
+MIN_FLOAT_SAMPLES = 30       # 反推流通股本所需的最少有效样本
+
 
 # ---------------------------------------------------------------------------
 # 基础工具
@@ -202,6 +206,98 @@ def _find_peaks(smooth: np.ndarray, levels: np.ndarray,
     return out
 
 
+def _median(xs: list) -> float:
+    """中位数（偶数个取中间两个的平均）。"""
+    vals = sorted(float(x) for x in xs)
+    n = len(vals)
+    if n == 0:
+        return float("nan")
+    mid = n // 2
+    return vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+
+
+def infer_free_float(bars: list, min_samples: int = MIN_FLOAT_SAMPLES):
+    """用「成交量 / 换手率」反推流通股本（股）。
+
+    恒等式：换手率 = 当日成交量 / 流通股本  =>  流通股本 = 成交量 / 换手率。
+    逐日算一遍取**中位数**：单日异常（解禁、大宗、脏数据）不会带偏整体。
+    样本不足就返回 None —— 宁可不给绝对量，也不给一个编出来的数。
+
+    bars 里的 volume_shares 必须是**股**（调用方负责把 A 股的「手」换算成股）。
+    """
+    vals = []
+    for b in bars or []:
+        vs = b.get("volume_shares")
+        tr = b.get("turnover")
+        try:
+            vs = float(vs)
+            tr = float(tr)
+        except (TypeError, ValueError):
+            continue
+        if vs <= 0 or tr <= 0:
+            continue
+        vals.append(vs / tr)
+    if len(vals) < min_samples:
+        return None, ("可用样本 %d 根 < %d 根，不给流通股本推算值"
+                      % (len(vals), min_samples))
+    return _median(vals), None
+
+
+def build_grid(levels: np.ndarray, chips: np.ndarray,
+               max_points: int = GRID_MAX_POINTS) -> list:
+    """完整价格网格（升序）：每点给该价位筹码占比 pct 与累计占比 cum。
+
+    前端画横条图直接用它，区间查询也用它（cum 线性插值）。
+    点数超上限时按**价格均匀**抽样（按序号均匀会把高价区抽稀），
+    而且必须保持升序 —— cum 依赖顺序。
+    """
+    n = int(levels.size)
+    if n == 0:
+        return []
+    if n <= max_points:
+        idx = np.arange(n)
+    else:
+        idx = np.unique(np.linspace(0, n - 1, max_points).astype(int))
+    cum = np.cumsum(chips)
+    out = []
+    for i in idx:
+        out.append({"price": round(float(levels[i]), 4),
+                    "pct": round(float(chips[i]) * 100.0, 6),
+                    "cum": round(float(cum[i]) * 100.0, 6)})
+    return out
+
+
+def pressure_between(grid: list, low: float, high: float) -> dict:
+    """区间 [low, high] 内压着多少筹码。
+
+    占比 = cum(high) - cum(low)，cum 在网格上线性插值。
+    区间均价用区间内各点的筹码占比加权（点密度不均时按占比加权更接近真实）。
+    """
+    pts = [g for g in (grid or []) if g.get("price") is not None]
+    if not pts:
+        return {"pct": 0.0, "avg_price": None,
+                "cum_low": 0.0, "cum_high": 0.0}
+    prices = np.array([float(g["price"]) for g in pts], dtype=float)
+    cums = np.array([float(g.get("cum") or 0.0) for g in pts], dtype=float)
+    lo = float(min(low, high))
+    hi = float(max(low, high))
+    cum_lo = float(np.interp(lo, prices, cums))
+    cum_hi = float(np.interp(hi, prices, cums))
+    pct = max(cum_hi - cum_lo, 0.0)
+    mask = (prices >= lo) & (prices <= hi)
+    if bool(mask.any()):
+        p = prices[mask]
+        w = np.array([float(pts[i].get("pct") or 0.0)
+                      for i in np.where(mask)[0]], dtype=float)
+        tot = float(w.sum())
+        avg = float((p * w).sum() / tot) if tot > 0 else float((p[0] + p[-1]) / 2.0)
+    else:
+        avg = (lo + hi) / 2.0
+    return {"pct": round(pct, 4),
+            "avg_price": round(avg, 4),
+            "cum_low": round(cum_lo, 4), "cum_high": round(cum_hi)}
+
+
 def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
                               max_levels: int = MAX_LEVELS,
                               curve_points: int = CURVE_POINTS,
@@ -232,8 +328,14 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
             tr = float(tr) if tr is not None else None
         except (TypeError, ValueError):
             tr = None
+        vs = b.get("volume_shares")
+        try:
+            vs = float(vs) if vs is not None else None
+        except (TypeError, ValueError):
+            vs = None
         clean.append({"date": str(b.get("date") or b.get("trade_date") or ""),
-                      "high": hi, "low": lo, "close": cl, "turnover": tr})
+                      "high": hi, "low": lo, "close": cl, "turnover": tr,
+                      "volume_shares": vs})
     clean.sort(key=lambda x: x["date"])
     if len(clean) < MIN_BARS:
         return {"ok": False,
@@ -337,6 +439,36 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
     support = below[0] if below else None
     resistance = above[0] if above else None
 
+    # ---- 完整网格 / 套牢盘 / 抛压阶梯（用户问「某价位区间压着多少」） ----
+    grid = build_grid(levels, chips)
+    float_shares, float_note = infer_free_float(clean)
+    if float_note:
+        warnings.append(float_note)
+
+    def _abs_amount(leg: dict) -> dict:
+        """把筹码占比换算成股数/市值（没流通股本就明确给 None，不编数）。"""
+        if float_shares is None:
+            return {"shares": None, "amount": None}
+        sh = float_shares * float(leg.get("pct") or 0.0) / 100.0
+        amt = sh * float(leg["avg_price"]) if leg.get("avg_price") else None
+        return {"shares": round(sh, 0), "amount": round(amt, 2) if amt else None}
+
+    overhead_leg = pressure_between(grid, cur_price, float(levels[-1]))
+    below_leg = pressure_between(grid, float(levels[0]), cur_price)
+    overhead_row = {"pct": overhead_leg["pct"], "avg_price": overhead_leg["avg_price"]}
+    overhead_row.update(_abs_amount(overhead_leg))
+    below_row = {"pct": below_leg["pct"], "avg_price": below_leg["avg_price"]}
+    below_row.update(_abs_amount(below_leg))
+
+    pressure_steps = []
+    for step in PRESSURE_STEPS:
+        hi_p = cur_price * (1.0 + step / 100.0)
+        leg = pressure_between(grid, cur_price, hi_p)
+        row = {"up_pct": step, "low": round(cur_price, 4), "high": round(hi_p, 4),
+               "pct": leg["pct"], "avg_price": leg["avg_price"]}
+        row.update(_abs_amount(leg))
+        pressure_steps.append(row)
+
     curve = []
     if curve_points and curve_points > 2:
         xs = np.linspace(float(levels[0]), float(levels[-1]), int(curve_points))
@@ -362,6 +494,11 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
                   for b in band_rows],
         "chip_support": support,
         "chip_resistance": resistance,
+        "grid": grid,
+        "free_float": (round(float_shares, 0) if float_shares else None),
+        "overhead": overhead_row,
+        "below": below_row,
+        "pressure_steps": pressure_steps,
         "curve": curve,
         "data": {"from": clean[0]["date"], "to": clean[-1]["date"],
                  "bars": len(clean),

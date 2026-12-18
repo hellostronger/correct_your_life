@@ -210,11 +210,103 @@ def test_source_contract():
         ck(bad not in src, "不出现 %s（纯计算层）" % bad)
 
 
+def test_infer_free_float():
+    """流通盘反推：成交量/换手率，取中位数，样本不足就不给。"""
+    bars = [{"volume_shares": 1e7, "turnover": 0.02} for _ in range(40)]
+    val, note = cd.infer_free_float(bars)
+    ck(val is not None and abs(val - 5e8) < 1.0,
+       "反推流通盘 = 成交量/换手率（1e7 股 / 2% = 5 亿股）")
+    ck(note is None, "样本充足时不给告警")
+    v2, n2 = cd.infer_free_float(bars[:10])
+    ck(v2 is None and n2, "样本不足不给流通盘（宁可不给也不编）")
+    v3, _ = cd.infer_free_float(list(bars) + [{"volume_shares": 1e12,
+                                                "turnover": 0.02}])
+    ck(abs(v3 - 5e8) < 1.0, "单日异常值不改变中位数")
+    v4, _ = cd.infer_free_float([{"volume_shares": None, "turnover": 0.02},
+                                 {"volume_shares": 1e7, "turnover": 0.0}] * 20)
+    ck(v4 is None, "换手率为 0 / 成交量缺失时不反推")
+
+
+def test_build_grid():
+    """完整价格网格：升序、累计占比单调、超上限按价格均匀压缩。"""
+    levels = np.array([1.0, 2.0, 3.0, 4.0])
+    chips = np.array([0.1, 0.2, 0.4, 0.3])
+    g = cd.build_grid(levels, chips)
+    ck(len(g) == 4, "网格点数与输入一致")
+    ck(abs(g[-1]["cum"] - 100.0) < 1e-6, "累计占比末点 = 100%")
+    ck(all(g[i]["cum"] <= g[i + 1]["cum"] + 1e-9 for i in range(len(g) - 1)),
+       "累计占比单调不减")
+    ck(all(g[i]["price"] < g[i + 1]["price"] for i in range(len(g) - 1)),
+       "网格价格严格升序")
+    lv2 = np.linspace(1, 100, 5000)
+    g2 = cd.build_grid(lv2, np.full(5000, 0.0002))
+    ck(len(g2) <= cd.GRID_MAX_POINTS, "点数超上限时被压缩")
+    ck(all(g2[i]["price"] < g2[i + 1]["price"] for i in range(len(g2) - 1)),
+       "压缩后仍严格升序（cum 依赖顺序）")
+    ck(abs(g2[-1]["price"] - 100.0) < 1e-6, "压缩后保留最高价位")
+
+
+def test_pressure_between():
+    """区间抛压：占比 = cum 差，均价落在区间内，边界不炸。"""
+    g = [{"price": 10.0, "pct": 10.0, "cum": 10.0},
+         {"price": 11.0, "pct": 20.0, "cum": 30.0},
+         {"price": 12.0, "pct": 40.0, "cum": 70.0},
+         {"price": 13.0, "pct": 30.0, "cum": 100.0}]
+    q = cd.pressure_between(g, 11.0, 12.0)
+    ck(abs(q["pct"] - 40.0) < 1e-6, "区间占比 = cum 差（30 -> 70）")
+    ck(11.0 <= q["avg_price"] <= 12.0, "区间均价落在区间内")
+    q2 = cd.pressure_between(g, 12.0, 11.0)
+    ck(abs(q2["pct"] - 40.0) < 1e-6, "上下沿写反也按同一区间算")
+    q3 = cd.pressure_between(g, 10.0, 10.0)
+    ck(abs(q3["pct"]) < 1e-6, "零宽区间占比为 0")
+    q4 = cd.pressure_between([], 10.0, 11.0)
+    ck(abs(q4["pct"]) < 1e-9, "空网格不炸")
+    q5 = cd.pressure_between(g, 9.0, 99.0)
+    ck(abs(q5["pct"] - 90.0) < 1e-6, "区间超出网格两端时按网格累计差")
+
+
+def test_overhead_and_steps():
+    """上方套牢盘 / 下方获利盘 / 抛压阶梯。"""
+    bars = mk_bars(n=120, start=10.0, tr=0.03)
+    for b in bars:
+        b["volume_shares"] = 1e7
+    out = cd.compute_chip_distribution(bars, code="600737")
+    ck(out.get("ok"), "主计算能出结果")
+    ck(abs(out["overhead"]["pct"] + out["below"]["pct"] - 100.0) < 0.5,
+       "上方 + 下方 ≈ 100%")
+    ck(out["free_float"] and abs(out["free_float"] - 1e7 / 0.03) < 1.0,
+       "流通盘反推正确（1e7 股 / 3% ≈ 3.33 亿股）")
+    ck(len(out["grid"]) > 0, "返回完整价格网格")
+    steps = out["pressure_steps"]
+    ck(len(steps) == len(cd.PRESSURE_STEPS), "抛压阶梯档数正确")
+    pcts = [s["pct"] for s in steps]
+    ck(all(pcts[i] <= pcts[i + 1] + 1e-9 for i in range(len(pcts) - 1)),
+       "阶梯越大区间筹码越多（单调不减）")
+    ck(all(s["high"] > out["price"] for s in steps), "阶梯价位都在现价上方")
+    ck(steps[0]["shares"] is not None, "有流通盘时给套牢股数")
+    ck(out["overhead"]["shares"] is not None, "上方套牢盘给股数")
+    ck(out["below"]["shares"] is not None, "下方获利盘给股数")
+
+
+def test_no_float_no_absolute():
+    """没有成交量 -> 不给绝对量（不给编出来的股数）。"""
+    bars = mk_bars(n=120, start=10.0, tr=0.02)
+    out = cd.compute_chip_distribution(bars, code="600737")
+    ck(out.get("ok"), "无成交量也能出读数")
+    ck(out["free_float"] is None, "无成交量不给流通盘")
+    ck(out["overhead"]["shares"] is None, "无流通盘不给套牢股数")
+    ck(out["pressure_steps"][0]["shares"] is None, "阶梯也不给股数")
+    ck(any("流通股本" in w for w in out["warnings"]),
+       "缺流通盘要写进 warnings（不是静默）")
+
+
 def main():
     print("== chip_distribution 离线测试 ==")
     for fn in (test_grid, test_tri, test_compute_basic, test_profit_ratio_monotone,
                test_full_turnover, test_zero_turnover, test_refuse_paths,
                test_bad_data, test_cap_and_extremes, test_two_price_regime,
+               test_infer_free_float, test_build_grid, test_pressure_between,
+               test_overhead_and_steps, test_no_float_no_absolute,
                test_source_contract):
         print("-- %s" % fn.__name__)
         fn()
