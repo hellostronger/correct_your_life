@@ -1523,6 +1523,14 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
 
   <section id="tab-snapshot" class="hide">
     <div class="card">
+      <b style="font-size:13px">💰 累计收益（今年至今）· 躺平 vs 实际</b>
+      <div class="faint" style="font-size:11.5px;margin-top:2px">
+        一眼看到「躺平到现在亏多少、现在是亏多少」。数字与下方「⚖️ 快照对照」里的
+        「今年累计盈亏」同一口径，随上面选中的快照联动。
+      </div>
+      <div id="snap-cumulative" class="muted" style="font-size:12px;margin-top:6px">加载中…</div>
+    </div>
+    <div class="card">
       <div class="row" style="justify-content:space-between;align-items:center">
         <b style="font-size:13px">📸 实盘快照 · 操作胜率</b>
         <span class="row">
@@ -7274,6 +7282,7 @@ async function loadSnapshotReport(date) {
     const sel = $('snap-pick');
     if (sel) sel.value = date;                  // 列表里点「查看」也要同步下拉框
     renderSnapshotReport(rep);
+    renderSnapshotCumulative(rep.ytd, rep.account, rep.snapshot);
   } catch (e) {
     box.innerHTML = `<span style="color:var(--up)">加载失败：${esc(e.message || e)}</span>`;
     if (date !== _SNAP.latest && _SNAP.latest) await loadSnapshotReport(_SNAP.latest);
@@ -16790,6 +16799,56 @@ async function chipQueryPressure() {
   } catch (e) {
     out.textContent = '查询失败：' + chipErrText(e);
   }
+}
+
+// ---- 累计收益（今年至今）卡片：躺平 vs 实际（2026-12-18 用户要「躺平到现在亏多少、现在亏多少」）----
+// 数据来自 /api/trade-snapshots/report 外层的 ytd（后端已算好），这里只做呈现，不另立口径。
+// 口径要点（必须写清楚，否则会被误读）：
+//   · 「躺平」＝ 快照前的**实际**盈亏 ＋ 快照后保持该快照持仓不动 —— 不是「从第一笔起全程躺平」
+//   · 「实际」＝ 系统口径（浮动＋已实现，自 2026-01-09 开户起，未计费用/汇兑）
+//   · 收益率分母统一取「隐含本金」（按流水推算的累计投入），两条线同分母才好比
+function renderSnapshotCumulative(ytd, account, snap) {
+  const box = $('snap-cumulative');
+  if (!box) return;
+  if (!ytd) {
+    box.innerHTML = '<span class="muted">这份报告没有累计收益数据（后端未返回 ytd）</span>';
+    return;
+  }
+  const comp = ((account || {}).computed) || {};
+  const principalRaw = Number(comp.implied_principal_cny);
+  const principal = Number.isFinite(principalRaw) ? principalRaw : 0;
+  const rate = v => (principal > 0 && v != null
+    ? (Number(v) / principal * 100).toFixed(2) + '%' : '—');
+  const flat = ytd.flat_total, real = ytd.total, gap = ytd.gap_vs_flat;
+  // 差额用「少亏/多亏 + 绝对值」表述：不要带正负号（"少亏 +3,233" 读着别扭）
+  const gapTxt = gap == null ? '—'
+    : (gap >= 0 ? '少亏 ' + _snMoney(gap) : '多亏 ' + _snMoney(Math.abs(gap)));
+  const rows = [
+    ['躺平（该快照持仓不动到现在）', flat, rate(flat)],
+    ['实际操作（现在）', real, rate(real)],
+  ];
+  const cards = rows.map(r => '<div class="jq-metric">'
+    + '<div class="jq-metric-v" style="color:' + _snColor(r[1]) + '">' + _snMoney(r[1], true) + '</div>'
+    + '<div class="jq-metric-k">' + esc(r[0]) + '　<span class="faint">' + r[2] + '</span></div></div>').join('');
+  const detail = [];
+  detail.push('差额：<b style="color:' + _snColor(gap) + '">操作比躺平' + gapTxt + '</b>');
+  if (ytd.before != null && ytd.flat_gain != null) {
+    detail.push('躺平口径 ＝ 快照前实际盈亏 ' + _snMoney(ytd.before, true)
+      + ' ＋ 快照后躺平 ' + _snMoney(ytd.flat_gain, true)
+      + '（<b>不是</b>从第一笔交易起全程躺平）');
+  }
+  detail.push('收益率分母：隐含本金 '
+    + (principal > 0 ? _snMoney(principal) : '（缺失）') + '（按流水推算的累计投入）');
+  if (ytd.anchor_real_pnl != null) {
+    detail.push('参考：账户锚点口径 ' + _snMoney(ytd.anchor_real_pnl, true)
+      + '（与系统口径差 ' + _snMoney(Math.abs(ytd.anchor_gap))
+      + ' ＝ 手填基准/费用/汇兑/未覆盖缺口）');
+  }
+  box.innerHTML = '<div class="jq-metrics" style="margin:8px 0 8px">' + cards + '</div>'
+    + '<div style="line-height:1.85">' + detail.join('<br>') + '</div>'
+    + '<div class="faint" style="font-size:11px;margin-top:4px">'
+    + '基准：账户 2026-01-09 开户至今 · 系统口径（浮动＋已实现，未计费用/汇兑）'
+    + (snap && snap.date ? ' · 躺平起点＝快照 ' + esc(snap.date) : '') + '</div>';
 }
 </script>
   <div id="chip-modal" class="modal-mask hide" onclick="if(event.target===this)chipClose()">
