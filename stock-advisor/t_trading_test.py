@@ -691,10 +691,16 @@ ok(set(TT.T_ACTIONS) == {"t_sell", "t_buy"}, "做T 动作只有买卖两腿")
 ok(set(TT.TREND_ACTIONS) == {"hard_stop", "trend_reduce"}, "趋势动作单列")
 ok(set(TT.SPIKE_ACTIONS) == {"spike_reduce"}, "异常波动动作单列")
 ok(set(TT.FLY_ACTIONS) == {"t_fly"}, "卖飞是提示不是交易")
+ok(set(TT.EARLY_ACTIONS) == {"t_early_sell", "t_early_buy",
+                             "t_early_expire", "t_early_fly"},
+   "提前抛动作单列（卖出/接回/到期/卖飞）")
 ok(set(TT.ACT_ACTIONS) == (set(TT.T_ACTIONS) | set(TT.TREND_ACTIONS)
-                            | set(TT.SPIKE_ACTIONS) | set(TT.FLY_ACTIONS)),
+                            | set(TT.SPIKE_ACTIONS) | set(TT.FLY_ACTIONS)
+                            | set(TT.EARLY_ACTIONS)),
    "ACT_ACTIONS 覆盖全部分组（漏一处就静默少计）")
 ok("t_fly" not in TT.T_ACTIONS, "卖飞不进 T_ACTIONS（模拟盘只认 t_sell/t_buy）")
+ok(not (set(TT.EARLY_ACTIONS) & set(TT.T_ACTIONS)),
+   "提前抛不进 T_ACTIONS —— 只给建议，模拟盘绝不因它下单")
 
 # ==================================================================
 print(f"\n{'=' * 46}")
