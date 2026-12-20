@@ -88,6 +88,17 @@ docker logout ghcr.io >/dev/null 2>&1 || true
 echo "=== 磁盘 ==="
 df -h / | tail -1
 
+# ---- agent 配置预检 ----
+# nanobot 的配置（模型凭据 + 3 个 MCP server）**不在镜像里**，也不在 git 里，
+# 生产口径是烤进旧镜像；新镜像从源码自建，所以只能由宿主挂载进去。
+# 缺了它，agent 就没有模型凭据和全部 MCP 工具（微信机器人直接失效）。
+NANOBOT_CFG=/opt/stock-advisor-data/nanobot-config.json
+if [ ! -f "$NANOBOT_CFG" ]; then
+  echo "!!! 缺少 agent 配置 $NANOBOT_CFG（nanobot 会没有模型凭据与 MCP 工具）；中止（现网未动）"
+  exit 1
+fi
+echo "  agent 配置: $NANOBOT_CFG"
+
 echo "=== 停旧容器并改名保留 ==="
 docker stop $NAME
 docker rename $NAME $BAK
@@ -108,6 +119,7 @@ docker run -d --name $NAME --restart unless-stopped \
   -v /opt/stock-advisor-data:/opt/stock-advisor/data \
   -v /opt/sa.env:/opt/.env \
   -v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml \
+  -v /opt/stock-advisor-data/nanobot-config.json:/home/svc/.nanobot/config.json \
   -e TZ=Asia/Shanghai -e PYTHONPATH=/app -e 'NO_PROXY=*' -e 'no_proxy=*' \
   -e PYTHONUNBUFFERED=1 -e PYTHONDONTWRITEBYTECODE=1 \
   -e HOME=/home/svc -e NANOBOT_SKIP_WEBUI_BUILD=1 \
@@ -138,6 +150,13 @@ for u in "/api/health" "/api/chip-distribution?code=600519" "/api/holder-researc
   code=$(curl -sS -o /dev/null -w '%{http_code}' -m 120 "http://127.0.0.1:18686$u")
   echo "  $code  $u"
 done
+
+echo "=== agent 自检（配置挂载 + MCP 脚本 + 8900 存活）==="
+docker exec $NAME sh -c 'test -f /home/svc/.nanobot/config.json && echo "  agent 配置已挂载" || echo "  !!! 缺 agent 配置"'
+docker exec $NAME sh -c 'for p in /opt/stock-advisor/mcp/trading_mcp.py /opt/stock-advisor/mcp/config_mcp.py /opt/stock-advisor/mcp/demand_mcp.py; do if [ -f "$p" ]; then echo "  ok  $p"; else echo "  !!! 缺 $p"; fi; done'
+echo -n "  nanobot 8900 响应码: "
+docker exec $NAME sh -c 'curl -sS -o /dev/null -w "%{http_code}" -m 5 http://127.0.0.1:8900/' || echo "无响应"
+echo ""
 
 echo "=== 镜像 ==="
 docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep stock-advisor
