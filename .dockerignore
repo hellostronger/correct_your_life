@@ -1,0 +1,11 @@
+.git/
+**/__pycache__/
+**/*.pyc
+stock-advisor/data/
+stock-advisor/reports/
+stock-advisor/browser_data/
+stock-advisor/xhs-mcp-temp/
+MediaCrawler/
+TradingAgents-astock/
+**/node_modules/
+*.tar.gz
