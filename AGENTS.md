@@ -4,65 +4,14 @@
 
 ---
 
+### 🔧 微信机器人「压根没产出建议」是假的：日志接口挂死 + 机器人据此编结论（2026-12-17，用户「看看这个服务为什么会这样」「微信机器人调用有问题」）
 
-### 🧾 需求池 id=8~13 全部实现（2026-12-20，用户「项目登记了好几个待实现的需求，你查数据库看看，把他们都实现了」）
+**现象**：用户在微信问「智谱为什么不 t」，机器人回「不是引擎判智谱不做T，是**压根没产出建议**」
+· t_log 连续第四次调不通（8686 ReadTimeout）· 模拟盘 running=false、paper.enabled=false。
 
-**背景**：`sa_demands` 表里 6 条 open 需求（id=8~13），全是 nanobot agent 自己提的（它干活时最清楚哪儿别扭）。逐条查证根因后实现 —— **没有一条是靠猜的**，每条都先查了真实数据源、确认根因、再动手。
+**三个真因叠在一起（只有第 3 条才是关键）**：
 
-| id | 需求 | 实现 | 真机数字（2026-12-20） |
-|---|---|---|---|
-| 8 | 实盘交易记录挂截图 | **复核发现早已上线**：`sa_trades.img_name` + `trade_evidence.py` + `/api/trades/evidence/{upload,adopt,get,delete}` + `/api/trades/{id}/evidence` + 网页「记一笔/流水弹窗」上传预览 + 微信图片经 `wx_media` 下载解密→视觉模型识别→`trade_add` 自动 adopt 挂存证。本轮只做核验与状态回写 | `trade_evidence_test.py` 54 项断言全绿 |
-| 9 | 评审现价与实时行情不一致 | **根因不是缓存**：agent 报的记忆价被当成「现价」跟日内均价比，评审答的是另一个价位。改 `trade_review.py`：现价一律取实时行情（与持仓页/行情接口**同一数据源**）用于市场判据；报的价格降级为「成交价」，只用于金额与买不买得起 | 智谱 446.2 vs 460.4 的分歧消失；评审输出带 `price_source`/`quote_time`/`price_asof` |
-| 10 | 筹码分布支持股东户数/十大流通股东修正 | 新增 `chip_correction.py`（纯计算）+ `holder_data.py`（取数）；`/api/chip-distribution` 增加 `correction` 段；新增 `/api/holder-research` | 茅台：机构锁仓 **12.58%**（19 家机构）、股东户数骤降 **-6.09%**、成本上沿 1452.01→**1437.43** |
-| 11 | 历史相似形态回测（回本/反弹概率） | 新增 `chip_pattern_backtest.py` + `/api/chip-pattern-backtest` | 智谱：命中形态 **28 次**，20 日后正收益仅 **25%**、触及 +35% 仅 **12.5%**、最大回撤中位数 **30.98%** |
-| 12 | 港股总股本/总市值字段 | 新增 `share_capital.py` + `/api/share-capital`（两个口径并列 + 目标市值反推股价） | 智谱总股本 **487,588,090 股**（交易所登记口径），与「总市值÷现价」交叉校验偏差 **0.00%** |
-| 13 | 收入/PS 口径与合理市值锚定 | 新增 `company_valuation.py` + `/api/valuation-anchor`（TTM 营收 / PS 区间反推 / 对标锚定） | 智谱 TTM **14.87 亿港元**、PS **167.19**；MiniMax TTM **11.32 亿**、PS **68.15**；腾讯 PS 3.86 |
-
-#### 🔴 本轮最重要的发现：`sa_holder_inst` 的**港股数据是坏的**
-
-实测（2026-12-20）：`sa_holder_inst` 里 9 个港股代码（00100/00136/01024/01368/01888/02513/06658/09696/09896）**每个 736 行、内容完全相同** —— 全是 09896 平安的股东明细。采集时把同一份数据写到了所有港股代码下。
-
-这种数据一旦进修正层，会算出「智谱机构锁仓 49.56%」这种离谱结论（平安集团本级一家就占 49.56%）。
-
-**正解**：`holder_data.trust_note()` 做**重复污染检测** —— 同一报告期下若某 code 的 (holder, shares, ratio) 集合与另一个 code 完全相同 ⇒ 判定为采集污染 ⇒ **不用于修正**，只在 notes 里说清楚。A 股 29 个代码内容互不相同，通过检测。实测：600519 出修正（12.58%），02513 被拒并说明「与 00100、00136、01024、01368、01888 完全相同」。
-
-#### 三个数据源（都实测过，不是查文档）
-
-| 想要的 | 数据源 | 限制 |
-|---|---|---|
-| 港股登记总股本/流通股本 | 东财 `RPT_HKF10_FN_MAININDICATOR` 的 `ISSUED_COMMON_SHARES` / `HK_COMMON_SHARES` | 累计口径在 `OPERATE_INCOME` |
-| 港股 TTM 营收 | 同上，`TTM = 最新累计 − 上年同期累计 + 上一完整财年年报` | 与 `data_service/dividend.py` 算 TTM 净利的算法一致 |
-| A股十大股东 + 股东户数 | 东财 F10 股东研究 `PC_HSF10/ShareholderResearch/PageAjax` | **只支持 A 股**（港股返回 status/message） |
-
-#### 三条口径纪律
-
-1. **两个口径永远并列**：目标市值反推股价时，「总股本口径」与「流通股本口径」一起给并标明用的是哪个 —— 智谱同一目标市值下 **510.00 vs 945.30（流通口径高 85.35%）**，后者被显式告警。这正是需求说的「目标价偏乐观」的量级。
-2. **修正不是真相**：十大股东只有前 10 名 ⇒ 机构锁仓比例是**下限**；股东户数只给**方向提示**（骤降=筹码集中），不给编出来的集中度数字。
-3. **样本不足就不给结论**：形态回测的 60/120 日 horizon 在智谱上是 n=1 / n=0，接口明确写「有效样本仅 1 个，样本不足，未给分位数与概率」—— 宁可少给也不能给不可信的百分比。
-
-#### 坑（本轮真踩的）
-
-① 🔴 **`sa_holder_inst` 港股行不是「港股数据」，是复制粘贴的平安数据** —— 需求 id=10 说「引入十大流通股东修正」，差点把脏数据当真实数据用。**教训：把新数据源接进模型前，先验证它在不同 code 上是不是同一份内容。**
-② 🔴 **评审的「现价」不一定是行情价**：`price = user_price if user_price is not None else quote_price` —— agent 报的价永远优先，于是它比行情旧多少就偏多少（14 港元），而结论看着自洽。**拆成「现价/成交价」两个口径**才根治。
-③ ⚠️ **腾讯港股行情 f44/f45 的含义不同**：f44 = 流通市值、f45 = 总市值（智谱 f44=1341.60 亿、f45=2486.70 亿，两者不等；腾讯自己就相等，因为全流通）。只看 f45 会以为「港股没有流通/总市值之分」。
-④ ⚠️ **`sa_hk_kline.turnover_rate` 全是 0**：港股日线落库时换手率没填，所以「成交量/换手率反推流通盘」在库里做不了 —— 必须走 101 的 `/kline`（f61 有值，实测智谱 5.54%）。
-⑤ ⚠️ **腾讯行情的市值只保留到「亿」的小数 4 位**：反推总股本与登记数差 ~1e-5 相对误差（智谱 487,588,098 vs 487,588,090）—— 交叉校验要按相对误差判，不能按绝对值。
-⑥ ⚠️ **生产容器能否直连 datacenter.eastmoney.com 未验证**：本机可达（`valuation_data.py` 早就在用它抓 A 股估值），101 上的 data_service 也一直在用同一域名，但**生产 app 容器**没验过 —— 部署后要确认；若不通，退路是改走 101 data_service（需另发一版）。
-
-#### 验证
-
-- 离线：新增 `chip_correction_test.py` **72**、`chip_pattern_backtest_test.py` **101**、`company_valuation_test.py` **102**、`share_capital_test.py` **52**，`trade_review_test.py` 由 11 → **19** 项，全绿；
-- 全项目闸门 `python run_tests.py`：**PASS 51 / FAIL 0 / SKIP 4**（35.8s；SKIP 的是需真库的）；
-- 真机（TestClient 打真实数据，不 mock）：`/api/share-capital` 智谱登记总股本与「总市值÷现价」偏差 0.00%；`/api/valuation-anchor` 智谱 TTM 14.87 亿 / PS 167.19、MiniMax TTM 11.32 亿 / PS 68.15；`/api/chip-distribution?code=600519` 出机构锁仓 12.58% 与户数骤降 -6.09%；`/api/chip-distribution?code=02513` **拒用污染数据**；`/api/chip-pattern-backtest?code=02513` 命中 28 次、60/120 日明确说样本不足；
-- `sa_demands` 已回写：id 8~13 全部 `status='fixed'` + 逐条 `resolution`（含根因、做法、验证口径）。
-
-#### 部署提示（101）
-
-- **新增 3 张表**（只增不改）：`sa_holder_count`、`sa_holder_top`（股东研究缓存）、`sa_company_fundamentals`（收入/PS 事实）—— app 的 `init_db` 会自动建，幂等；
-- **改了 `app.py`** → **必须重启容器**；
-- **改了 `mcp/trading_mcp.py`**（新增 3 个工具：`chip_pattern_backtest`/`share_capital`/`valuation_anchor`，工具数 26→29）→ **必须重启容器**（MCP server 是 nanobot 拉的子进程）；
-- **没改 `data_service`**：本轮三个数据源都是直连东财 datacenter（与 `valuation_data.py` 同款做法），不需要动 101 的 data_service；
-- 新接口都在主应用 8686 上：`/api/share-capital`、`/api/valuation-anchor`、`/api/chip-pattern-backtest`、`/api/holder-research`，以及 `/api/chip-distribution` 的 `correction` 段。
+| # | 事实 | 证据 |
 ### 🧪 全项目单测闸门 + 做T引擎回归（2026-12-16，用户「为这个项目编写单测，特别是做t引擎，之前试过推送代码改坏了，害我一天亏了1w，非常难受」）
 
 **背景**：事故不是「没有测试」——仓库里已有 49 个 `*_test.py`，但**没有一个统一出口**，推送时靠人肉回忆「这文件改过没有、对应测试跑了吗」。做T引擎尤其危险：`scan_once → _execute_one → PT._execute_decision` 会**真实下单**，改坏就是亏钱。
@@ -88,6 +37,25 @@
 
 | 问题 | 真相 | 修法 |
 |---|---|---|
+| 1 | **做T引擎一直在跑、一直在判** | 容器日志 `[t-adv] 判断落库 33 条` 连续；`sa_t_advisory_log` 里智谱 02513 今天 11:09~11:14 连判 6 轮，全是 `action=hold` |
+| 2 | **智谱今天确实判成「不做T」** | `bias=range`（震荡方向），浮盈 +0.26%~+1.32% < **门槛 3.30%**（震荡方向 ×1.0 = 往返成本 0.83% × 4）；`invalidate`=「价格方向明确后再动手」 |
+| 3 | 🔴 **机器人读不到日志，于是编了结论** | `/api/t/log` 一次性拉整窗 + 整窗 `detail` JSONB（1 天 **1.26 万行**、每轮 33 只票落一行、每轮约 1 分钟）⇒ 接口实测**挂死 9 分钟以上** ⇒ MCP 的 20s 超时必然踩爆 ⇒ 机器人只能报「8686 ReadTimeout」 |
+
+**注意**：hold 本来就**不推送**（推送只在「可操作信号集合变化」时触发，`sig` = (code, action) 且 shares_suggest>0）
+⇒ 「微信没消息」≠「引擎没判定」。这是 2026-12-16 以来最容易误判的一点。
+
+**本轮修复（已上线）**：
+
+| 组件 | 改动 |
+|---|---|
+| `t_trading.read_log` | 先 `GROUP BY run_id` 圈定最近 `limit_runs` 轮再取行；**整窗不带 detail**（detail 只给最近一轮补一次）⇒ 1 天窗口从「挂死 9 分钟」降到 **2.3s** |
+| `t_trading.read_status` | 新增：轻量状态读数（最近一轮 33 行 + 指定票最近 12 条），**亚秒** |
+| `sa_t_advisory_log` 索引 | 新增 `idx_tadv_created (created_at DESC, id DESC)`（原来只有 (code, created_at) 和 (run_id)）⇒ 幂等 DDL，随 init_db 建 |
+| `app.py` | 新增 `GET /api/t/status`（引擎在不在跑/最近一轮判了什么/某票最近判定；顺带回显 `t_adv.enabled` 与 `paper.enabled`） |
+| `mcp/trading_mcp.py` | 新增工具 `t_engine_status`（判断引擎死活**优先用它**，别拿 t_log 试）；失败时明确回「读不到状态≠引擎没跑」 |
+| `wx_chat.AGENT_STYLE` | 加硬规则：**工具超时/不可达 ≠ 引擎没跑**，只准说「日志接口超时，查不到」，不许据此断言引擎没产出/不做T |
+
+**12-17 午休部署（已上线）**：
 | `chat_transfer_test` NameError: daily_pnl | **测试夹具问题**：AST 抽取端点时模块级 import 没进来（生产 app.py 有 `import daily_pnl`） | 抽取命名空间注入 `daily_pnl` |
 | `model_watch_test` #19 / #28 | **定时炸弹**：写死 `2026-11-15`，7 天窗口一过必挂 | 改相对时间夹具（`_P1/_P2/_P3/_P120`） |
 | `daily_pnl_test` invalidate 计数 | 写入点从 9 个增到 **10 个**（多了出入金），断言过期 | 改 10 并更新说明 |
@@ -407,6 +375,37 @@ hk_sector:
 
 | 项 | 值 |
 |---|---|
+| 镜像 | `stock-advisor:1.0.50-tstatus`（FROM `stock-advisor:1.0.49-early`，**123 层**） |
+| 容器 | `stock-advisor`（healthy，18686→8686 / 8900→8900，config.yaml 挂载在位 ✅） |
+| 回滚容器 | `stock-advisor-old-1217-1133`（= 1.0.49-early） |
+| 基线来源 | **线上容器内文件回灌仓库**（见下条坑），再叠加本次补丁 |
+| 改动文件 | app.py、t_trading.py、wx_chat.py、mcp/trading_mcp.py（4 个文件合成 **1 层**，123/128 层） |
+| 验证 | read_log 2.3s、read_status 0.85s、/api/t/status 1.19s、trading_mcp_test 23/23、selfcheck_test 61/61、deploy_gate_test PASS |
+
+🔴 **坑：仓库比线上旧，部署前必须先回灌**。线上 app.py 有「盘中总资产极值」（intraday_range）、
+线上 t_trading.py 有「提前抛/反T」（t_early）—— 都是 12-17 凌晨/早上的功能，**仓库里没有**。
+拿仓库版直接覆盖线上 = 抹掉今早两个功能。正确做法：`docker cp` 出**线上那 4 个文件**当基线 →
+打补丁 → 写回仓库 → 从仓库构建。本次 diff 核对：仓库相对线上 **+37 / +165 / +7 / +19 行，零删除**（除被替换的旧 SQL）。
+
+🔴 **坑（psycopg2 两连坑）**：`ANY(%s)` 里的 `%s` 会被 `%` 格式化吃掉 ⇒ 必须写 `%%s`；
+数组参数必须**包成元组**传（`(run_ids,)`），直接传 list 会被当成一串占位符。
+
+🔴 **iLink 重启后照样断**：这次 11:33 notifystart ok、11:33:51 还推成功了一条（解禁潮），
+**11:34:37 又断**（prepare failed，自动 notifystart 自愈无效）⇒ 仍需用户在微信里给 bot 发一条任意消息。
+
+⚠️ **磁盘 99%（688M 可用）+ 镜像 123/128 层**：再叠 1~2 次就得 `docker export|import` 压平，
+但压平要先腾出 ~4G 临时空间 ⇒ 先清 docker（可回收 2.7G 镜像）再压平。
+
+
+
+### 🔇 容器漏挂 config.yaml ⇒ 全系统静默用 12-08 旧配置（2026-12-16，用户「做t引擎没有推送信息」）
+
+**现象**：用户问「做T引擎为什么没推送」。实测：引擎**一直在跑**（09:31 起每 ~33 秒一轮，落库 3267 条），
+信号也有（01888/06082 硬止损、002029 趋势减仓、300058 高抛），但微信**一条没收到**。
+
+**三个独立故障叠在一起**（缺一个都还会出事，所以要一起记）：
+
+| # | 故障 | 证据 |
 | A 股规则 | 动量 60 日 + 截面低 PE（46~47/90 笔实际用到估值） |
 | A 股 | 90 笔 / 胜率 **57.78%** / 均笔 **+5.46%** / 池内等权基准 +25.25% |
 | 港股规则 | **仅动量 60 日**（库里没有历史估值，`sa_stock_valuation` 只有 A 股） |
@@ -695,6 +694,16 @@ stock_picker:
 
 | 东西 | 体积 | ≈token |
 |---|---|---|
+| 1 | **微信出站会话反复断**（iLink `ret=-2 prepare failed`） | 09:16–09:47 全灭 → 开盘 4 条做T建议全丢；09:52 恢复 → 09:59/10:04/10:06/10:08 四条**送达**；10:39 又断、10:50 再恢复。程序化 `notifystart` 自愈**无效**（ret=0 但仍 prepare failed）→ 只能在微信里给 bot 发一条任意消息 |
+| 2 | **容器漏挂 config.yaml** → 应用读**镜像层里 12-08 的旧配置** | `docker inspect` 的 Mounts 只剩 `data/` 与 `/opt/.env`；容器内 `/opt/stock-advisor/config.yaml` 是 12-08 21:34 的 8610B 旧文件，宿主真源 `/opt/stock-advisor-data/config.yaml`（9561B, 12-15 01:32）**根本没进容器** |
+| 3 | **旧配置里的 LLM 档位已下线** → 模拟盘整轮全崩 | 旧配置 `llm.tiers.fast/standard/deep` 还是 `nvidia/nemotron-3-ultra-550b-a55b` ⇒ `paper_trading._llm_call(task="deep")` 每只票 400 `unknown model` ⇒ 每轮 **522 秒**、判断 0 成交 0 观望 |
+
+**故障 2 的连锁伤害（比推送丢失更贵）**：
+- 用户 12-10 起在对话里改过的配置（告警天数、宏观同步、LLM 档位…）**全部没生效**——写进宿主文件了，
+  但容器读的是另一份。
+- 页面、日志、**自检**都看不出来（自检读的也是容器内那份旧配置）。**纯静默失效。**
+- 为什么门禁没拦住：门禁的职责是「原样复刻旧容器参数」，而**旧容器本身就没这个挂载** ⇒
+  缺陷被忠实复刻，复制得越准，错得越彻底。
 | 固定开销（AGENT_STYLE 5,627 字符 + 28 个工具 schema 23,463 B） | — | ~3.4k（fresh 会话实测固定 prompt 12,721） |
 | `/api/holdings`（一次工具结果） | **60,880 B** | ~20.3k |
 | `/api/watchlist?with_quotes=1` | 32,837 B | ~10.9k |
@@ -1414,6 +1423,29 @@ diff 确认 1.0.7 的 wx_chat.py = 12-09 那版 + 这套「改配置」段落。
    （容器内实测返回 ReadTimeout）。agent 看不到自选行情。
 
 **修法**：
+1. **线上不重启修复**（已做）：`docker cp /opt/stock-advisor-data/config.yaml stock-advisor:/opt/stock-advisor/config.yaml`
+   （sha256 逐字节一致 = `2e89c51d…`）。模块都是**每轮现读**配置（`llm_advisor.load_llm_conf()` 等），
+   改完立即生效，**不用重启容器**（重启会再次断掉 iLink 出站会话）。
+2. **永久修复**：重建容器必须带 `-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`。
+3. **门禁已加固**（仓库 `deploy_gate.py`，未上线）：`REQUIRED_MOUNTS` 自动补齐缺失挂载；
+   上线后比 sha256（宿主 vs 容器内），不一致判 **blocker → 回滚**。
+
+**12-16 午休部署（已上线）**：
+
+| 项 | 值 |
+|---|---|
+| 镜像 | `stock-advisor:1.0.34`（FROM `stock-advisor:1.0.33-tfix`，**120 层**） |
+| 容器 | `stock-advisor`（healthy，端口 18686→8686 / 8900→8900） |
+| 回滚容器 | `stock-advisor-old-1216`（= 1.0.33-tfix）、`stock-advisor-old-1215`（= 1.0.25） |
+| 基线来源 | 仓库 `D:\correct_your_life\stock-advisor`（先 scp 到宿主 `/opt/build/stock-advisor/`，逐个 sha256 核对后再构建） |
+| COPY 清单 | app.py、t_trading.py、paper_trading.py、wx_chat.py、config_schema.py、notifier.py、**selfcheck.py**、**risk_rules.py**、**chip_distribution.py**、**stock_picker.py**、**hk_sector.py**、**trade_reason.py**、mcp/trading_mcp.py |
+| 门禁结果 | 5 ok / 2 warn / 1 fail / 0 blocker → 不回滚；配置挂载校验 sha256 一致 ✅ |
+
+**部署前补的仓库硬伤（缺了必挂）**：
+- `trade_reason.py` 只在 `_pay1215\` 里、仓库没有 → 仓库 app.py:88 裸 import 它 ⇒ **容器起不来**。已归位。
+- `mcp/trading_mcp.py`：宿主构建目录那份（1162 行，含 trade_distill/trade_lessons/trade_reason_list/trade_set_reason）
+  是仓库那份（991 行）的**超集** ⇒ 按「线上先回灌仓库」规则取的宿主版。
+- `init_db` 里 `ddl += earnings_sync.DDL` 在合并时被丢掉（线上有、仓库无）⇒ 新建库不再建财报三张表。已补回。
 
 | 文件 | 改动 |
 |---|---|
@@ -1453,6 +1485,306 @@ diff 确认 1.0.7 的 wx_chat.py = 12-09 那版 + 这套「改配置」段落。
   1.0.5 = 1.0.4 + wx_chat.py（长度/选股规则）+ trading_mcp.py（watchlist 28s）+ nanobot 配置（60s）。
 
 **坑**：
+1. 🔴 **overlay2 层数上限 128**：基线 1.0.33-tfix 已 **118 层**，一个文件一条 COPY 时 13 个文件就
+   撞上限，构建报 `max depth exceeded`。⇒ 门禁已改成**按目标目录合并 COPY**（13 个文件 → 2 层，
+   共 120 层），并加了层数护栏（>124 报警，提示要压平镜像）。再叠几次就得 `docker export|import` 压平。
+2. 🔴 **自检的「数据服务不可达」是误报**：selfcheck 默认探 `http://127.0.0.1:8080/health`，那是**宿主回环**，
+   容器内根本不通（数据服务 sa-data-service 是另一个容器，端口发布在宿主 8080）。真实地址在
+   `config.yaml` 的 `sector.data_service_url`（http://101.43.25.101:8080，容器内实测 200）。
+   已在 selfcheck.py 改成「优先按配置走」—— 不修的话每次部署都会挂一个假 action。
+3. 🔴 **模拟盘已按用户要求停用**（2026-12-16 用户「模拟盘不再启动了，只跑实盘，token 资源不足」）：
+   `paper.enabled=false` ⇒ 整轮跳过决策 **和收盘结算/复盘**（历史数据仍在库里，随时可开回来）。
+   实盘做T线程**不受影响**（它只读 paper 段的阈值参数，开关在顶层 `t_adv.enabled`）。
+4. ⚠️ **仓库≠线上仍剩 60 个模块**（镜像旧版）：本次只对齐了 13 个关键文件；已实测新 app.py 用到的
+   属性在旧模块里**全部存在**（0 缺失），但下次改 app.py 要留意这个坑。
+
+**坑**：
+1. 🔴 **每次重建容器都要 `docker inspect` 核对 Mounts**，不能只看 `-p` 端口。12-10 那次挂对了、
+   12-15 15:05 的 1.0.33-tfix 重建把它丢了 —— 端口照抄得对，配置挂载却没人看。
+2. 🔴 `CONFIG_FILE = BASE_DIR/"config.yaml"`（app/llm_advisor/notifier/wx_chat/model_watch/news_fetcher/web_chat
+   全都是）⇒ 容器内**只有一个** config.yaml 生效。宿主的 `data/config.yaml` 不会被自动读到。
+3. 🔴 **iLink 会话断了就是断了**，程序化恢复（notifystart / notifystop+notifystart）实测**无效**；
+   官方要求用户在微信里给 bot 发一条任意消息。今天它 09:52 自己好了（用户发过消息）、10:39 又断、
+   10:50 又好 ⇒ 断线是**周期性的**，任何"重启即恢复"的想法都不成立。
+4. 🔴 **微信对话里 bot 说"我不能主动盯盘或自动推送做T信号"是它自己瞎编的**（nanobot agent 的自由发挥，
+   sa_wx_chat id=310，09:58）。它**没有查系统状态的工具**。真实情况是引擎在跑、信号在推。
+   ⇒ 给 nanobot 补一个「查做T引擎状态/最新信号」的 MCP 工具（stock-advisor/mcp/ 下），否则它会继续瞎说。
+
+### 🚫 禁止直接改部署环境：代码必须先入仓库（2026-12-15 用户明确要求）
+
+**硬规则**：101 的 `/opt/build/`、容器内的 `/opt/stock-advisor/`、`/opt/stock-advisor-data/`
+都**不是代码仓库**。任何代码改动（.py / static / config_schema 等）**一律先落到本仓库
+`D:\correct_your_life\stock-advisor`，再从仓库构建镜像部署**。
+
+为什么（2026-12-15 实测，代价是用户亏钱）：
+- 凌晨那批「筹码/风险规则」直接改在 101 的 `/opt/build/stock-advisor/`，**没回仓库** →
+  仓库里根本没有 risk_rules.py / chip_distribution.py，仓库 app.py 也比线上旧 27 处线上增强
+  （trade_evidence / demands / t_fly 等）。仓库与线上从此对不上。
+- 部署时只能拿容器版 app.py 打补丁（拿仓库版会抹掉线上增强），于是「仓库」永远不是真源，
+  下一个会话接手既不知道线上真实长什么样，也无法从仓库复现部署。
+- 更贵的代价是**半补丁**：只更新 app.py、没同步 t_trading.py → 做T引擎每轮 TypeError，
+  静默死了一上午（异常只 print 到 stdout）。
+
+**因此**：
+1. **禁止**在 101 上直接编辑/新建 .py。101 上只允许出现**部署产物**：镜像、容器、
+   bind mount 的 data/ 与 config.yaml。
+2. **仓库与线上必须同源**：线上有新功能 → 先回灌仓库（docker cp 收回），再改仓库，
+   再从仓库构建部署。禁止「在服务器上改完直接上线」。
+3. **每次部署后必须跑自检 + 门禁**（`selfcheck.py` / `deploy_gate.py`）：跨模块签名、
+   守护线程、做T引擎新鲜度、模拟盘周期、推送通道、依赖、磁盘、关键配置。
+   **有 blocker 立即回滚**，只有「需用户操作」类（如微信会话断了）才放行并提示。
+4. **收尾**：部署完把镜像 tag、容器名、回滚容器名、基线来源写进 AGENTS.md；
+   下一次部署前先确认「仓库 = 线上」再动手。
+
+### 🚨 做T引擎全天没跑 + 微信推送全灭（2026-12-15，用户「为什么101今天做t引擎没生效、智谱没提醒，害我亏大钱」）
+
+三个根因叠在一起（**缺一个都不会出事**，所以要一起记）：
+
+1. **半补丁部署**：凌晨 01:20~01:41 连续重建 8 个镜像（1.0.26~1.0.32），最后上线 1.0.32 ——
+   只更新了 app.py（调 `t_trading.advisory(..., risk=, risk_ctx=)`），**t_trading.py 没同步**
+   （旧版没这两个参数）→ 每轮 `TypeError` → `_t_advisory_loop` 的 except 只 `print` 到
+   stdout → **上午两个交易时段零判定零提醒**。
+   证据：`sa_t_advisory_log` 12-15 第一条是 14:24（容器换回 1.0.25 之后）；
+   12-14 是 09:34~15:21 正常跑全天。
+2. **iLink 出站会话断了**：容器一重启，iLink 侧认为客户端离线，出站
+   `sendmessage ret=-2 prepare failed`。程序化恢复（notifystart / notifystop+notifystart）
+   **实测无效**，官方要求用户在微信里给 bot 发一条任意消息。
+   ⇒ **每次换容器/重启后都要让用户发一条**，否则提醒全部静默丢失。
+3. **模拟盘每轮全崩**：app.py 传 `check_stop_loss(..., anchor_code=)`，而
+   `paper_trading.check_stop_loss` 没有这个参数 → 今天 10:00~14:30 共 9 轮盘中周期
+   全部 TypeError（`sa_paper_cycles.error` 里就是这句话）。
+
+| 修复 | 位置 |
+|---|---|
+| `check_stop_loss` 补 `anchor_code`（锚定股豁免严格止损，且入 skipped 记账，不静默） | `paper_trading.py` |
+| 做T引擎异常 → **立刻推微信**（同一错误 30 分钟内只推一次） | `app.py` `_t_advisory_loop` |
+| 看门狗：交易时段内 20 分钟没有成功判定 → 推「做T引擎未运行」 | `app.py` `_t_adv_watchdog` |
+| 启动自检：AST 扫 app.py 里对 paper_trading/t_trading 的跨模块调用，比对实际签名，不一致就启动推 loud 告警 | `app.py` `_selfcheck_engine_contracts` |
+
+**部署**：叠层 `stock-advisor:1.0.33-tfix`（FROM 1.0.25 + app.py + paper_trading.py），
+旧容器保留为 `stock-advisor-old-1215` 可回滚。基线必须用**容器里的 app.py**
+（比仓库版多 27 处线上增强：trade_evidence / demands / t_fly 等），**别拿仓库版覆盖**。
+
+**坑**：
+1. 🔴 凌晨那批筹码/风险规则改的是 101 的 `/opt/build/stock-advisor/`，**没回仓库** ——
+   仓库里没有 risk_rules.py / chip_distribution.py，仓库 app.py 也比线上旧 ⇒ 部署基线以容器为准。
+2. 🔴 `sa_t_advisory_log` 是「做T引擎有没有真跑过」的**唯一硬证据**（落库即跑过）；
+   `docker logs` 会随换容器清空，DB 不会。
+3. 🔴 智谱今天（12-15）开盘 443.4 → 最高 **486.0** → 收 438.4（-3.22%）；高抛触发价 =
+   成本 455.2×(1+0.45%) = 457.25，**10:08~14:37 连续 125 分钟在触发价之上** ——
+   引擎没跑 + 推送全灭 ⇒ 整整一个上午的高抛窗口全丢。
+4. 🔴 做T引擎的报价源（tx_trend）与腾讯分时序列有几分钟的偏差（14:24 引擎记 453.4、
+   腾讯同刻 ≥457.4），差一点点就够不到门槛 —— 以后判定门槛要留缓冲。
+
+**待办（需要用户）**：在微信里给 bot 发一条任意消息 → 恢复出站会话（程序化恢复无效）。
+
+
+### 🏆 财报跟踪加常备龙头清单（2026-12-14，用户「龙头企业财报日期也要记录」）
+
+原跟踪范围只有「持仓 + 持仓所属板块龙头（每板块 1 家）」，**ORCL（12/14 盘后）、美光 MU（12/17 盘后）**
+这种不在持仓映射里的巨头永远进不了日历。用户要求「龙头企业财报日期也要记录」⇒ 加一份**不依赖持仓**的常备清单。
+
+| 组件 | 要点 |
+|---|---|
+| `earnings_sync.LEADER_WATCH` | 美股 22 只（NVDA/MSFT/AAPL/GOOGL/AMZN/META/TSLA/AVGO/ORCL/AMD/MU/TSM/INTC/QCOM/ASML/NFLX/CRM/ADBE/PLTR/COST/JPM/XOM）+ A股 16 只（600519/300750/002594/601318/600036/688981/002475/601012/600900/601899/000858/600276/300059/000333/601888/600030），每条带中文名与主题 |
+| `leader_watch(market)` | 清单 → `{代码: {name, theme}}` |
+| 零额外请求 | A股本就拉东财**全市场**预约披露表、美股本就逐日拉 Nasdaq **全市场**日历，加代码只是多几个集合成员 |
+| 口径区分 | note 含「常备龙头清单（不依赖持仓）」= 常备；「与你的持仓同板块」= 持仓映射龙头。**同一 ticker 两边都有时走持仓口径**（不重复） |
+| 兜底 | 早退判断、`us_all_fail`、`unmatched`（只统计持仓/映射代码，常备没排期属正常）都把常备清单纳入；`stats.leader` 记条数 |
+
+**验证**：离线 `earnings_leader_test.py` **22/22**（无持仓也出 ORCL/MU、主题标签、非龙头被过滤、请求数不变、
+持仓口径优先、全失败沿用旧缓存）；回归 `earnings_sync_db_test` 24/24、`econ_calendar_major_test` 19/19、
+前端渲染测试全过；101 叠层 `stock-advisor:1.0.25`（COPY `earnings_sync.py`/`econ_calendar.py`/`config_schema.py`/`static/index.html`）。
+
+**坑**：
+1. 🔴 本地 Python（3.10/3.11）f-string **不能同名引号嵌套**：`f"{w.get("name")}"` 只有 3.12 认，
+   本地 `py_compile` 直接 SyntaxError ⇒ 一律写单引号 `f"{w.get('name')}"`。
+2. 🔴 在 101 宿主上调容器接口要走 **18686**：宿主 `127.0.0.1:8686` 被别的服务占着（POST 返回 405 的 HTML 页），
+   容器内才是 8686。上一轮的「POST /api/calendar/sync」示例写成 8686 在宿主上必然 405。
+
+---
+
+### 🌍 财经日历覆盖国内外重大数据（2026-12-14，用户「国内国外的重大事情都要记录的呀」）
+
+原来 `econ_calendar` 只抓**中/美 CPI**，60 天窗口线上实测只产出 **1 条**事件，日历基本是空的。
+用户要求国内外重大事件都要记 ⇒ 改成**按系列名白名单**收国内外宏观数据 + 规则内置 FOMC。
+
+**为什么必须白名单、不能按「重要性星级」筛（实测依据）**：`akshare.news_economic_baidu(date)`
+一天 100~130 行，2 星里 26~29 条，其中 8 成是噪音——上期所每日仓单、SPDR/iShares 黄金持仓、
+API/EIA 每周库存、国债竞拍、全社会用电量、发电装机、银行结售汇、产能利用率…对 A 股定价没意义。
+
+| 组件 | 要点 |
+|---|---|
+| `MAJOR_EVENT_RULES` | 30 条 6 元组 `(正则, code, market, level, 标题, 备注)`：中国 GDP/官方PMI/财新PMI/CPI/PPI/M2/社融/新增贷款/社零/工业增加值/固投/失业率/进出口/工业利润/外储；美国 CPI/PCE/零售/非农/失业率/ISM/ADP/耐用品/PPI/GDP；欧元区 CPI；日本 CPI |
+| `_NOISE_KW` / `_CPI_SUB_KW` | 双过滤：噪音系列直接丢；百度对「临近公布」的 CPI 会展开几十个分项（住所/食品/能源/二手汽车…），只留头条读数 |
+| 同 (code, 期次) 合并 | 年率/月率/单月/年初至今 合并成 1 条，分项列在备注里（`_period_label`/`_series_label`） |
+| `FOMC_MEETINGS` | 源站不提供、规则算不出 ⇒ **内置 2026/2027 各 8 场**；日期记**美东会议第二天**（北京时间次日凌晨），已过日期跳过；`_FOMC_STRATEGY = {'2027-10-27'}` 标「货币政策战略会议」不出决议 |
+| 存储 | 仍是 `data/econ_sync.json`（只读视图，不占表）；`sync_cpi_events` 函数名保留以兼容调用方 |
+
+**修掉的两个真 bug（都会让规则静默失效）**：
+1. `核心?` 写成「核」是必选字 ⇒ 日本 CPI 规则永不命中；必须写 `(核心)?`。
+2. 百度对**临近公布**的美/中 CPI 用另一套命名（`美国12月CPI:1982-1984年=100:非季调:当期同比(%)`），
+   原规则只认 `CPI年率-未季调` ⇒ **美国 CPI 一直抓不到**。改为 `^中国\d+月CPI` / `^美国\d+月(核心)?CPI` 再过滤分项。
+
+**线上结果（101）**：手动 `POST /api/calendar/sync` 后 `synced_at 2026-12-14T19:56:45`、**26 条事件**、失败 3 天；
+`/api/calendar?months=2` 68~69 条（`econ_sync 26 / auto 22 / earnings_sync 12~13 / ipo 8`）。
+本周可见：12/14 中国新增贷款·M2·社融、12/15 固投·工业增加值·社零·失业率、12/16 美国零售销售(high)、
+12/17 耐克财报 + 欧元区 CPI、12/18 四巫日(high) + 日本 CPI、12/21 LPR。
+
+**坑（按重要性）**：
+1. 🔴 **101 的 `static/index.html` 比仓库版新**：容器里那份含「实盘风控体检 rk-*」「成交截图存证 t-img-file」
+   「`chatFallbackNote` 分源说明」等线上增强，仓库版落后 270 行；而 `/opt/build/stock-advisor/static/index.html`
+   又比**容器**旧。⇒ 改前端只能 `docker cp stock-advisor:/opt/stock-advisor/static/index.html` 出容器版当基线、
+   **就地打补丁**再传回，`scp` 仓库版会把这些功能抹掉。本次已把容器版收回仓库（`ec2f3df`），之后仓库/线上同源。
+2. 🔴 `/api/calendar` 响应里**没有 `econ_sync` 字段**：日历同步状态在 `sync`（`last_synced_at/event_count/
+   `window_end/failed_days/warn/running`），财报在 `earn_sync`。按 `econ_sync` 取值必然拿到 `null`，不是 bug。
+3. 前端文案原来写死「CPI 自动同步」⇒ 覆盖扩到 30 类后已改为「宏观数据自动同步」（`loadCalendar()` 的 `sline`、
+   同步 toast、`config_schema` 的「自动同步宏观数据排期」）。
+4. 部署＝叠层 `stock-advisor:1.0.24`（`FROM 1.0.23` + COPY `app.py`/`config_schema.py`/`static/index.html`，
+   三个文件都是「101 就地打补丁版」，容器内 sudo sha256 与本地逐字节一致）；重建容器参数照抄：
+   `--log-opt max-size=10m --log-opt max-file=3`、`--health-cmd='curl -fsS http://127.0.0.1:8686/ || exit 1'`、
+   `USER=root`、CMD 覆盖（dash 不支持 `wait -n`）。
+
+**验证**：离线 `econ_calendar_major_test.py` **19/19**、`earnings_sync_db_test.py` **24/24**、8 个前端渲染测试
+（daily_assets/daily_pnl/frozen_cols/intraday/kline_candle/liquidation_sim/watch_anchor/watch_fluct）全过；
+线上 1.0.24 healthy、`sync.event_count=26`、容器内 `static/index.html` 含新文案且 `CPI 自动同步` 已 0 次。
+
+**清理**：回滚容器 `stock-advisor-rb-1228` 已删；`Dockerfile.econ`、`app.py.bak.20261214_1804`、`/tmp` 探针
+（probe*.py/dry_econ.py/ecpkg）已 `mv` 到 101 的 `/tmp/trash_1224/`（101 磁盘 97%，只清不动镜像）。
+
+---
+
+### 💾 财报排期落库（2026-12-14，用户「为什么是缓存，应该要落数据库」）
+
+用户问「这周是不是美国科技股密集公布财报、为什么没提醒」，排查完发现排期只存在 JSON 缓存，
+用户直接指示：**应该落数据库，不要只是缓存**。照 **trade_snapshot 双后端模板**改造。
+
+**为什么原来没提醒（三个根因，勿忘）**：
+1. **跟踪范围只到「持仓板块龙头」**：映射由持仓 LLM 生成，美股只跟每板块 1 家龙头（NVDA/MSFT/
+   META/MU/AAPL…），**Oracle 不在映射里** ⇒ 12/14 盘后 ORCL 财报根本不会被抓。
+2. **level=mid 不参与「提前 3 天」预告**：财报事件只在「今明两天」合并提醒里出现，
+   没有「本周密集财报」这种主题级预警。
+3. **排期是本地 JSON**：101 与本机各一份（本地停在 12-10、101 是 12-14），多实例不一致。
+
+| 组件 | 要点 |
+|---|---|
+| `earnings_sync.py` | 新增 `DDL` + `configure_db/get_conn` + `db_enabled(path)`（显式传 path 走文件）+ `migrate_file_to_db()` + `store_status()`；`_load_map/_write_map/_load_sync/_write_sync/load_events/mapping_meta/sync_meta` 全部按后端分流 |
+| 三张表 | `sa_earnings_events`(event_date+code 联合主键, payload JSONB 存整条事件) + `sa_earnings_map`(code 主键) + `sa_earnings_state`(单行 id=1, 存 synced_at/window/stats/warn/映射元信息) |
+| 覆盖语义 | 事件表是「本次窗口排期的**全量快照**」不是增量账本 ⇒ 写入先 `DELETE` 再插（与原 JSON 整份覆写等价），过期事件自然消失 |
+| `migrate_file_to_db` | **只在库空时导入**（防复活）；已入库则跳过 |
+| `app.py` | init_db 拼 `earnings_sync.DDL`；bootstrap `configure_db(get_conn)` + 迁移；replica 加 `earnings_sync.SUPPRESS = True`（只读，不回写排期/映射） |
+
+**验证**：离线 `earnings_sync_db_test.py` **24/24**（双后端分流/整份覆盖/映射读写/SUPPRESS 抑制/
+migrate 防复活/app 接线断言）；回归 trade_snapshot 132+21、watch_sidecar 54、account_anchors 70、
+broker_cash 83、daily_pnl 88 全过；真机（101 线上）：`[earnings] 存储=postgres/sa_earnings_events
+迁移新增 45 跳过 0` → 表内 13 条排期 + 32 条映射 + state 行；外部 `GET /api/calendar` 返回
+`earn_sync.backend=postgres`、`event_count=13`、`mapping.items=32`。
+
+**坑**：
+1. 🔴 **101 那份 app.py 比仓库多线上增强**（`trade_evidence` / `demands` 需求池 / `wx_media` /
+   `sa_trades.img_name` 列）⇒ **绝不能拿仓库版覆盖 101**。做法：`scp` 下 101 那份 → **在它自己
+   身上就地打同样三处补丁** → 传回。`diff -w -B --strip-trailing-cr` 才能看出真实差异
+   （101 是 LF、本地是 CRLF，直接 diff 整文件都不同）。
+2. 🔴 **scp 传同名会把文件写成 `app_101.py`**（目标名取源名）⇒ 覆盖 app.py 要显式写目标路径
+   `scp .../app_101.py host:/opt/build/stock-advisor/app.py`。
+3. 🔴 **Windows `rm`/ssh 内 `rm -f` 被安全策略拦** ⇒ 清理改用 `mv` 到 `/tmp/*.bak`。
+4. 🔴 **宿主与 sa-data-service 容器都没有 psycopg2**，只有 stock-advisor 容器有 ⇒ PG 运维脚本
+   要 `docker cp` 进 stock-advisor 容器跑，且**必须自己读 `/opt/.env`**（容器里没有 DB_* 环境变量，
+   不读就连到本地 socket 报 `No such file or directory`）。
+5. 🔴 **`Path('/tmp/...')` 在 Windows Python 里不存在**（那是 Git Bash 映射）⇒ 脚本里写 Windows 真实路径
+   `C:\Users\Strong\AppData\Local\Temp\...`。
+6. 101 磁盘 97%（仅剩 1.2G）⇒ **只做叠层构建**（`FROM stock-advisor:1.0.21` + COPY 2 个文件），
+   全量重建会撑爆磁盘。
+7. 101 重建容器前先查 `pg_stat_activity` 有没有 `idle in transaction`（会卡住 CREATE INDEX、
+   8686 永不监听）；本次实测 7 个会话全是干净 `idle`/`COMMIT`，无需 terminate。
+
+---
+### 📥 12-10 / 12-11 实盘成交补录（2026-12-11，用户发券商「成交」截图）
+
+用户连发两张券商 App「成交」截图（沪深京 / 当日），要求补充实盘交易记录。**截图没有日期**，靠
+成交价与 5 分钟 K 线比对反推日期（关键手段：成交价必须落在当日某根 5 分钟 bar 的 [low, high] 内）：
+
+| 图 | 时间 | 判定 | 依据 |
+|---|---|---|---|
+| 图1（09:48 截） | **2026-12-11** | 09:32 前后 | 600839 8.070 落在 12-11 09:35 bar（8.00~8.25）内；12-10 同刻是 8.44~9.28，12-08/12-09 均不匹配 |
+| 图2（18:51 截） | **2026-12-10** | 全天 | 600737 12.550@10:09 落在 12-10 10:10 bar（12.50~12.55）；12-09 同刻 bar 高 12.65 低 12.44 也匹配，但 600839 9.130@09:32 只在 12-10（bar 8.44~9.28）成立 → 12-10 |
+
+**落库 7 笔**（走 101 `POST /api/trades`，id 350~356，note = 券商成交截图，录入(沪深京 当日)）：
+
+| id | 日期时间 | 标的 | 方向 | 数量 | 价 |
+|---|---|---|---|---|---|
+| 350 | 12-10 10:09:55 | 600737 中粮糖业 | 买 | 8600 | 12.550 |
+| 351 | 12-10 09:32:44 | 600839 四川长虹 | 买 | 5900 | 9.130 |
+| 352 | 12-10 13:41:30 | 600737 | 卖 | 1700 | 12.630 |
+| 353 | 12-10 13:41:30 | 600737 | 卖 | 1100 | 12.630 |
+| 354 | 12-10 14:03:04 | 002029 七匹狼 | 买 | 1800 | 6.370 |
+| 355 | 12-11 09:31:51 | 600839 | 买 | 1000 | 8.070 |
+| 356 | 12-11 09:32:39 | 002029 | 买 | 2500 | 6.630 |
+
+- ⚠️ **同价同秒的两笔卖（352/353，1700+1100）要分成两行录**，不能合并成 2800：券商按笔分开成交，
+  且 `_attach_lot_pnl` 逐笔算盈亏，合并会丢一笔的 lot 口径。
+- **成交金额 ≠ 数量×价格**（12.63×1700=21471 ✓、12.55×8600=107930 ✓），截图的「成交金额」含佣金/过户费，
+  不要拿它反推价格。
+- **002029 之前无任何流水**（本次首次建仓），成交后净 4300 股 / 均价 6.5212。
+- **现金交叉验证（最硬的核对）**：日级曲线 cash 12-09→12-10 从 166,111.66 降到 28,212.66
+  （净流出 137,899 = 买入 107,930+53,867+11,466 − 卖出 35,364 ✓），12-10→12-11 再降 24,645
+  （= 8,070+16,575 ✓）。两段逐字吻合 ⇒ 7 笔的价量与日期都正确。
+
+**坑**：① 截图只有「当日」tab、**没有日期**，必须靠 5 分钟 K 反推，直接按截图当天录会串日期；
+② Windows `curl.exe` 的 `--data-binary @file` 参数**不能拼成一个字符串**（`$arg` 变量传给 curl 会被当成
+未知选项报错），必须写成 `--data-binary "@$p"` 让 PowerShell 展开；③ 请求体含中文 note 时
+用 `-H 'Content-Type: application/json; charset=utf-8'` 并把 JSON 写进文件再 `@file` 传入，
+避免 PowerShell 5.1 命令行编码把中文变乱码；④ 清理临时文件：硬删（Remove-Item / rmdir /s）被安全策略拦，
+`mavis-trash` 对目录报 refusing to trash redirecting reparse point，最后用 `Move-Item` 移到 `$env:TEMP` 才移出仓库。
+
+---
+### 🔧 全部配置接入 nanobot 对话改（2026-12-10，用户「这个平台的所有配置都要接入 nanobot 机器人，这样我就可以对话修改配置了」）
+
+**目标**：微信/网页对话里直接改平台配置。链路 = 提示词（`wx_chat.AGENT_STYLE`）+ 新 MCP 服务器（`config`）+ 后端既有配置接口（**后端一行没动**）。
+
+**新 MCP 服务器** `stock-advisor/mcp/config_mcp.py`（仓库内，服务器名 `config`，4 工具）：
+
+| 工具 | 作用 | 走的接口 |
+|---|---|---|
+| `config_sections(section="")` | 列全部 31 个配置段；给段名则列该段字段（当前值/默认值/范围/说明） | GET /api/config/schema |
+| `config_get(section, key="")` | 读当前值（secret 只回掩码） | GET /api/config/all |
+| `config_set(section, key, value, dry_run=False)` | 改一项 | 读两个接口 + PUT /api/config/all |
+| `notify_events(event, channels, all_channels)` | 通知事件矩阵（**hidden 字段**，schema 里没有，只能靠它） | GET/PUT /api/notify/events[/bulk] |
+
+边界（与 trading_mcp/stock_mcp 的只读红线不同，这里允许写，但**只限配置**）：
+- 只碰 config.yaml 声明的键 + 通知事件矩阵；**不碰**持仓/成交/自选/策略/账户锚点等业务数据。
+- 不 import app、不直接读写 yaml、不碰 DB；写入走 8686 的接口，由后端 `coerce` + 范围校验兜底（非法值整批拒绝、一项不落盘）。
+- secret 项读不出真值（接口只回掩码），写空/掩码 = **不修改**。
+- 🔴 **决定不往后端加 dry_run**：101 的 app.py 比仓库多线上增强，覆盖会抹掉 → dry_run 只在 MCP 侧做轻量校验 + 预览，真写入仍由后端权威校验。
+
+**提示词只改一处** `wx_chat.py` 的 `AGENT_STYLE`（网页对话与微信对话共用 `wx_chat.agent_chat`）：
+- 第 4 条从「你只能读，没有改配置的权限」改成「**能读，也能改配置；但不能下单、不能记账**」。
+- 追加**不编号**的「改配置（硬规则…）」块（不编号是为了不打乱 AGENTS.md 里对「第 4/5/6 条」的既有引用）：流程 = config_sections 拿准确键名 → config_get 读旧值 → 复述「旧值 → 新值」→ config_set(dry_run=true) 预览 → dry_run=false 写 → 复述 old/new；高危段（llm/model_watch/schedule/paper/notify）先问一句确认；键名不在清单里如实说「这一项没开放给对话改」；失败原样转述后端拒绝理由。
+- ⚠️ AGENT_STYLE 是**模块级常量** ⇒ 改完**必须重启 8686**（本地实测：新 PID > wx_chat.py mtime 之后 E2E 才测到新 prompt）。
+
+**接线**：
+- 本地：`D:\nanobot\config.json` → `tools.mcpServers.config`（command = `D:\nanobot\.venv\Scripts\python.exe`，args = 仓库里的 config_mcp.py，env `SA_APP_BASE=http://127.0.0.1:8686` + `NO_PROXY=*`）。⚠️ 本地 nanobot 必须带 `--home D:\nanobot` 启动（Windows 下 `Path.home()`=C:\Users\Strong，否则读不到那份 config.json）。
+- 101：镜像内 `/home/svc/.nanobot/config.json`（HOME=/home/svc → 默认 home 就是它）→ 同款 `config` 条目。
+- 工具全名 = `mcp_<服务器名>_<工具名>`（nanobot `agent/tools/mcp.py:714`）→ `mcp_config_config_set` 等；`enabledTools` 写裸工具名或 `*`。
+
+**101 部署**（叠层 `stock-advisor:1.0.6`，FROM 1.0.5，秒级）：
+- 叠加 3 个文件：`mcp/config_mcp.py`、`wx_chat.py`（见坑 1）、`nanobot-config.json` → `/home/svc/.nanobot/config.json`。
+- 🔴 **config.yaml 改成 bind mount**：`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`（原先它在**镜像层里** → 对话改完容器一重建就丢）。落盘走 `conf_util.write_many` → `config_path.write_text`（**原地覆写，不是 temp+rename**）→ 单文件 bind mount 安全，写入直接落到宿主。
+- 重建容器照抄旧参数：CMD 覆盖（`sh -c '... & ... & wait'`，dash 不支持 `wait -n`）、`--log-opt max-size=50m --log-opt max-file=3`、`--health-cmd='curl -fsS http://127.0.0.1:8686/'`。
+
+**坑**：
+1. 🔴 **101 那份 wx_chat.py 比仓库 HEAD 多一堆线上增强**（选股/行业硬规则块、sector_rank/stock_screen 等新工具清单、250 字上限、`_looks_like_upstream_error` 上游报错识别）。仓库 HEAD（c2c778a）那份**更旧** ⇒ 部署只能用「**101 那份 + 就地打同样的补丁**」，绝不能拿仓库版覆盖 101（会抹掉线上增强）。本轮做法：`docker cp` 出 101 那份 → 本地打 AGENT_STYLE 补丁 → 回传 → 叠层构建。
+2. 🔴 **101 容器起不来会被本地实例锁死**：101 启动期要跑 `CREATE INDEX IF NOT EXISTS idx_sa_bili_dyn_pub ON sa_bili_dynamics (pub_ts DESC)`，它要该表的 ShareLock；而**本地实例（公网 IP 223.104.77.185）遗留的 `idle in transaction` 会话持有同表的 RowExclusiveLock**（bili 抓取 INSERT 事务没提交）→ 与 ShareLock 冲突 → 应用卡在 `do_poll` 等 PG，**端口 8686 一直不监听**。症状：容器 unhealthy 但 app=000，日志里只有 nanobot 那几行（uvicorn 一个字都不打）。修法：在 101 用 psycopg2 `pg_terminate_backend` 清掉 `state='idle in transaction'` 的会话（本地 app 会自动重连），应用**立刻**起来。教训：本地实例开着的时候，101 重启前先清 idle 事务。
+3. **离线测试桩**：`requests.Session` 必须 stub 成**函数**（`lambda: _FakeSession()`）；写成「带 `__call__` 的类」时 `requests.Session()` 返回的是工厂实例本身（没有 get/put）→ 异常被 `_get` 吞成 error 信封 → 断言炸在 `KeyError: 'sections'`，根因离表象很远。
+4. **nanobot 的 MCP 工具名前缀** = `mcp_<服务器名>_<工具名>`（`nanobot/agent/tools/mcp.py:714`），不是 `mcp_` + 裸工具名。
+5. **Windows 上 nanobot 的 home** 要用 `--home D:\nanobot`（`nanobot/config/home.py` 的 `_home_path`），否则读 C:\Users\Strong\.nanobot\config.json（不存在）。
+
+**验证**：
+- 离线 `config_mcp_test.py` **32/32**（工具注册面 / 列段 / 读值 / 改值 / dry_run 不发 PUT / 超范围拦下 / 400 原样回传 / 密钥写空=不改 / 通知事件矩阵）。
+- 本地 E2E（真对话打 nanobot 8900）：「有哪些配置段」→ 列出 31 段；「把告警提前天数改成21」→ 先复述旧值问确认 → 确认后写入 → API 读到 21 → 改回 14（复原）。
+- 101 E2E（容器内真对话）：AGENT_STYLE 4251 字且含「改配置（硬规则」；14→21→14 全部成功；**宿主** `/opt/stock-advisor-data/config.yaml` 同步变化（证明持久化）。
+- 容器内真 stdio 握手：列出 4 个工具 + `config_sections` 返回 12890 字真实 schema + 超范围 dry_run 被拦下。
+- 外部 `GET http://101.43.25.101:18686/` → 200 / 880886 bytes。
 ① nanobot 工具名是 `mcp_{server}_{tool}`，AGENT_STYLE 写错名字 = 模型永远调不到；
 ② MCP 工具超时比 app 端点慢 → 工具"看起来坏了"其实是超时不够；
 ③ app 是**单 worker**，agent 并发调工具会排队 → 组合端点的工具必须自己算预算；
@@ -10544,223 +10876,120 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 - **未推 git**（AGENTS.md §0：推送/提交到远端必须先问）。
 - **网页端还没做可视化入口**（900KB 单文件 `static/index.html`，27 个 tab；本轮只接了微信 + HTTP）。
   需要的话再加一个「筹码分布」tab（分布曲线 + 密集区条形图）。
-### 📈 每日总资产加「盘中最高/最低」+ 12-15 盘中峰值→收盘暴跌归因（2026-12-17）
 
-用户三句话连问：**「分析一下为什么昨天盘中最高点是+8000到最后收盘变成-15000？」→「是15与16号比较」→「是15号盘中与收盘比较」**，随后追加需求：**「每日总资产（折人民币）加上一个盘中最高最低」**。
 
-#### 一、先把数字钉死（生产接口 + 东财/腾讯分时**独立重建**，两边吻合）
+### 🎯 筹码分布 + 区间抛压上线（2026-12-18，用户「别人能获悉一个股票的筹码分布，为什么我们的没有」「别人能知道某个价格区间的抛压有多少，能不能拉上去」）
 
-| 日期 | 盘中峰值 | 盘中最低 | 收盘 | 较昨收 | 峰值→收盘 |
-|---|---|---|---|---|---|
-| 2026-12-15 | **590,194.99 @11:20** | 573,235.90 @15:24 | **574,475.25** | **-15,025.58** | **-15,720** |
-| 2026-12-16 | **583,385.87 @11:15** | 566,258.38 @09:35 | 580,439.64 | +5,332.20 | -2,946 |
+**为什么「我们的没有」**：筹码分布的**计算层 12-15 就有了**（`chip_distribution.py`，三角分布+换手率衰减，自算口径，离线 49 项测试全绿），线上 `/api/chip-distribution` 也早就能跑 —— 但
+① **网页前端一个入口都没有**（`index.html` 里搜不到任何 chip 调用），用户只能在微信里问；
+② **没有「按价位区间查抛压」的接口**，只能给整体获利比例和 3 个密集区，没法问「12.6~13.0 上方压着多少」；
+③ 抛压只有百分比没有绝对量（套牢股数/市值）。
 
-- 「**-15,000**」= 12-15 的收盘（口径：较 12-14 收盘 589,500.83）→ **真实发生**，官方日级口径是 -14,393.39。
-- 「**+8,000**」= **12-16** 的盘中峰值（较 12-15 收盘 +8,278）—— **12-15 当天的峰值只有 +694**（590,195 vs 12-14 收盘）。
-  12-15 若以**当日开盘**（582,279）为基，峰值 = **+7,916 ≈ +8,000** —— 两个数都指向同一机制：**12-15 是单边下杀，不是「冲高回落」**。
-- 12-15 09:30 开盘就已经 -7,221，全天最好也只是 +694；15:24 见低 573,236，收盘 -15,026。
+**不是抄官方接口的理由**：官方口径不可解释、不可离线复现、依赖外部可用性；自算口径透明、能被离线断言钉死、还能与官方数交叉验证。
 
-#### 二、谁吃掉的（逐票归因，12-15 峰值 11:20 → 收盘）
+#### 新增能力
 
-| 票 | 持仓 | 峰值价 → 收盘价 | 贡献 |
+| 文件 | 改动 |
+|---|---|
+| `stock-advisor/chip_distribution.py` | 新增 `build_grid`（完整价格网格，cum 累计占比）、`pressure_between`（区间筹码占比/均价）、`infer_free_float`（成交量/换手率反推流通盘，取中位数）；主计算新增 `grid`/`overhead`/`below`/`pressure_steps`/`free_float` |
+| `stock-advisor/app.py` | `/api/chip-distribution` 扩展；新增 `GET /api/chip-pressure?code=&low=&high=`（区间抛压）；抽出 `_load_chip_bars`/`_chip_quote`/`_chip_fetch`（取数缓存 5 分钟） |
+| `stock-advisor/mcp/trading_mcp.py` | 新增工具 `chip_pressure`（27 个工具）；`chip_distribution` docstring 指路 |
+| `stock-advisor/wx_chat.py` | AGENT_STYLE 加 `chip_pressure` 工具说明 + 路由规则 + 绝对量口径说明 |
+| `stock-advisor/static/index.html` | 新增筹码弹窗（横条图 + 指标卡 + 区间抛压查询 + 抛压阶梯）；**持仓表每行加「筹码」按钮** |
+
+#### 口径纪律（本轮新增）
+
+- **流通盘是反推值**：`流通股本 = 成交量/换手率` 逐日算完取**中位数**（单日解禁/大宗不带偏整体），样本 <30 根就**不给**（宁可不给也不编）。窗口内是**历史中位值**，不是交易所登记口径。
+- **A 股日K成交量单位是「手」，港股是「股」** —— 混用会让流通盘差 100 倍，套牢市值直接错到离谱（`_chip_volume_mult` 按 5 位/非 5 位代码分流）。
+- **抽样的密集区不是持仓成本**，是概率密度；页/接口/微信三处都必须带这句口径。
+- 区间股数 = 区间筹码占比 × 流通盘；现价上方 = 套牢盘（解套卖压），下方 = 获利盘（了结压力）。
+
+#### 三个真坑（本轮踩的）
+
+① 🔴 **`_stock_names` 只查 `sa_watchlist` 表**（自选股表）—— 非自选股返回**代码本身**，所以筹码接口的名字一直是空的；而且它连**远程共享云库**（单次往返 ~65ms，连接慢时能拖 9 秒），把它放在主路径上会让整个接口慢到不能忍。
+   正解：名字**优先走 101 的 `/quote`**（毫秒级、含真名），`_stock_names` 只当兜底。
+② 🔴 **生产 app.py ≠ 仓库 app.py**：生产比仓库 HEAD **多 21 行**（线上热修），仓库 `wx_chat.py` 又比生产**多 72 行**。直接 COPY 仓库版 = 抹掉线上功能。
+   正解：**以生产文件为基线、把本轮功能块用锚点补丁打进去**（`_load_chip_bars`/`_chip_quote`/`/api/chip-pressure`），打完 diff 校验「生产独有内容丢失 0 行」。
+③ 🔴 **镜像层数上限 125，当前 123 层** —— 5 个文件逐个 COPY 会变 128 层、镜像建得出来却**跑不起来**。正解：**单次 `COPY payload/ /opt/stock-advisor/`**（124 层封顶）。
+   另外容器 `Cmd` 是 `["sh","-c","..."]` 两参数形式：`docker run` 时必须写 `sh -c '...'`（写成单个参数会被当成可执行文件名 → `no such file or directory`）。
+
+#### 验证
+
+- 离线：`chip_distribution_test.py` **82/82**（原 49 + 新 33）、`chip_distribution_render_test.js` **10/10**、`mcp/trading_mcp_test.py` **102/102**
+- 全项目闸门 `run_tests.py`：PASS 47 / FAIL 6 / SKIP 5 —— **那 6 项失败是既有的做T引擎问题**（`git stash` 后在 HEAD 原版上同样失败），与本轮无关
+- 真机（101，镜像 `1.0.53-chip`、124 层、端口 18686）：
+  - 600737 中粮糖业：现价 12.42、获利比例 39.82%、平均成本 13.56、上方套牢盘 60.18%（12.88 亿股 / 188.3 亿市值）、90% 成本区间 11.41~17.01
+  - 区间抛压 `12.6~13.0`：筹码 7.55%、均价 12.74、套牢 **1.61 亿股 / 20.58 亿**（现价上方=套牢盘）
+  - 抛压阶梯：涨到 +3% 遇 12.18% 筹码（2.61 亿股）、+10% 遇 19.02%（4.07 亿股）
+  - 港股 02513 智谱：获利比例 78.89%、流通盘推算 2.23 亿股（总市值对应 4.88 亿总股本，差的是非流通内资股）
+  - **流通盘反推与行情 market_cap 交叉验证吻合**：600737 推 21.40 亿股 vs 265.64 亿市值/12.42 = 21.39 亿股 ✅；600839 四川长虹 46.15 vs 46.16 ✅
+  - 美股正确拒绝（无换手率口径，衰减模型不成立）
+
+#### 101 部署提示
+
+- 叠层镜像 `FROM stock-advisor:1.0.50-tstatus`（123 层）+ **单次 COPY** payload → 124 层
+- 必须带 config 挂载：`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`；本轮**无需改生产 config**
+- 换容器命令照抄原 `Cmd`：`sh -c 'python -m uvicorn app:app --host 0.0.0.0 --port 8686 & APP=$!; /opt/nanobot-venv/bin/python -m nanobot serve --port 8900 & NANO=$!; wait $APP; ...'`；端口映射 `18686:8686`、`8900:8900`
+- 改了 `mcp/trading_mcp.py` → **必须重启容器**（MCP 是 nanobot 拉起的 stdio 子进程）
+- **磁盘仍是 99%（约 560M 可用）**：旧镜像已清到只剩 2 个，但整体水位没降 —— 后续发版前先看 `docker system df`
+
+---
+
+### 🧾 需求池 id=8~13 全部实现（2026-12-20，用户「项目登记了好几个待实现的需求，你查数据库看看，把他们都实现了」）
+
+**背景**：`sa_demands` 表里 6 条 open 需求（id=8~13），全是 nanobot agent 自己提的（它干活时最清楚哪儿别扭）。逐条查证根因后实现 —— **没有一条是靠猜的**，每条都先查了真实数据源、确认根因、再动手。
+
+| id | 需求 | 实现 | 真机数字（2026-12-20） |
 |---|---|---|---|
-| **02513 智谱（港股）** | 300 股 | 482.20 → 430.00 | **-13,408** |
-| **00136 中国儒意（港股）** | 132,000 股 | 1.200 → 1.175 | **-2,825** |
-| 600839 四川长虹 | 9,700 股 | 6.700 → 6.640 | -582 |
-| 其余 30 只 | — | — | +639（互相抵消） |
+| 8 | 实盘交易记录挂截图 | **复核发现早已上线**：`sa_trades.img_name` + `trade_evidence.py` + `/api/trades/evidence/{upload,adopt,get,delete}` + `/api/trades/{id}/evidence` + 网页「记一笔/流水弹窗」上传预览 + 微信图片经 `wx_media` 下载解密→视觉模型识别→`trade_add` 自动 adopt 挂存证。本轮只做核验与状态回写 | `trade_evidence_test.py` 54 项断言全绿 |
+| 9 | 评审现价与实时行情不一致 | **根因不是缓存**：agent 报的记忆价被当成「现价」跟日内均价比，评审答的是另一个价位。改 `trade_review.py`：现价一律取实时行情（与持仓页/行情接口**同一数据源**）用于市场判据；报的价格降级为「成交价」，只用于金额与买不买得起 | 智谱 446.2 vs 460.4 的分歧消失；评审输出带 `price_source`/`quote_time`/`price_asof` |
+| 10 | 筹码分布支持股东户数/十大流通股东修正 | 新增 `chip_correction.py`（纯计算）+ `holder_data.py`（取数）；`/api/chip-distribution` 增加 `correction` 段；新增 `/api/holder-research` | 茅台：机构锁仓 **12.58%**（19 家机构）、股东户数骤降 **-6.09%**、成本上沿 1452.01→**1437.43** |
+| 11 | 历史相似形态回测（回本/反弹概率） | 新增 `chip_pattern_backtest.py` + `/api/chip-pattern-backtest` | 智谱：命中形态 **28 次**，20 日后正收益仅 **25%**、触及 +35% 仅 **12.5%**、最大回撤中位数 **30.98%** |
+| 12 | 港股总股本/总市值字段 | 新增 `share_capital.py` + `/api/share-capital`（两个口径并列 + 目标市值反推股价） | 智谱总股本 **487,588,090 股**（交易所登记口径），与「总市值÷现价」交叉校验偏差 **0.00%** |
+| 13 | 收入/PS 口径与合理市值锚定 | 新增 `company_valuation.py` + `/api/valuation-anchor`（TTM 营收 / PS 区间反推 / 对标锚定） | 智谱 TTM **14.87 亿港元**、PS **167.19**；MiniMax TTM **11.32 亿**、PS **68.15**；腾讯 PS 3.86 |
 
-智谱一只票占回撤的 **85%**（且尾盘一小时又 -2,004）；中国儒意 13.2 万股贡献第二大。
-**两只都是港股** → 这直接引出下面的坑。
+#### 🔴 本轮最重要的发现：`sa_holder_inst` 的**港股数据是坏的**
 
-#### 三、本轮挖出的 3 个真 bug（都是「钱相关」的显示口径）
+实测（2026-12-20）：`sa_holder_inst` 里 9 个港股代码（00100/00136/01024/01368/01888/02513/06658/09696/09896）**每个 736 行、内容完全相同** —— 全是 09896 平安的股东明细。采集时把同一份数据写到了所有港股代码下。
 
-① 🔴 **日内曲线在 101 上把港股整只剔掉 = 丢 76% 仓位**
-   `/api/intraday-assets?date=2026-12-16` 实测：9 只港股全部缺价（101 出口东财被封），
-   曲线只剩 24 只 A 股（13.0 万），**「较昨收」= -409,605**，而官方是 **+5,332** —— 一个垃圾数字。
-   正解：**腾讯 `web.ifzq.gtimg.cn/appstock/app/day/query` 给最近 5 个交易日的 1 分钟分时，A 股 + 港股都可用**，
-   且**与盘中『日内』视图同源**（那边也是腾讯分时）→ 12-16 实测 332 点、**缺价票 0**、
-   末点 580,439.64 = 日级卡片 580,439.63 **完全一致**。
-   ⚠️ 腾讯要**带市场前缀**的符号（hk02513 / sz002029 / sh600839）；传裸代码不报错、只返回空 data。
+这种数据一旦进修正层，会算出「智谱机构锁仓 49.56%」这种离谱结论（平安集团本级一家就占 49.56%）。
 
-② ⚠️ **A 股 15:00 收盘 vs 港股 16:00 收盘** → 同一天两个「收盘」
-   12-16 用 15:00 口径（A 股收盘 + 港股 15:00 盘中价）= +3,342；用 16:00（港股也收盘）= +5,332，差 1,990。
-   日内曲线末点取谁，取决于「谁的最后一根分钟K更晚」→ 落库时记 `basis` 字段（A15:00 / HK16:00）。
+**正解**：`holder_data.trust_note()` 做**重复污染检测** —— 同一报告期下若某 code 的 (holder, shares, ratio) 集合与另一个 code 完全相同 ⇒ 判定为采集污染 ⇒ **不用于修正**，只在 notes 里说清楚。A 股 29 个代码内容互不相同，通过检测。实测：600519 出修正（12.58%），02513 被拒并说明「与 00100、00136、01024、01368、01888 完全相同」。
 
-③ ⚠️ **复权基准差**：日内用腾讯分时（不复权/另一家前复权），日级卡片用腾讯 qfq 日K
-   → 12-15 收盘差 632（0.1%，主要是有分红的港股，如 00136）。本轮**如实保留**并说明，不做「对齐粉饰」。
+#### 三个数据源（都实测过，不是查文档）
 
-#### 四、新增功能：每日总资产 + 盘中最高/最低
-
-| 文件 | 作用 |
-|---|---|
-| `stock-advisor/intraday_range.py`（新） | 逐日盘中极值。**不另起一套重演** —— 直接复用 `intraday_assets.build_intraday`，只抽极值/覆盖率；含 `sa_intraday_range` DDL + upsert/读回 |
-| `stock-advisor/intraday_range_test.py`（新） | 离线 **55 项断言**（含 8 项源码接线断言） |
-| `stock-advisor/scripts/backfill_minute_kline.py`（新） | **本机**（东财可达）把 5 分钟K 灌进 `sa_kline_minute`（港股为主）；串行+退避（东财按 IP 反爬，并发 10 路会被 RST） |
-| `stock-advisor/scripts/compute_intraday_range.py`（新） | 本机逐日算极值并落库 |
-| `stock-advisor/app.py` | `GET /api/intraday-range`（month 批量 / date 单日）；日内端点顺手把当日极值落库 |
-| `stock-advisor/static/index.html` | 月表加「盘中最高(¥)/盘中最低(¥)」两列 + 月视图画日内影线 + 悬浮提示加两行 |
-| `stock-advisor/_merge_prod.py`（新） | **合并部署工具**（见下） |
-
-**关键设计：覆盖不全的日子不给数字。** 缺价票被剔除后算出来的极值是**假的**（12-16 那个 -409,605 就是活例子），
-所以 `price_complete=false` 的日子只进 `pending` 列表并**点名缺哪几只**，前端显示「—」而不是一个看着像样的错数。
-
-**当前数据状态**（2026-12-17 生产实测）：12-10/11/14/15/16 五天完整（覆盖 32~33/33，基准 HK16:00）；
-12-01~12-09 因**分钟K 未入库**仍 pending → 等本机 `backfill_minute_kline.py` 跑完（东财当时在封本机 IP）。
-
-#### 五、101 部署（合并部署 + 两个新坑）
-
-- 生产 `app.py`（758,870 B）≠ 仓库版：多 7 个函数（selfcheck / t_adv 看门狗）+ 2 个路由；
-  前端也各有对方没有的东西（生产有完整经济日历文案，仓库有「选股打分」页签）。
-  → **不能覆盖**，用 `_merge_prod.py` 把本轮改动**逐锚点合并**进生产版（锚点命中数≠1 直接退出，不猜不改）；
-  新端点代码块**从仓库版抽取**（不抄第二份）；合并后校验「生产独有函数还在 + AST 未定义名=0 + py_compile」。
-- 🔴 **换容器前必须清 PG 的 idle-in-transaction**：本轮新容器起不来 —— 另一个会话的
-  `UPDATE sa_mp_articles` 事务处于 idle in transaction，把 app 启动时的 `ALTER TABLE` 堵死，
-  容器一直 unhealthy（端口在听但 app 没起来）。清理脚本改用**容器内 python + psycopg2**
-  （101 宿主**没有 psql**）。这正是 AGENTS.md 老坑「重启前先 pg_terminate_backend」的现场复现。
-- ⚠️ 镜像层数 121（上限 125）→ 仍必须**单次 COPY**（`COPY payload/ /opt/stock-advisor/`）。
-- ⚠️ 磁盘只剩 ~850M / 98%（45 个镜像，可回收 2.7G）→ 本轮没动别人的镜像。
-- 镜像标签用**独立号** `stock-advisor:1.0.40-range`（不占用顺序号，避免被并发会话覆盖）。
-- 🔴 `conn.execute()` 在 psycopg2 上不存在 → 一律 `with conn.cursor() as cur: cur.execute(...)`。
-
-#### 六、验证
-
-- 离线闸门：**PASS 46 / FAIL 0 / SKIP 4**（36s；新增 intraday_range_test 55 项断言）
-- 修掉一个**测试自身会 rotting** 的断言：`intraday_assets_test.py` 的 W4 原是
-  「/api/intraday-assets 之后的 4000 字符里必须出现 kline_candle」—— 位置窗口式断言，
-  本轮插入一段代码就被挤掉（假红）。改成**按函数边界切片**的结构化断言（意图不变）。
-- 真机 101：`/api/intraday-range?month=2026-12` 200 且 5 天完整；`/api/intraday-assets?date=2026-12-16`
-  332 点、缺价 0、末点 = 日级卡片；`/api/daily-assets` / `/api/selfcheck` 均正常（没弄坏别人的功能）。
-
-
-#### 六·五、第 2/3 轮追加：交付后自审挖出的 4 个真 bug（都在「钱相关」的显示口径上）
-
-上面那一版功能是**当天上线**的；上线后自审又挖出 4 个 bug，第 2、3 轮把它们都修了（101 现跑 `stock-advisor:1.0.44-range`，121 层、healthy）。
-
-| # | bug | 现象 | 根因 | 修法 |
-|---|---|---|---|---|
-| 1 | **半成品被当成最终值** | 收盘后再看月表，12-16 峰值仍是**上午那一版** | `/api/intraday-assets` 盘���顺手把当天极值落库（basis 是 `A10:30` 这类**盘中快照**）；而 `/api/intraday-range` 是「缓存优先、永不重算」→ 半成品被永久固化 | 新增 `intraday_range.is_final_basis(basis)`：只有 `HK16:00`（港股也收盘）/ `A15:00`（A股收盘）算最终值，其余当半成品 → 端点重算 |
-| 2 | **当日极值落库从未成功过** | 日志每次都打「当日极值落库跳过: 'psycopg2.extensions.connection' object has no attribute 'execute'」 | `_rc.execute(intraday_range.DDL)` —— **psycopg2 的 connection 没有 `execute()` 方法**（只有 cursor 有）。上轮改 `conn.execute` 时只改了一处，漏了这处；合并部署时它随生产基线一起带了过去 | 一律 `with _rc.cursor() as _cur: _cur.execute(...)`；并加断言「生产 app.py 里不得出现 `_rc.execute(`」 |
-| 3 | **没人打开的日子会永久丢失** | 某天没打开面板 → 过了腾讯 5 日窗口 → 那天的盘中最高/最低**再也算不出来** | 极值只���「打开面板时」才落库；腾讯 1 分钟分时只保留最近 5 个交易日，库里 5 分钟K 只有回填过的日子有 | 新增守护线程 `_intraday_range_loop`：每天 16:15 自动补算**最近 5 个交易日**并落库（失败重试 ≤12 次 ≈1 小时）。容器某天没开也能在窗口内补回来 |
-| 4 | **口径分裂（最隐蔽）** | 同一时刻两条曲线取到不同的价 → 12-16 峰值差 **48 元** | `_range_minute_prices`（算月表极值）是**腾讯优先**，`_intraday_minute_prices`（算日内曲线）是**库里 5 分钟K 优先** —— 两者优先级相反（库里是复权价、腾讯是当时成交价） | 统一成**库里 5 分钟K 优先、腾讯兜底**（与日内曲线同序）。验收：12-10/11/14/15/16 五天「月表极值 vs 日内曲线极值」差 **0.00** |
-
-**教训（比这 4 个 bug 本身更值钱）**
-
-- ⚠️ **「缓存优先 + 永不重算」是个雷**：任何写进缓存的东西都必须是**最终值**。只要有半成品能进缓存，就得配套「什么算最终值」的判定（`is_final_basis`）。
-- ⚠️ **同一份数据被两个函数算，优先级必须逐字对齐**：两条曲线的价格源顺序相反时，差异只有几十元、看着像噪声，但**月表与日内视图对不上**就是口径分裂。改一处要同步另一处，并加断言钉住（`W15/W16/W17`）。
-- ⚠️ **合并部署会把生产基线里的 bug 一起继承过去**：本轮 `_rc.execute` 那处错就是从生产基线带进新镜像的 —— **合并前要先读生产基线本身**（不能假设生产 = 仓库 + 我的改动）。
-- ⚠️ **换基线会丢文件**：1.0.43 叠到 124 层（上限 125），换 `1.0.34`（120 层）作基线后**生产前端少了 3.3KB**（本轮的「盘中最高/最低」两列就没了）→ 换基线必须**逐文件比对**，前端/配置/schema 都要一起带。
-- ⚠️ **生产 config_schema.py 与仓库版差 15KB**：生产缺 `trade_reason` + `intraday_range` 两段，但**多出别的段**（jq/selfcheck/wx_chat/web_chat…）→ 只能**插入**不能覆盖（`_merge_schema.py`：锚点唯一命中 + 原有 33 段一个不少）。
-- ⚠️ **容器内写挂载文件会静默失败**：`docker exec` 里写 `/opt/stock-advisor/config.yaml` 是只读挂载且进程是 `svc` 用户 → 写完没报错但**内容没变**。生产配置要在**宿主**上改。
-
-**部署后验收（本轮全部实测）**
-
-- 101：`1.0.44-range`，layers=121，healthy，restarts=0
-- `/api/intraday-range?month=2026-12` → 5 天完整（12-10/11/14/15/16）、7 天 pending（12-01~09）
-- **口径一致性**：五天「月表极值 vs `/api/intraday-assets` 曲线极值」差 **0.00**
-- **半成品重算实测**：把 12-16 的 basis 手工改成 `A10:30` → 补算后 basis 恢复 `HK16:00`、`computed_at` 刷新
-- 闸门：**PASS 46 / FAIL 0 / SKIP 4**（新增断言至 78 项）
-
-### 🧩 做T闭环补全：提前抛（反T）—— 「预测继续跌→提前卖→跌到位接回来」（2026-12-17，用户「预测他要继续跌了，提前卖，跌到位再接回来这种怎么没用纳入做t引擎，这种对于降低成本帮助更大呀」）
-
-#### 一、用户直觉是对的，先把现状查清楚
-
-生产 advisory 日志（近 10 天，`sa_t_advisory_log`）：
-
-| 动作 | 条数 | 含义 |
+| 想要的 | 数据源 | 限制 |
 |---|---|---|
-| `t_sell` | 5019 | 高抛（涨过基准才卖） |
-| `t_buy` | **59** | 买回（最后一次 12-14） |
-| `trend_reduce` | 1581 | 趋势减仓（单向卖出） |
-| `hard_stop` | 2278 | 硬止损（单向卖出） |
+| 港股登记总股本/流通股本 | 东财 `RPT_HKF10_FN_MAININDICATOR` 的 `ISSUED_COMMON_SHARES` / `HK_COMMON_SHARES` | 累计口径在 `OPERATE_INCOME` |
+| 港股 TTM 营收 | 同上，`TTM = 最新累计 − 上年同期累计 + 上一完整财年年报` | 与 `data_service/dividend.py` 算 TTM 净利的算法一致 |
+| A股十大股东 + 股东户数 | 东财 F10 股东研究 `PC_HSF10/ShareholderResearch/PageAjax` | **只支持 A 股**（港股返回 status/message） |
 
-**卖方信号管够、买方腿几乎没跑** —— 「降成本」需要双边，所以用户的观感准确。
+#### 三条口径纪律
 
-**根因（不是没写，是写成了互不认账的两半）**：
-- `trend_reduce`（提前抛，2026-10-22 用户授权）= **单向卖出，不设接回价**；
-- `decide()` 的买回分支，锚取自 `t_anchor()` → `sa_paper_trades.reasoning LIKE '[做T]%'`，
-  而 trend_reduce 的手动卖单**不带 `[做T]` 标记** → **不产生锚 → 卖完之后引擎永远不会给接回建议**；
-- `t_bias` bear 档：`高抛门槛×0.7 / 买回门槛×2 + 强制止跌确认` → 方向判成下行时**只卖不接、越跌越不接**。
+1. **两个口径永远并列**：目标市值反推股价时，「总股本口径」与「流通股本口径」一起给并标明用的是哪个 —— 智谱同一目标市值下 **510.00 vs 945.30（流通口径高 85.35%）**，后者被显式告警。这正是需求说的「目标价偏乐观」的量级。
+2. **修正不是真相**：十大股东只有前 10 名 ⇒ 机构锁仓比例是**下限**；股东户数只给**方向提示**（骤降=筹码集中），不给编出来的集中度数字。
+3. **样本不足就不给结论**：形态回测的 60/120 日 horizon 在智谱上是 n=1 / n=0，接口明确写「有效样本仅 1 个，样本不足，未给分位数与概率」—— 宁可少给也不能给不可信的百分比。
 
-#### 二、这一轮补的东西
+#### 坑（本轮真踩的）
 
-新增 `stock-advisor/t_early.py`（纯函数、零 app 依赖；需要的判据由调用方注入，
-避免与 `t_trading` 循环 import）+ `t_early_test.py`（53 项断言）。
+① 🔴 **`sa_holder_inst` 港股行不是「港股数据」，是复制粘贴的平安数据** —— 需求 id=10 说「引入十大流通股东修正」，差点把脏数据当真实数据用。**教训：把新数据源接进模型前，先验证它在不同 code 上是不是同一份内容。**
+② 🔴 **评审的「现价」不一定是行情价**：`price = user_price if user_price is not None else quote_price` —— agent 报的价永远优先，于是它比行情旧多少就偏多少（14 港元），而结论看着自洽。**拆成「现价/成交价」两个口径**才根治。
+③ ⚠️ **腾讯港股行情 f44/f45 的含义不同**：f44 = 流通市值、f45 = 总市值（智谱 f44=1341.60 亿、f45=2486.70 亿，两者不等；腾讯自己就相等，因为全流通）。只看 f45 会以为「港股没有流通/总市值之分」。
+④ ⚠️ **`sa_hk_kline.turnover_rate` 全是 0**：港股日线落库时换手率没填，所以「成交量/换手率反推流通盘」在库里做不了 —— 必须走 101 的 `/kline`（f61 有值，实测智谱 5.54%）。
+⑤ ⚠️ **腾讯行情的市值只保留到「亿」的小数 4 位**：反推总股本与登记数差 ~1e-5 相对误差（智谱 487,588,098 vs 487,588,090）—— 交叉校验要按相对误差判，不能按绝对值。
+⑥ ⚠️ **生产容器能否直连 datacenter.eastmoney.com 未验证**：本机可达（`valuation_data.py` 早就在用它抓 A 股估值），101 上的 data_service 也一直在用同一域名，但**生产 app 容器**没验过 —— 部署后要确认；若不通，退路是改走 101 data_service（需另发一版）。
 
-| 动作 | 触发 | 内容 |
-|---|---|---|
-| `t_early_sell` | 日线空头排列 + **收盘创近 N 日新低**（趋势仍在恶化）+ 浮亏未超阈值 + 机动仓≥1手 + T+1 可卖 + 今日未超次数 | 卖出价/股数/**接回价**/接回条件/**到期日**/净收益/失效条件一次给全 |
-| `t_early_buy` | 到接回位 **且** 确认止跌（`stabilizing`） | 买回机动仓，结清这笔 |
-| `t_early_expire` | 超过期限仍未跌到位 | 「追回 or 认作减仓」二选一（防机动仓永久空转） |
-| `t_early_fly` | 现价高于卖出价 ≥ `fly_pct` | 卖飞提醒（同 `t_fly` 语义） |
+#### 验证
 
-**四条硬口径**（与既有引擎同源，不另起一套）：
-1. **只动机动仓**（底仓不动），T+1 照旧（卖的是昨日及更早份额）；
-2. **接回幅度 ≥ 往返成本 × 安全倍数**（生产 `safety_mult=4.0`，港股 ≈3.6%）——
-   否则「跌到位接回来」净收益为负，等于白折腾；
-3. **接回要止跌确认**：到价 + `stabilizing` 两道锁 → 防「越跌越买」；
-4. **止损优先于做T**：有未结提前抛单时**抑制趋势减仓/异常拉升**（同一仓位只给一个「卖」），
-   但**硬止损不抑制**。
+- 离线：新增 `chip_correction_test.py` **72**、`chip_pattern_backtest_test.py` **101**、`company_valuation_test.py` **102**、`share_capital_test.py` **52**，`trade_review_test.py` 由 11 → **19** 项，全绿；
+- 全项目闸门 `python run_tests.py`：**PASS 51 / FAIL 0 / SKIP 4**（35.8s；SKIP 的是需真库的）；
+- 真机（TestClient 打真实数据，不 mock）：`/api/share-capital` 智谱登记总股本与「总市值÷现价」偏差 0.00%；`/api/valuation-anchor` 智谱 TTM 14.87 亿 / PS 167.19、MiniMax TTM 11.32 亿 / PS 68.15；`/api/chip-distribution?code=600519` 出机构锁仓 12.58% 与户数骤降 -6.09%；`/api/chip-distribution?code=02513` **拒用污染数据**；`/api/chip-pattern-backtest?code=02513` 命中 28 次、60/120 日明确说样本不足；
+- `sa_demands` 已回写：id 8~13 全部 `status='fixed'` + 逐条 `resolution`（含根因、做法、验证口径）。
 
-**状态存哪**：**不新建表** —— 从 `sa_t_advisory_log.detail`（JSONB，带 `early` 子对象）
-反查该票最近一条 early 记录推导（接回/到期=结清，卖飞=仍在等）。
-零新增表、零新增写路径，且 `advisory` 保持**纯只读**契约。
+#### 部署提示（101）
 
-#### 三、这一轮踩的 5 个坑
-
-① 🔴 **合并部署漏切改动**：合并脚本按「标记切块」搬运改动，`trend` 覆盖块的**抑制分支**
-   不在任何切块范围内 → 静默丢失 → 生产上趋势减仓照样盖掉提前抛单。
-   **正解：合并脚本必须逐个改动点确认「在不在切块里」，不在的单独 patch + 合并后 grep 校验。**
-② 🔴 **换容器顺序反了**：先 `docker rm -f` 再清 PG → 旧容器的连接在 PG 侧
-   `idle in transaction`（持 `sa_mp_articles` 锁）→ 新容器 `ALTER TABLE` 等锁
-   **15 分钟起不来**（容器 unhealthy、8686 不监听、日志只有 32 行）。
-   **正解：先清 PG 的 idle-in-transaction → 再 rm -f → 再 run。**
-   清 PG 要用**应用自己的凭据**（`/opt/.env` 的 DB_*），不是 `postgres` 角色。
-③ 🔴 **补数脚本没进镜像**：`scripts/backfill_minute_kline.py`、`compute_intraday_range.py`
-   上一轮只写进仓库 → 守望就算探测到东财通了也**补不了数**。payload 必须带 `scripts/`。
-④ ⚠️ **交易日历推不出「未来的交易日」**：日K 里只有历史日期，靠 bars 找未来交易日必然落空
-   （期限口径和配置对不上）。**正解：从历史日K 推断「交易日是哪些星期几」再逐日步进**；
-   推断不出时用自然日兜底（比交易日短 → 提前到期，方向偏保守）。
-⑤ ⚠️ **合成日志会掩盖漏切**：合并后「新增未定义名=无」只证明语法与名字自洽，
-   **不证明改动都在** —— 必须对每个改动点做 grep 计数校验。
-
-#### 四、验收（101 生产，镜像 `stock-advisor:1.0.49-early`，layers=122，healthy，restarts=0）
-
-- 实盘建议：33 票 → `t_early_sell` 4 只（002029 / 06082 / 159329 / 512710），
-  每条带卖出价、股数、接回价、止跌条件、到期日（2026-12-22）、净收益、失效条件；
-- 第二轮（单子已在等）：**不再重复发**（同一张单只发一次），改显示
-  「提前抛单在等：卖出 6.1200 / 接回位 6.0466（还差 1.21%）/ 期限 2026-12-22」；
-- 抑制生效：002029 的趋势减仓被抑制（hold + override_note），
-  06082 的**硬止损照旧**（止损优先）；
-- 单测闸门 **PASS 47 / FAIL 0 / SKIP 4**；
-- 生产配置：`paper.t_trading.early.*`（**注意路径**：实盘建议读的是 `paper.t_trading`，
-  顶层 `t_trading` 段代码不读 —— 与既有 trend_reduce/spike 同级）；
-- 部署为**合并部署**（生产 app.py/t_trading.py/config_schema.py/static/index.html 均比仓库新，
-  以生产为基线插入，`_merge_early.py` 锚点命中≠1 直接退出 + 合并后逐文件 grep 校验）。
-
-### 🔍 港股分钟K 数据途径穷举结论（2026-12-17，用户「港股数据看看还有没有其他途径解决」）
-
-#### 结论先说
-12-01~12-09 的港股分钟K **免费公开源补不回**（4 轮探针、约 120 个入口 + 数据服务源码审查）。
-
-| 源 | 实测结果 |
-|---|---|
-| 东财 push2his | 本机与 101 出口 IP 均被 **TCP 重置**（10 个镜像域名 + DoH 真实IP + IPv6 + 多源IP 全试）；`push2his2` 是**停放域名**（302 回首页）；`datacenter-web`/`quote` 有响应但无分钟K接口 |
-| 腾讯 mkline | 港股代码**一律 `param error`**（A股 sh600839 正常）→ 腾讯**不提供港股分钟历史**；港股只有 5 日 1 分钟分时（`day/query`）+ 320 天日K（`hkfqkline`） |
-| 新浪港股分钟 | 所有 service 名变体 → `Service not valid` / `Service not found` |
-| 网易 / 雪球 / 同花顺 / 富途 / 百度 / stooq / Yahoo / TradingView | 502 / 反爬 400016 / 404·502·504 / Params Error / hit risk / 空 / 403·429 / 超时 |
-
-#### 顺带确认可用（与缺口无关，但值得记）
-- 101 数据服务**港股日K 是通的**（新浪源，`secid=116.02513`，7/7 天）；
-  但港股**分钟**K 被 `_sina_symbol()` 直接抛错拒了（只认 A 股前缀 1/0）→ **港股分钟支持从未实现过**；
-- 腾讯港股**日K 320 天**（`hkfqkline/get?param=hk02513,day,,,320,qfq`）可用。
-
-#### 决定：保持 pending + 守望自动补（用户选定）
-- 这 7 天在 `/api/intraday-range` 仍是 **pending**，前端显示「—」，**不给假数字**；
-- 守望**常驻在 101 宿主**（`/opt/deploy_early/em_watch_loop.sh`，15 分钟一次）：
-  东财一旦通 → 容器内 `scripts/backfill_minute_kline.py --month 2026-12` →
-  `scripts/compute_intraday_range.py --month 2026-12` → 自动补齐并重算；
-- **为什么跑在 101 而不是本机后台任务**：本机 background task 有 1 小时上限（maxRunMs），守望会被砍；
-- ⚠️ 守望要能补数，**补数脚本必须在镜像里**（payload 带 `scripts/`）—— 否则探测到通了也补不了；
-- 若日后要「现在就要这 7 天的数」，只剩两条路：① 接付费/带 token 的历史分钟源
-  （JQData / Choice / 同花顺 iFinD 这类；**Tushare/AkShare 的港股分钟底层还是东财，同样被封**）；
-  ② 用港股**日K最高/最低价**推「组合日内区间」的严格上下界（必须单列标注，不能混进精确值那一列）。
+- **新增 3 张表**（只增不改）：`sa_holder_count`、`sa_holder_top`（股东研究缓存）、`sa_company_fundamentals`（收入/PS 事实）—— app 的 `init_db` 会自动建，幂等；
+- **改了 `app.py`** → **必须重启容器**；
+- **改了 `mcp/trading_mcp.py`**（新增 3 个工具：`chip_pattern_backtest`/`share_capital`/`valuation_anchor`，工具数 26→29）→ **必须重启容器**（MCP server 是 nanobot 拉的子进程）；
+- **没改 `data_service`**：本轮三个数据源都是直连东财 datacenter（与 `valuation_data.py` 同款做法），不需要动 101 的 data_service；
+- 新接口都在主应用 8686 上：`/api/share-capital`、`/api/valuation-anchor`、`/api/chip-pattern-backtest`、`/api/holder-research`，以及 `/api/chip-distribution` 的 `correction` 段。

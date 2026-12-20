@@ -699,7 +699,21 @@ def _check_data_dependencies(deps):
             problems.append("应用探测异常：%s/%s" % (type(exc).__name__, exc))
     ds_url = deps.get("data_service_url")
     if ds_url is None:
-        ds_url = DEFAULT_DATA_SERVICE
+        # ⚠️ 2026-12-16 修：默认的 127.0.0.1:8080 是**宿主回环**，容器内根本不通
+        # （数据服务 sa-data-service 是**另一个容器**，端口发布在宿主 8080）⇒ 自检在
+        # 容器内每次都误报「数据服务不可达」（12-16 午休部署时实测：配置里明明是
+        # http://101.43.25.101:8080，容器内实测 200，但自检报 FAIL）。
+        # 真实地址在 config.yaml 的 sector.data_service_url —— 优先按配置走；
+        # 配置里没有才退回回环地址（本地开发时 127.0.0.1 才是对的）。
+        _conf = deps.get("conf") or {}
+        _sector = _conf.get("sector") or {}
+        _cfg_url = (_sector.get("data_service_url") or "").strip()
+        if _cfg_url:
+            ds_url = _cfg_url.rstrip("/")
+            if not ds_url.endswith("/health"):
+                ds_url += "/health"
+        else:
+            ds_url = DEFAULT_DATA_SERVICE
     ds_ok = True
     if ds_url:
         try:

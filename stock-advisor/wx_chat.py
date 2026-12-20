@@ -154,6 +154,8 @@ AGENT_STYLE = """\
    接口挂死而超时，当时据此回答「压根没产出建议」，而库里每轮都在正常判定 ——
    那个结论是编的。工具报错时只能说「日志接口超时，查不到」，**不许**据此断言
    引擎没跑/没产出/不做T；判断引擎状态一律用 t_engine_status。
+   筹码分布是**模型估算**（三角分布+换手率衰减，前复权价），不是交易所真实持仓成本 ——
+   转述时要带上口径与数据区间（如"按近 250 个交易日算"），别当成精确事实。
    公司名配对：02513=智谱(Z.ai)、00100=MINIMAX-W、01024=快手——绝不能配错名，
    不确定就查工具里的 name 字段，别凭记忆。
    **禁止 Markdown 加粗（**…**）与井号标题**——微信和本站聊天都不渲染。
@@ -647,13 +649,6 @@ def _session_remember(session_id: str, user_text: str, reply: str | None) -> Non
                 _SESSION_CARRY.pop(k, None)
 
 
-# ---------------- 已采纳的交易教训注入（2026-12-15） ----------------
-# 「交易自进化」的闭环末端：本人手写的理由 → 蒸馏成教训 → 他采纳 → 回到这里
-# 参与以后的判断。只注入 status='adopted' 的 —— 没被他采纳的教训不该替他做决定。
-_LESSONS_CACHE = {"ts": 0.0, "text": ""}
-_LESSONS_TTL = 600   # 10 分钟缓存：教训不会秒变，但每轮都查库没必要
-
-
 def _lessons_block(deps: dict | None = None) -> str:
     """取已采纳的教训，10 分钟 TTL 缓存。读库失败就当没有（不阻断对话）。
 
@@ -686,6 +681,8 @@ def _lessons_block(deps: dict | None = None) -> str:
         _LESSONS_CACHE["ts"] = now
         _LESSONS_CACHE["text"] = text
     return text
+
+
 
 
 def _agent_call(text: str, session_id: str, conf: dict,
@@ -730,6 +727,13 @@ def _agent_call(text: str, session_id: str, conf: dict,
         _session_remember(session_id, text, out)
         return out
     return None
+
+
+# ---------------- 已采纳的交易教训注入（2026-12-15） ----------------
+# 「交易自进化」的闭环末端：本人手写的理由 → 蒸馏成教训 → 他采纳 → 回到这里
+# 参与以后的判断。只注入 status='adopted' 的 —— 没被他采纳的教训不该替他做决定。
+_LESSONS_CACHE = {"ts": 0.0, "text": ""}
+_LESSONS_TTL = 600   # 10 分钟缓存：教训不会秒变，但每轮都查库没必要
 
 
 def agent_chat(text: str, session_id: str, conf: dict | None = None,
