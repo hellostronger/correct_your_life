@@ -207,13 +207,20 @@ def _call_lines(fnnode, fname):
 
 if adv is not None:
     dec = _call_lines(adv, "decide")
+    judge = _call_lines(adv, "_risk_gates_judge")
     gate = _call_lines(adv, "_apply_risk_gates")
     app = _call_lines(adv, "append")
-    ok(len(gate) == 1, "advisory 里恰好调一次闸门（实际 " + str(len(gate)) + " 次）")
-    ok(bool(dec) and bool(gate) and gate[0] > dec[-1],
-       "闸门在 decide 之后判（decide " + str(dec) + " / gate " + str(gate) + "）")
-    ok(bool(app) and bool(gate) and gate[0] < app[-1],
-       "闸门在 items.append 之前判（gate " + str(gate) + " / append " + str(app) + "）")
+    # 两段式（2026-12-20 合并）：judge 只判定 → 整轮 agent 仲裁 → apply 只落
+    # 被维持的命中。**判定**必须在 decide 之后、items.append 之前（要看到
+    # 最终动作）；**执行**必然在循环之后（仲裁是按轮调一次 LLM）。
+    ok(len(judge) == 1, "advisory 里恰好调一次判定（实际 " + str(len(judge)) + " 次）")
+    ok(len(gate) == 1, "advisory 里恰好调一次执行（实际 " + str(len(gate)) + " 次）")
+    ok(bool(dec) and bool(judge) and judge[0] > dec[-1],
+       "闸门判定在 decide 之后（decide " + str(dec) + " / judge " + str(judge) + "）")
+    ok(bool(app) and bool(judge) and judge[0] < app[-1],
+       "闸门在 items.append 之前判（judge " + str(judge) + " / append " + str(app) + "）")
+    ok(bool(app) and bool(gate) and gate[0] > app[-1],
+       "闸门执行在整轮结束后的仲裁块里（只落被维持的命中）")
 
 # =============================================================================
 # 4) app.py 的调用点：必须是真调用、参数齐全

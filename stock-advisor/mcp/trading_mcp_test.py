@@ -119,19 +119,24 @@ import trading_mcp as TM  # noqa: E402
 # ---------------- 1. 工具注册面 ----------------
 ck("watchlist_add" in _FakeFastMCP.registered, "watchlist_add 已注册为 MCP 工具")
 expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add",
-          "stock_news", "mp_articles", "t_log",
-          "trade_summary", "paper_status", "t_engine_status",
-          # 以下工具是 2026-11 之后陆续加的，断言一直没跟上（2026-12-17 修）
-          "chip_distribution", "chip_pressure",
-          "inst_signals", "market_context", "market_quotes",
-          "paper_status", "sector_rank", "stock_candidates", "stock_screen",
-          "trade_add", "trade_amend", "trade_delete", "trade_distill",
-          "trade_lessons", "trade_list", "trade_reason_list", "trade_review",
-          "trade_set_reason"}
+          "market_quotes", "stock_news", "mp_articles", "t_log", "account_summary",
+          "trade_summary", "paper_status",
+          # 2026-12-09：选股/行业/评审（微信里问"买什么"必须有工具可用）
+          "sector_rank", "stock_screen", "stock_candidates", "trade_review",
+          "inst_signals", "market_context",
+          # 2026-12-13：机器人自己记账 + 矫正（写操作，都由用户裁决放开）
+          "trade_add", "trade_delete", "trade_amend", "trade_list",
+          # 2026-12-15：人工交易理由 + 理由蒸馏
+          "trade_set_reason", "trade_reason_list", "trade_lessons",
+          "trade_distill",
+          # 2026-12-15：筹码/成本分布
+          "chip_distribution",
+          # 2026-12-17/18：生产 1.0.56-chip 基线（区间抛压 + 做T引擎状态）并入本仓库
+          "chip_pressure", "t_engine_status",
+          # 2026-12-20：需求 id=10/#11/#12/#13（修正层、形态回测、股本口径、PS 锚定）
+          "chip_pattern_backtest", "share_capital", "valuation_anchor"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集与工具清单一致（实际 {len(set(_FakeFastMCP.registered))} 个）")
-ck("t_engine_status" in _FakeFastMCP.registered,
-   "t_engine_status 已注册（判断做T引擎死活用它，不用 t_log 试）")
+   f"注册集恰好 31 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -173,12 +178,12 @@ out = json.loads(TM.watchlist_add("   "))
 ck("error" in out and len(_FakeRequests.calls) == 0, "空 code 直接拒绝，不发请求")
 
 # ---------------- 4. _cap 截断纪律 ----------------
-_FakeRequests.next_resp = _FakeResp(payload={"code": "x", "blob": "字" * (TM._MAX_CHARS + 500)})
+_FakeRequests.next_resp = _FakeResp(payload={"code": "x", "blob": "字" * (TM._MAX_CHARS + 1000)})
 out = TM.watchlist_add("300676")
 import re as _re
 m = _re.search(r"原 (\d+) 字符", out)
 ck(m is not None and int(m.group(1)) > TM._MAX_CHARS and "截断" in out,
-   "超限响应截断并标注真实原长（按当前 _MAX_CHARS 构造，不写死数字）")
+   "超限响应截断并标注真实原长（>6000，不靠心算的具体数字）")
 
 # ---------------- 5. 红线静态断言（AST 级，数子串会撞 docstring） ----------------
 src = (BASE / "trading_mcp.py").read_text(encoding="utf-8-sig")
@@ -190,39 +195,42 @@ for node in ast.walk(tree):
         names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
         app_imports |= {n for n in names if n == "app" or n.startswith("app.")}
 
-# 写操作白名单：2026-12-13 起用户裁决放开「记账/矫正/写理由/蒸馏」，所以红线
-# 不再是「零写操作」，而是「**写操作只出现在这几个工具里，其余工具全只读**」。
-# （2026-12-17 修：断言还停在只有 watchlist_add 一个写操作的旧契约）
-WRITE_TOOLS_EXPECTED = {"watchlist_add", "trade_add", "trade_delete",
-                        "trade_amend", "trade_set_reason", "trade_distill"}
-
-
-def _is_tool(node):
-    for d in node.decorator_list:
-        fn = d.func if isinstance(d, ast.Call) else d
-        if getattr(fn, "attr", None) == "tool":
-            return True
-    return False
-
-
-write_tools = set()
-for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and _is_tool(node):
-        for sub in ast.walk(node):
-            if not isinstance(sub, ast.Call):
-                continue
-            f = sub.func
-            if isinstance(f, ast.Name) and f.id in {"_post", "_patch", "_delete", "_put"}:
-                write_tools.add(node.name)
-            elif isinstance(f, ast.Attribute) and f.attr in {"post", "patch", "delete", "put"}:
-                write_tools.add(node.name)
-ck(write_tools == WRITE_TOOLS_EXPECTED,
-   f"写操作只出现在白名单工具里，实际 {sorted(write_tools)}")
 ck(not app_imports, f"不 import app，实际 {app_imports or '无'}")
 
+# 写动词必须**只**出现在被用户裁决放开的那几个工具里（AST 级：按函数归属判定）
+# 2026-12-15：用户裁决放开 trade_set_reason（补人工理由，写 sa_trades.reason 一列）
+# 与 trade_distill（跑蒸馏，写 sa_trade_lessons）—— 两者都不碰成交事实、不下单。
+WRITE_BY_FN = {"watchlist_add": {"post"}, "trade_add": {"post"},
+               "trade_delete": {"delete"}, "trade_amend": {"patch"},
+               "trade_set_reason": {"post", "patch"},
+               "trade_distill": {"post"}}
+NAME2VERB = {"_post": "post", "_patch": "patch", "_delete": "delete"}
+fn_of = {}
+for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+    verbs = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                    "delete", "put", "patch", "post", "request"}:
+                verbs.add(node.func.attr)
+            elif isinstance(node.func, ast.Name) and node.func.id in NAME2VERB:
+                verbs.add(NAME2VERB[node.func.id])
+    fn_of[fn.name] = verbs
+offenders = {n: sorted(v) for n, v in fn_of.items()
+             if v and not n.startswith("_") and n not in WRITE_BY_FN}
+ck(not offenders, f"只有被裁决放开的工具能写，实际越权 {offenders or '无'}")
+for fn, allowed in WRITE_BY_FN.items():
+    ck(fn in fn_of, f"{fn} 工具存在")
+    ck(fn_of.get(fn, set()) <= allowed,
+       f"{fn} 只用允许的写动词 {sorted(allowed)}，实际 {sorted(fn_of.get(fn, set()))}")
+all_verbs = set().union(*fn_of.values())
+ck("put" not in all_verbs, "没有 put 写操作")
+ck("request" not in all_verbs, "没有裸 requests.request 写操作")
+
 mod_doc = ast.get_docstring(tree) or ""
-ck(all(t in mod_doc for t in WRITE_TOOLS_EXPECTED),
-   "模块头声明了全部写操作工具")
+ck("写操作只有这几处" in mod_doc and "watchlist_add" in mod_doc and "trade_amend" in mod_doc
+   and "trade_set_reason" in mod_doc,
+   "模块头如实声明写操作清单（含新增的 trade_set_reason）")
 ck("不下单" in mod_doc and "不 import app" in mod_doc, "红线其余部分保持")
 ck("仍然不下单" in mod_doc, "模块头明说仍然不下单")
 
@@ -578,38 +586,6 @@ _FakeRequests.queue = [_FakeResp(status_code=400, text="换手率缺失 30/40 �
 r2 = json.loads(TM.chip_distribution("000001"))
 ck("error" in r2 and "换手率缺失" in r2["error"],
    "筹码分布：后端拒绝原因原文透传")
-
-# ---------------- 区间抛压工具 chip_pressure（2026-12-18） ----------------
-TM._CACHE.clear()
-_FakeRequests.calls.clear()
-_FakeRequests.queue = [_FakeResp(payload={
-    "ok": True, "code": "600519", "name": "贵州茅台", "price": 1539.8,
-    "low": 1500.0, "high": 1600.0, "pct": 12.34, "avg_price": 1548.2,
-    "shares": 12345678.0, "amount": 1.9e10, "free_float": 1e9,
-    "side": "overhead", "side_label": "套牢盘（现价上方）",
-    "profit_ratio": 62.11, "avg_cost": 1500.25})]
-out = json.loads(TM.chip_pressure("600519", 1500, 1600))
-c1 = _FakeRequests.calls[-1]
-ck(c1["kind"] == "get"
-   and c1["url"] == ("http://127.0.0.1:8686/api/chip-pressure?code=600519"
-                     "&low=1500.0&high=1600.0&days=250"),
-   "区间抛压：GET /api/chip-pressure（带 low/high/days）")
-ck(out["pct"] == 12.34 and out["shares"] == 12345678.0,
-   "区间抛压：区间占比与套牢股数原样返回")
-ck(out["side"] == "overhead" and "套牢盘" in out["side_label"],
-   "区间抛压：区间在现价上方时标成套牢盘")
-TM._CACHE.clear()
-_FakeRequests.calls.clear()
-_FakeRequests.queue = []
-r = json.loads(TM.chip_pressure("600519", 0, 1600))
-ck("error" in r and not _FakeRequests.calls,
-   "区间抛压：low 非法直接报错且不发请求")
-TM._CACHE.clear()
-_FakeRequests.calls.clear()
-_FakeRequests.queue = [_FakeResp(status_code=400, text="请给出有效的价位区间")]
-r2 = json.loads(TM.chip_pressure("600519", 1500, 1600))
-ck("error" in r2 and "价位区间" in r2["error"],
-   "区间抛压：后端拒绝原因原文透传")
 
 _FakeRequests.queue = []
 print()

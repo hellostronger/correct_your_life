@@ -33,6 +33,11 @@ jobs:
         run: |
           cd stock-advisor
           python -m pip install --quiet --disable-pip-version-check -r requirements.prod.txt
+          # 生产的 config.yaml 不入 git（里面有真实 key / DB 口令），但部分单测
+          # 断言配置的**结构**（顶层 risk 段与 R2/R3 阈值、llm.tiers 三档、
+          # mp_retrieval.embed_base_url）—— 缺文件会红。这里用无凭据的
+          # config.ci.yaml（只有结构占位，不指向任何真实网关）。
+          cp config.ci.yaml config.yaml
           python run_tests.py
 
       - name: 设置 Buildx

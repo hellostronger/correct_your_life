@@ -53,6 +53,8 @@ import psycopg2.extras
 
 import market_data as MD
 import paper_trading as PT
+import risk_rules as RR
+import risk_arbitrator as RA
 import t_early as TE
 
 # ---------------- 默认参数（配置缺失时的兜底，与 DEFAULTS 口径一致）----------------
@@ -1882,8 +1884,7 @@ def _risk_weight_map(quotes: dict, positions: dict,
         fx = float(ctx.get("fx_hkd")) if ctx.get("fx_hkd") else None
     except (TypeError, ValueError):
         fx = None
-    vals: dict = {}
-    total = 0.0
+    _mv: dict = {}
     for code, p in (positions or {}).items():
         held = int((p or {}).get("shares") or 0)
         if held <= 0:
@@ -1901,12 +1902,12 @@ def _risk_weight_map(quotes: dict, positions: dict,
             if not fx:
                 return {}, 0.0        # 汇率缺 → 整个集中度口径不可信
             val = val * fx
-        vals[code] = val
-        total += val
-    if total <= 0:
+        _mv[code] = val
+    _tot = sum(_mv.values())      # 分母 = 持仓市值合计（与页面体检同口径）
+    if _tot <= 0:
         return {}, 0.0
-    return ({c: round(v / total * 100.0, 4) for c, v in vals.items()},
-            round(total, 2))
+    return ({c: round(v / _tot * 100.0, 4) for c, v in _mv.items()},
+            round(_tot, 2))
 
 
 def _sync_ticket_after_risk(it: dict, hits: list) -> None:
@@ -1945,30 +1946,26 @@ def _sync_ticket_after_risk(it: dict, hits: list) -> None:
             pass
 
 
-def _apply_risk_gates(it: dict, quotes: dict, positions: dict,
-                       risk: dict | None, weights: dict | None) -> list:
-    """对**一条**建议应用 R1/R2/R3/R6 闸门。
+def _risk_gates_judge(it: dict, quotes: dict, positions: dict,
+                      risk: dict | None, weights: dict | None) -> list:
+    """**只判定不执行**：返回这一条建议命中的风控规则（R1/R2/R3/R6）。
 
-    命中后：动作降级 hold、股数清零、why 追加「 ｜ 风控拦截：…」，
-    并把命中条目放进 it["risk_hits"] —— 落库后可以在
-    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」，**绝不静默拦**。
+    为什么单独拆一个「判定」：命中之后要交给 **agent 仲裁**
+    （risk_arbitrator.py，用户 2026-12-13 裁决「规则是默认值，不是圣旨」），
+    先改了再改回来极易漏字段/漏还原 —— 所以拆成
+    judge（纯判定）→ 整轮仲裁 → apply（只执行被维持的）。
 
-    risk is None → 调用方没接风控（回测脚本 / 单元测试）→ **完全跳过**，
+    risk is None → 调用方没接风控（回测脚本 / 模拟盘路径）→ **完全不判**，
     保持旧行为；risk 是 dict（哪怕空的 {}）→ 走 risk_rules 的模块
     默认值，也就是**默认开启**（用户 2026-12-15 明确要求）。
     """
     if not isinstance(it, dict) or risk is None:
         return []
-    try:
-        import risk_rules
-    except Exception as exc:          # noqa: BLE001
-        print("[t-adv] risk_rules 导入失败（风控闸门跳过）: %s" % exc, flush=True)
-        return []
     code = str(it.get("code") or "")
     p = (positions or {}).get(code) or {}
     held = int(p.get("shares") or it.get("shares") or 0)
     try:
-        hits = risk_rules.apply_gates(
+        return RR.evaluate_gates(
             it,
             quote=(quotes or {}).get(code) or {},
             avg_cost=(it.get("cost") or p.get("cost")),
@@ -1979,9 +1976,29 @@ def _apply_risk_gates(it: dict, quotes: dict, positions: dict,
     except Exception as exc:          # noqa: BLE001
         print("[t-adv] 风控闸门异常（跳过该条）: %s" % exc, flush=True)
         return []
-    if hits:
-        it["risk_hits"] = hits
-        _sync_ticket_after_risk(it, hits)
+
+
+def _apply_risk_gates(it: dict, quotes: dict, positions: dict,
+                       risk: dict | None, weights: dict | None,
+                       hits: list | None = None) -> list:
+    """把风控命中**落到 item 上**（原地修改）。
+
+    hits 给了 → 直接落这批命中（agent 仲裁后「被维持的那些」）；
+    没给 → 自己判定再落（无仲裁的旧路径，回测脚本 / 单元测试）。
+
+    命中后：动作降级 hold、股数清零、why 追加「 ｜ 风控拦截：…」，
+    并把命中条目放进 it["risk_hits"] —— 落库后可以在
+    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」，**绝不静默拦**。
+    """
+    if not isinstance(it, dict):
+        return []
+    if hits is None:
+        hits = _risk_gates_judge(it, quotes, positions, risk, weights)
+    if not hits:
+        return []
+    RR.apply_hits(it, hits)
+    it["risk_hits"] = hits
+    _sync_ticket_after_risk(it, hits)
     return hits
 
 
@@ -2526,7 +2543,14 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                                         "（%s）—— **只执行这一条**"
                                         % _early_wait_note[:60])
 
-        _apply_risk_gates(it, quotes, positions, risk, risk_weights)
+        # ---- 风控硬规则闸门（2026-12-13）：**只判定，不执行** ----
+        # 放在**所有覆盖之后**：趋势减仓/异常拉升可能已经把动作换成卖出类，
+        # 闸门必须看到最终动作才拦得住。
+        # 判定与执行分开：命中先挂 _pending_gate_hits，等整轮结束后
+        # 交给 agent 仲裁，只执行「被维持的」那些。
+        _hits = _risk_gates_judge(it, quotes, positions, risk, risk_weights)
+        if _hits:
+            it["_pending_gate_hits"] = _hits
         items.append(it)
 
         # 方向对错与盈亏**分开报**（借鉴 TradingAgents performance.py 的教训）
@@ -2584,7 +2608,6 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         _hits = it.pop("_pending_gate_hits", None)
         if not _hits:
             continue
-        it["risk_hits"] = _hits
         _decs = it.pop("_arb_decisions", []) or []
         it["risk_arbitration"] = {"called": bool(_arb_info.get("called")),
                                   "model": _arb_info.get("model", ""),
@@ -2592,7 +2615,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                                   "decisions": _decs}
         _kept = [h for h in _hits
                  if (h.get("arbitration") or {}).get("decision") != "override"]
-        RR.apply_hits(it, _kept)
+        # 只落「被维持的」命中（agent 放行的不生效）；执行单同步跟着闸门走。
+        _apply_risk_gates(it, quotes, positions, risk, risk_weights, hits=_kept)
+        it["risk_hits"] = _hits      # 落库留痕：全部命中（含被 agent 放行的）
         _blk = [h for h in _kept if h.get("block")]
         if _blk:
             it["risk_blocked"] = True
@@ -3248,7 +3273,9 @@ def _recent_run_ids(cur, where: str, params: list, limit_runs: int) -> list:
         "SELECT run_id, max(created_at) AS c FROM sa_t_advisory_log "
         "WHERE %s GROUP BY run_id ORDER BY c DESC LIMIT %%s" % where,
         list(params) + [max(1, int(limit_runs or 40))])
-    return [r[0] for r in cur.fetchall()]
+    # ⚠️ 不能写 r[0]：生产调用方可能传 RealDictCursor（dict 行），
+    # 按 tuple 下标取会 KeyError → read_log 直接返回 error。
+    return [_r(r, 0, 'run_id') for r in cur.fetchall()]
 
 def read_log(deps: dict, days: int = 3, code: str = "",
              limit_runs: int = 40) -> dict:
