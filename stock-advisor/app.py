@@ -85,12 +85,16 @@ import trade_evidence
 
 import demands
 import trade_amend
+# 需求 id=10 / id=12（2026-12-20）：股东研究数据适配 + 股本/市值口径
+import holder_data
+import share_capital
+# 需求 id=13（2026-12-20）：收入 / PS 估值锚定
+import company_valuation
 import trade_reason
 import risk_rules
 import stock_picker
 import hk_sector
 import selfcheck
-
 import broker_cash
 import holding_metrics
 import account_anchors
@@ -809,7 +813,19 @@ def init_db():
         ddl += demands.DDL
     except Exception as exc:
         print(f"[init_db] 需求池 DDL 跳过: {exc}", flush=True)
-    # 实盘快照落库（2026-11-23 用户裁决「所有快照都落库」）：sa_trade_snapshots，
+    # 需求 id=10（2026-12-20）：股东户数 + 十大股东明细落库，筹码修正层的输入。
+    # 只新增两张表，不动任何已有表/列。
+    try:
+        ddl += holder_data.DDL
+    except Exception as exc:
+        print(f"[init_db] 股东研究 DDL 跳过: {exc}", flush=True)
+    # 需求 id=13（2026-12-20）：公司收入/PS 口径落库（人工与新闻口径的锚定原料）。
+    # 只新增一张表，不动任何已有表/列。
+    try:
+        ddl += company_valuation.DDL
+    except Exception as exc:
+        print(f"[init_db] 公司基本面 DDL 跳过: {exc}", flush=True)
+    # 实盘快照落库（2026-11-23 用户裁决「所有快照都落库」）：sa_trade_snapshots,
     # 一基准日一行 + payload JSONB；trade_snapshot.py 自带 DDL（幂等）。
     try:
         ddl += trade_snapshot.DDL
@@ -2114,6 +2130,7 @@ _USD_FX_CACHE: dict = {"rate": None, "ts": 0.0}
 def _usd_cny_rate() -> float | None:
     """美元->人民币（锚定对标折算用）。与 _hkd_cny_rate 同款：腾讯 whUSDCNY 经
     101 `/quote`，10 分钟缓存，失败给旧缓存值（从未成功过则 None 不折算）。"""
+    import time as _time
     now = _time.time()
     if _USD_FX_CACHE["rate"] and now - _USD_FX_CACHE["ts"] < 600:
         return _USD_FX_CACHE["rate"]
@@ -2760,6 +2777,7 @@ def _tx_day_minute(code: str, timeout: int = 20) -> dict:
         _TX_DAY_CACHE[code] = (now, out)
     return out
 
+
 def _range_minute_prices(conn, codes, date: str) -> tuple:
     """当日每只票的分钟价 + 来源统计。
 
@@ -2793,6 +2811,7 @@ def _range_minute_prices(conn, codes, date: str) -> tuple:
             continue
         stats["missing"].append(code)
     return prices, stats
+
 
 def _intraday_range_calc(conn, full_trades, rows, idx, d: str, fx: float,
                          today: str) -> dict:
@@ -3038,6 +3057,7 @@ def intraday_assets_get(date: str = "", klt: int = 5):
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", d):
         raise HTTPException(400, "date 格式应为 YYYY-MM-DD")
     try:
+        import datetime as _dt
         _dt.date.fromisoformat(d)      # 2026-13-01 过正则过不了这里
     except ValueError:
         raise HTTPException(400, "date 不是真实日历日：%s" % d)
@@ -3454,6 +3474,7 @@ def _fetch_minute_kline(code: str, klt: int, date: str, src: str = "remote"):
     if not secid:
         raise ValueError(f"无法转 secid（code={code}）")
     if src == "local":
+        import requests as _rq
         with _EM_HOST_LOCK:
             first = _EM_HOST_OK
         hosts = ([first] if first else []) + [h for h in _EM_PUSH_HOSTS if h != first]
@@ -3577,17 +3598,47 @@ def _load_chip_bars(c: str, n_days: int):
 
 
 def _chip_quote(c: str):
-    """实时现价 + 名称。取不到就返回 (None, "")。"""
+    """实时现价 + 名称。取不到就返回 (None, "")。
+
+    行情接口偶发失败（101 的 em 源被重置 / 超时），一次失败就让整份筹码
+    报告少了股票名 —— 所以失败重试一次，再放弃。
+    """
     price, name = None, ""
-    try:
-        q = (fetch_quotes([c]) or {}).get(c) or {}
-        if q.get("price") and not q.get("error"):
-            price = float(q["price"])
-        if q.get("name"):
-            name = str(q["name"]).strip()
-    except Exception:             # noqa: BLE001
-        pass
+    for _ in range(2):
+        try:
+            q = (fetch_quotes([c]) or {}).get(c) or {}
+            if q.get("price") and not q.get("error"):
+                price = float(q["price"])
+            if q.get("name"):
+                name = str(q["name"]).strip()
+            if price or name:
+                break
+        except Exception:         # noqa: BLE001
+            pass
     return price, name
+
+
+_CHIP_CACHE: dict = {}
+_CHIP_CACHE_TTL = 300          # 5 分钟：日K不变，只有现价在动
+
+
+def _chip_fetch(c: str, n_days: int):
+    """取日K + 现价 + 名称，带内存缓存。
+
+    缓存的是**取数**（bars/src/现价/名称），不是最终结果 ——
+    取数要走 101 行情服务，实测 6~9 秒，是整条链路的瓶颈；
+    筹码计算本身是本地 numpy，不到 1 秒，所以每次都重算更准（现价实时）。
+    """
+    import time
+    key = (c, n_days)
+    hit = _CHIP_CACHE.get(key)
+    if hit and (time.time() - hit[0]) <= _CHIP_CACHE_TTL:
+        return hit[1]
+    bars, src, partial = _load_chip_bars(c, n_days)
+    cur_price, qname = _chip_quote(c)
+    val = (bars, src, partial, cur_price, qname)
+    _CHIP_CACHE[key] = (time.time(), val)
+    return val
 
 
 @app.get("/api/chip-distribution")
@@ -3607,16 +3658,19 @@ def chip_distribution_get(code: str = "", days: int = 250):
         n_days = max(30, min(int(days or 250), 1200))
     except (TypeError, ValueError):
         n_days = 250
-    bars, src, partial = _load_chip_bars(c, n_days)
-    cur_price, qname = _chip_quote(c)
+    bars, src, partial, cur_price, qname = _chip_fetch(c, n_days)
     out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
     if not out.get("ok"):
         raise HTTPException(400, out.get("error") or "筹码分布计算失败")
-    try:
-        nm = (_stock_names([c]) or {}).get(c) or ""
-    except Exception:             # noqa: BLE001
-        nm = ""
-    nm = nm or qname
+    # 名字优先用实时行情（101 /quote，毫秒级）。
+    # _stock_names 只覆盖**自选股表**，非自选股会返回代码本身；而且它连远程共享
+    # 云库（单次往返 ~65ms，连接慢时能拖几秒）—— 放在后面当兜底，不做主路径。
+    nm = qname
+    if not nm:
+        try:
+            nm = (_stock_names([c]) or {}).get(c) or ""
+        except Exception:         # noqa: BLE001
+            nm = ""
     if nm and nm != c:
         out["name"] = nm
     out["source"] = src
@@ -3625,6 +3679,346 @@ def chip_distribution_get(code: str = "", days: int = 250):
     out["free_float_note"] = ("流通盘按『成交量/换手率』逐日反推取中位数"
                               "（窗口内历史中位值，非交易所登记口径）")
     out["disclaimer"] = "筹码分布为模型估算（三角分布+换手率衰减），非交易所真实持仓成本"
+    # 修正层（需求 id=10）：十大股东 + 股东户数 → 对成本区间做校正。
+    # 取不到数据就如实说，**绝不影响上面模型输出的读数**。
+    try:
+        import chip_correction as chipfix
+        hr = _holder_research(c)
+        base = dict(out)
+        corr = chipfix.correct_chip_distribution(
+            base, holders=hr.get("holders") or [],
+            holder_counts=hr.get("counts") or [],
+            code=c, name=str(nm or ""))
+        if corr.get("ok"):
+            out["correction"] = corr
+            out["notes"] = list(out.get("notes") or []) + list(hr.get("notes") or [])
+        else:
+            out["correction_error"] = corr.get("error") or "修正层未产出"
+    except Exception as exc:               # noqa: BLE001
+        out["correction_error"] = "修正层失败：%s" % str(exc)[:140]
+    return out
+
+
+# ---------------- 需求 id=10 / id=11 / id=12：修正层 / 形态回测 / 股本口径 ----------------
+
+def _chip_bars_from_service(code: str, days: int, timeout: int = 90):
+    """取日 K 并转成计算层要的 {date, high, low, close, turnover(分数)}。
+
+    换手率口径：101 /kline 的 f61 是**百分数**（0.22 表示 0.22%），
+    计算层只认分数 → 这里除 100。**绝不把百分数当分数直接喂进去** ——
+    那会让衰减模型算出的筹码分布完全失真却不报错。
+    返回 (bars, source, notes)。
+    """
+    import market_data as _md
+    now = datetime.now()
+    end = now.strftime("%Y-%m-%d")
+    # 交易日 ≈ 日历天的 0.72 倍，再留 10 天余量（周末+节假日）
+    start = (now - timedelta(days=int(days * 1.6) + 10)).strftime("%Y-%m-%d")
+    rows = _md.fetch_kline(code, start, end, timeout=timeout)
+    if not rows:
+        return [], "", ["没有 %s 的日K数据" % code]
+    partial = rows[0].pop("_partial", None) or []
+    src = rows[0].get("source") or ""
+    bars = []
+    for r in rows:
+        tr = r.get("turnover_rate")
+        bars.append({"date": r.get("trade_date"),
+                     "high": r.get("high"), "low": r.get("low"),
+                     "close": r.get("close"),
+                     "turnover": (float(tr) / 100.0) if tr is not None else None})
+    return bars, src, list(partial)
+
+
+def _merge_holders(primary: list, extra: list) -> list:
+    """合并两路股东明细：同一 (报告期, 股东名) 以 primary 为准，不重复计。"""
+    seen = set()
+    out = []
+    for r in list(primary or []) + list(extra or []):
+        k = (str(r.get("period") or ""), str(r.get("holder") or ""))
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(r)
+    return out
+
+
+def _holder_research(code: str, total_shares: float = None) -> dict:
+    """股东研究数据（十大股东 + 股东户数）：先读库，库里没有再抓东财并落库。
+
+    东财 F10 股东研究**只支持 A 股**（港股代码返回 status/message）。
+    返回 {"holders": [...], "counts": [...], "notes": [...]}。
+    """
+    notes: list = []
+    holders: list = []
+    counts: list = []
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            holders = holder_data.load_top(cur, code, periods=4)
+            counts = holder_data.load_counts(cur, code)
+            if (not holders or not counts) and holder_data.em_secucode(code):
+                try:
+                    em = holder_data.fetch_em_holder_research(code)
+                except Exception as exc:        # noqa: BLE001
+                    em = {}
+                    notes.append("东财股东研究取数失败：%s" % str(exc)[:100])
+                if em:
+                    hs = holder_data.normalize_holders(em.get("holders"),
+                                                      total_shares)
+                    cs = holder_data.normalize_counts(em.get("counts"))
+                    if hs:
+                        holder_data.save_top(cur, code, hs)
+                        holders = holder_data.load_top(cur, code, periods=4)
+                        notes.append("十大股东明细来自东财 F10 股东研究（已落库）")
+                    if cs:
+                        holder_data.save_counts(cur, code, cs)
+                        counts = holder_data.load_counts(cur, code)
+                        notes.append("股东户数来自东财 F10 股东研究（已落库）")
+            # 库里 sa_holder_inst 存的是**机构**明细且有多期，比东财只有最近一期的
+            # 十大股东更适合算机构锁仓比例 —— 但必须先过重复污染检测：
+            # 2026-12-20 实测 9 个港股代码存的竟是同一份平安股东明细。
+            inst_rows = holder_data.load_db_holders(cur, code, periods=4)
+            if inst_rows:
+                trusted, why = holder_data.trust_note(cur, code, inst_rows)
+                if trusted:
+                    holders = _merge_holders(holders, inst_rows)
+                    notes.append("机构明细（多期）来自库里：%s" % why)
+                else:
+                    notes.append("库里机构明细未采用：%s" % why)
+            conn.commit()
+    except Exception as exc:               # noqa: BLE001
+        notes.append("读股东研究数据失败：%s" % str(exc)[:120])
+    # 比例统一按「占总股本」重算一次（有总股本时），口径才自洽
+    if total_shares:
+        holders = holder_data.recompute_ratios(holders, total_shares)
+    return {"holders": holders, "counts": counts, "notes": notes}
+
+
+@app.get("/api/holder-research")
+def holder_research_api(code: str = ""):
+    """股东研究（需求 id=10 的数据面）：十大股东明细 + 股东户数序列。
+
+    口径：东财 F10 股东研究（**只支持 A 股**），季报频率、最新报告期通常滞后
+    1~2 个月。十大股东只有前 10 名 ⇒ 机构持股比例是下限。
+    """
+    c = _normalize_code(code)
+    if not c:
+        raise HTTPException(400, "需要 code")
+    total_shares = None
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT total_shares FROM sa_stock_valuation "
+                        "WHERE code=%s ORDER BY trade_date DESC LIMIT 1", (c,))
+            r = cur.fetchone()
+            if r and r[0]:
+                total_shares = float(r[0])
+    except Exception:                      # noqa: BLE001
+        total_shares = None
+    hr = _holder_research(c, total_shares)
+    inst = [h for h in hr["holders"] if h.get("htype")]
+    return {"ok": True, "code": c,
+            "holders": hr["holders"], "institutional_count": len(inst),
+            "holder_counts": hr["counts"], "notes": hr["notes"],
+            "caveats": ["十大股东只有前 10 名，机构持股比例是下限不是全量",
+                        "港股没有这个接口（东财只覆盖 A 股），港股别照搬"]}
+
+
+@app.get("/api/chip-pattern-backtest")
+def chip_pattern_backtest_api(code: str = "", days: int = 750,
+                               max_profit_ratio: float = 10.0,
+                               drop_pct: float = 15.0,
+                               lookback_high: int = 60,
+                               horizons: str = "",
+                               cost_target_pct: float = 35.0):
+    """历史相似形态回测（需求 id=11）：破均线 + 获利盘低 + 跌幅大，之后怎么走。
+
+    回答「回本几率大不大」——**用历史形态统计**，不靠筹码模型的推演。
+    样本不足时接口会明确说样本不够、**不给结论**（不给不可信的百分比）。
+    """
+    import chip_pattern_backtest as pb
+    c = _normalize_code(code)
+    if not c:
+        raise HTTPException(400, "需要 code")
+    try:
+        n_days = max(120, min(int(days or 750), 2000))
+    except (TypeError, ValueError):
+        n_days = 750
+    params = {"max_profit_ratio": float(max_profit_ratio or 10.0),
+              "drop_pct": float(drop_pct or 15.0),
+              "lookback_high": int(lookback_high or 60),
+              "cost_target_pct": float(cost_target_pct or 35.0)}
+    if horizons.strip():
+        try:
+            hs = tuple(int(x) for x in horizons.split(",") if x.strip())
+            if hs:
+                params["horizons"] = hs
+        except (TypeError, ValueError):
+            pass
+    bars, src, notes = _chip_bars_from_service(c, n_days)
+    if not bars:
+        raise HTTPException(404, "没有 %s 的日K数据（回测需要至少 %d 根）"
+                            % (c, n_days))
+    try:
+        nm = (_stock_names([c]) or {}).get(c) or ""
+    except Exception:                      # noqa: BLE001
+        nm = ""
+    out = pb.run_backtest(bars, code=c, name=nm, params=params)
+    if not out.get("ok"):
+        raise HTTPException(400, out.get("error") or "形态回测失败")
+    out["source"] = src
+    out["notes"] = list(out.get("notes") or []) + list(notes or [])
+    out["window_days"] = n_days
+    return out
+
+
+@app.get("/api/share-capital")
+def share_capital_api(code: str = "", target_mcap: float = 0.0):
+    """股本与市值口径（需求 id=12）：登记总股本 / 流通股本 / 总市值 + 目标市值反推股价。
+
+    ⚠ 两个口径都给，**默认口径是总股本**。用流通股本反推目标价会系统性偏高
+    （智谱实测同一目标市值：总股本口径 510.0、流通口径 945.3，高 85%）。
+    """
+    c = _normalize_code(code)
+    if not c:
+        raise HTTPException(400, "需要 code")
+    q: dict = {}
+    try:
+        q = (fetch_quotes([c]) or {}).get(c) or {}
+    except Exception as exc:               # noqa: BLE001
+        print("[share-capital] 取行情失败 %s: %s" % (c, exc))
+    f10_rows: list = []
+    if _market_of(c) == "hk":
+        try:
+            f10_rows = share_capital.fetch_hk_f10(c)
+        except Exception as exc:           # noqa: BLE001
+            print("[share-capital] 取港股 F10 失败 %s: %s" % (c, exc))
+    vrow: dict = {}
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT total_shares, free_shares, total_market_cap, "
+                        "circulating_market_cap, ps_ttm, last_price, trade_date "
+                        "FROM sa_stock_valuation WHERE code=%s "
+                        "ORDER BY trade_date DESC LIMIT 1", (c,))
+            r = cur.fetchone()
+            if r:
+                vrow = {"total_shares": r[0], "free_shares": r[1],
+                        "total_market_cap": r[2],
+                        "circulating_market_cap": r[3], "ps_ttm": r[4],
+                        "last_price": r[5], "trade_date": str(r[6] or "")[:10]}
+    except Exception as exc:               # noqa: BLE001
+        print("[share-capital] 读估值库失败 %s: %s" % (c, exc))
+    bars: list = []
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            if _market_of(c) == "hk":
+                cur.execute("SELECT trade_date, volume, turnover_rate "
+                            "FROM sa_hk_kline WHERE code=%s "
+                            "ORDER BY trade_date DESC LIMIT 120", (c,))
+            else:
+                cur.execute("SELECT trade_date, volume, turnover_rate "
+                            "FROM sa_market_kline WHERE code=%s "
+                            "ORDER BY trade_date DESC LIMIT 120", (c,))
+            bars = [{"date": str(r[0])[:10], "volume": r[1],
+                     "turnover_rate": r[2]} for r in cur.fetchall()]
+    except Exception:                      # noqa: BLE001
+        bars = []
+    rep = share_capital.build_report(
+        code=c, name=str(q.get("name") or ""), quote=q, f10_rows=f10_rows,
+        valuation_row=vrow, bars=bars,
+        target_mcap=(float(target_mcap) if target_mcap else None))
+    rep["as_of"] = str(q.get("updated_at") or "")
+    return rep
+
+
+@app.get("/api/valuation-anchor")
+def valuation_anchor_api(code: str = "", ps_low: float = 0.0, ps_high: float = 0.0,
+                         revenue: float = 0.0, target_mcap: float = 0.0,
+                         peer_code: str = "", peer_mcap: float = 0.0,
+                         peer_revenue: float = 0.0):
+    """收入 / PS 锚定（需求 id=13）：按 PS 区间反推合理市值 → 对应股价。
+
+    典型用法：拿 Anthropic 的市值与收入算出它的 PS，再用这个 PS 给智谱/MiniMax
+    锚定合理市值与股价。
+    ⚠ **没有收入口径时不给结论**：接口会明确说「只能做市值比例→股价换算，
+    给不出应该值多少亿」，而不是拿一个编出来的收入凑。
+    """
+    import company_valuation as cv
+    c = _normalize_code(code)
+    if not c:
+        raise HTTPException(400, "需要 code")
+    q: dict = {}
+    try:
+        q = (fetch_quotes([c]) or {}).get(c) or {}
+    except Exception as exc:               # noqa: BLE001
+        print("[valuation-anchor] 取行情失败 %s: %s" % (c, exc))
+    f10_rows: list = []
+    if _market_of(c) == "hk":
+        try:
+            f10_rows = share_capital.fetch_hk_f10(c)
+        except Exception as exc:           # noqa: BLE001
+            print("[valuation-anchor] 取港股 F10 失败 %s: %s" % (c, exc))
+    vrow: dict = {}
+    facts: list = []
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT total_shares, free_shares, total_market_cap, "
+                        "circulating_market_cap, ps_ttm, last_price "
+                        "FROM sa_stock_valuation WHERE code=%s "
+                        "ORDER BY trade_date DESC LIMIT 1", (c,))
+            r = cur.fetchone()
+            if r:
+                vrow = {"total_shares": r[0], "free_shares": r[1],
+                        # market_cap 用**元**；company_valuation 只认元口径
+                        "market_cap": r[2], "total_market_cap": r[2],
+                        "circulating_market_cap": r[3], "ps_ttm": r[4],
+                        "last_price": r[5]}
+            facts = cv.load_facts(cur, c)
+    except Exception as exc:               # noqa: BLE001
+        print("[valuation-anchor] 读库失败 %s: %s" % (c, exc))
+    periods = cv.parse_f10_periods(f10_rows) if f10_rows else []
+    sc_rep = share_capital.build_report(code=c, quote=q, f10_rows=f10_rows,
+                                        valuation_row=vrow)
+    total_shares = sc_rep.get("total_shares")
+    mcap = sc_rep.get("total_market_cap")
+    if mcap is None and vrow.get("total_market_cap"):
+        mcap = float(vrow["total_market_cap"])
+    peer = None
+    if peer_mcap and peer_revenue:
+        peer = {"code": peer_code, "mcap": float(peer_mcap),
+                "revenue": float(peer_revenue)}
+    out = cv.build_report(
+        code=c, name=str(q.get("name") or ""), periods=periods,
+        valuation_row=vrow, table_facts=facts, quote=q,
+        total_shares=total_shares, price=q.get("price"),
+        market_cap=mcap,
+        ps_low=(float(ps_low) if ps_low else None),
+        ps_high=(float(ps_high) if ps_high else None),
+        peer=peer, currency=str(q.get("currency") or ""))
+    # 用户直接给了收入口径时，以用户口径为准（它可能是新闻里看到的更权威数字）
+    if revenue:
+        out["revenue"] = float(revenue)
+        out["revenue_source"] = "caller"
+        out["revenue_note"] = "调用方直接给定的收入口径（未经本模块校验）"
+        out["ok"] = True
+        out["error"] = None
+        if out.get("market_cap") and out.get("revenue"):
+            out["current_ps"] = cv.current_ps(market_cap=out["market_cap"],
+                                              revenue=out["revenue"])
+        if ps_low and ps_high and out.get("total_shares"):
+            out["ps_anchor"] = cv.ps_anchor(
+                revenue=float(revenue), ps_low=float(ps_low),
+                ps_high=float(ps_high),
+                total_shares=float(out["total_shares"]),
+                price=out.get("price"), currency=out.get("currency") or "",
+                code=c)
+    # 按目标市值反推股价（总股本口径）—— 没有收入也能回答这一问
+    if target_mcap and out.get("total_shares"):
+        out["price_from_mcap"] = float(target_mcap) / float(out["total_shares"])
+        out["target_mcap"] = float(target_mcap)
+    out["share_capital"] = {k: sc_rep.get(k) for k in
+                            ("total_shares", "total_shares_source",
+                             "free_float_shares", "free_float_shares_source",
+                             "float_ratio_pct", "caliber")}
+    out["as_of"] = str(q.get("updated_at") or "")
     return out
 
 
@@ -3655,8 +4049,7 @@ def chip_pressure_get(code: str = "", low: float = 0, high: float = 0,
         n_days = max(30, min(int(days or 250), 1200))
     except (TypeError, ValueError):
         n_days = 250
-    bars, src, partial = _load_chip_bars(c, n_days)
-    cur_price, qname = _chip_quote(c)
+    bars, src, partial, cur_price, qname = _chip_fetch(c, n_days)
     out = chip.compute_chip_distribution(bars, code=c, price=cur_price)
     if not out.get("ok"):
         raise HTTPException(400, out.get("error") or "筹码分布计算失败")
@@ -4268,6 +4661,42 @@ def trade_snapshots_delete(date: str = ""):
     if not trade_snapshot.delete_snapshot(date):
         raise HTTPException(404, f"没有 {date} 的快照")
     return {"ok": True, "removed": date}
+
+
+@app.get("/api/cumulative-pnl")
+def cumulative_pnl_get():
+    """逐票累计盈亏（从每只票的**第一笔成交**算到现在）+ 合计。
+
+    与快照页的「累计收益」是两层：
+      · 累计收益卡片 = 账户级（从开户日 2026-01-09 起，系统口径）
+      · 本端点     = **逐票级**（每只票从自己的第一笔成交起），且**含已清仓的票**
+        （持仓接口里清仓票的盈亏已归零，历史亏损查不到了 —— 这里只看全部流水重算）。
+    口径：移动平均成本法；累计 = 已实现 + 浮动；收益率分母 = 累计买入成交额；
+    港股按 fx 折人民币后再合计（HKD/CNY 不直接相加）。
+    """
+    import cumulative_pnl as cp
+    trades = _query_trades()
+    codes = sorted({str(t.get("code")) for t in trades if t.get("code")})
+    prices, names = {}, {}
+    if codes:
+        try:
+            quotes = fetch_quotes(codes)
+        except Exception:              # noqa: BLE001
+            quotes = {}
+        for c, q in (quotes or {}).items():
+            try:
+                p = float(q.get("price"))
+                if p > 0:
+                    prices[c] = p
+            except (TypeError, ValueError):
+                pass
+            if q.get("name"):
+                names[c] = str(q["name"]).strip()
+    fx, fx_source = _ts_fx()
+    out = cp.compute_cumulative(trades, prices=prices, fx=fx, names=names)
+    out["fx_source"] = fx_source
+    out["asof"] = datetime.now().isoformat(timespec="seconds")
+    return out
 
 
 @app.get("/api/trade-snapshots/summary")
@@ -6460,6 +6889,7 @@ def ipo_quota_view(days: int = 45):
 @app.post("/api/ipo/quota/notify")
 def ipo_quota_notify(days: int = 45):
     """立刻推一次打新额度提醒（手工触发用，不等守护线程）。"""
+    import ipo_quota_alert
     alerts = ipo_quota_alert.build_alerts(
         holdings=_holdings_for_ipo(), days=days, notify=True)
     if not alerts:
@@ -6676,6 +7106,7 @@ def cash_baseline_get():
 @app.post("/api/cash-baseline/sync")
 def cash_baseline_sync():
     """手动触发同步（拿不到锁立即 busy，不排队）。单次 = 一条 101 HTTP，同步执行。"""
+    import cash_baseline as cb
     return cb.sync(force=True)
 
 
@@ -6749,6 +7180,7 @@ import alerts as alerts_mod
 
 def _conf_section(section: str) -> dict:
     try:
+        import yaml
         data = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
         return data.get(section) or {}
     except Exception:
@@ -7920,6 +8352,7 @@ def analysis_conf_set(payload: dict = None):
     enabled = payload.get("enabled")
     path = CONFIG_FILE
     try:
+        import yaml
         data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
         sec = data.get("analysis_learn") or {}
         sec["mode"] = mode
@@ -7977,6 +8410,7 @@ def analysis_judge_duplicates(limit: int = 200):
     补 `UNIQUE (source_article_id, name)` 防不住的洞：同一篇里的重名挡住了，
     **跨篇文章抽出的同一套技法**挡不住。
     """
+    import technique_judge as TJ
     with get_conn() as conn, conn.cursor(
             cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         rows = TJ.fetch_for_judge(cur, limit=limit)
@@ -7995,6 +8429,7 @@ def analysis_judge_run(payload: dict = None):
     **本端点绝不改 `status`**：判定只落 `review_note`（前缀 `judge:`），
     生效与否仍然由人在「分析技法」页点。这条人工兜底纪律不破。
     """
+    import technique_judge as TJ
     payload = payload or {}
     dry_run = bool(payload.get("dry_run", True))
     statuses = payload.get("statuses") or ["active", "pending"]
@@ -8230,6 +8665,7 @@ def _selfcheck_deps() -> dict:
     """
     conf: dict = {}
     try:
+        import yaml
         conf = yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
     except Exception:                  # noqa: BLE001
         conf = {}
@@ -8517,6 +8953,7 @@ def _t_advisory_loop():
                                 % (i["code"], i.get("name", ""), tk.get("price"),
                                    i.get("shares_suggest")))
                         continue
+                    if act in t_trading.TREND_ACTIONS:
                         sl = tk.get("sell") or {}
                         pnl_txt = ""
                         try:
@@ -8758,6 +9195,7 @@ import paper_trading
 import paper_strategy
 import t_trading
 import paper_anchor
+import market_data
 import trade_review
 import news_context
 import backtest
@@ -9221,6 +9659,18 @@ def trade_review_api(code: str, side: str = "", shares: int = 0,
         ctx["quote"] = (fetch_quotes([code]) or {}).get(code) or {}
     except Exception as exc:                       # noqa: BLE001
         print("[trade-review] 取行情失败 %s: %s" % (code, exc))
+    # 取价时刻（2026-12-15 需求 id=9）：评审的现价必须与持仓页/行情接口**同源**
+    # （都走 fetch_quotes → 101 /quote），并带上「这价有多新」。否则用户看到
+    # 评审里的价与持仓页的价不一样时，无从判断谁过期 —— 实测智谱评审取
+    # 446.2、同时段实时行情 460.4，评审结论却自洽。
+    # quote_date 还要喂给 trend_reduce_state：它靠它判断「能不能补一根今天的
+    # 收盘」；不传就退回「工作日就补」的猜测，节假日前会把假收盘补进 K 线。
+    _q = ctx.get("quote") if isinstance(ctx.get("quote"), dict) else {}
+    _qt = str(_q.get("updated_at") or _q.get("date") or "").strip()
+    if _qt:
+        ctx["quote_time"] = _qt
+        ctx["quote_date"] = _qt[:10]
+    ctx["price_asof"] = datetime.now().strftime("%Y-%m-%d %H:%M")
 
     # 2) 日K —— **无条件 240 根**。只取 60 根会让几周前的旧趋势信号被误判成
     #    「新鲜」（`fresh_days` 按 bar 序号算），且**不会报错**。必须带 high/low
@@ -9880,6 +10330,7 @@ def _mpr_index_status() -> dict:
     """索引现状。查不到 Milvus 时**不报错**，只说不可用 ——
     开关要能显示「为什么没生效」，而不是给用户一个 500。"""
     try:
+        import mp_retrieval as mpr
         return mpr.index_status(_mpr_conf(), deps={"get_conn": get_conn})
     except Exception as exc:                          # noqa: BLE001
         return {"exists": False, "rows": 0, "error": str(exc)[:200]}
@@ -10007,6 +10458,7 @@ def _inst_loop():
             conf = _inst_conf()
             interval = int(conf.get("interval_minutes") or 0)
             if conf.get("enabled") and interval > 0:
+                import institution_signals as inst
                 inst.run_once({"get_conn": get_conn}, conf)
                 time.sleep(max(interval, 30) * 60)
             else:
@@ -12451,6 +12903,7 @@ def _yaml_flow(val) -> str:
     而这个函数的调用方（_write_conf_locked）**不做回读校验** ——
     写坏了要等到下一次 load_config 才炸，那时已经晚了。
     """
+    import yaml
     return yaml.safe_dump(val, allow_unicode=True, default_flow_style=True,
                           sort_keys=False).strip().rstrip("\n")
 
@@ -12840,6 +13293,7 @@ def update_config(body: ConfIn):
 
 def _load_config_yaml() -> dict:
     try:
+        import yaml
         return yaml.safe_load(CONFIG_FILE.read_text(encoding="utf-8")) or {}
     except Exception:
         return {}
@@ -13295,6 +13749,7 @@ def _wx_deps() -> dict:
     daily_reports 这些函数。这些都是**已存在的成熟函数**，重写一份只会让两边
     算出不同的数字 —— 微信里看到的持仓必须和「我的持仓」页完全一致。
     """
+    import sys
     return {"get_conn": get_conn, "app": sys.modules[__name__]}
 
 
@@ -13405,6 +13860,7 @@ def chat_upload(body: ChatUploadIn):
     conf = _chat_conf()
     if not conf.get("enabled", True):
         raise HTTPException(409, "对话功能已关闭（web_chat.enabled=false）")
+    import base64 as _b64
     try:
         data = _b64.b64decode(body.data_b64, validate=False)
     except Exception as exc:
@@ -15322,6 +15778,7 @@ _BOOTSTRAPPED = "sa_bootstrap_done"
 
 def _bootstrap_once() -> bool:
     """整个进程里只执行一次建表/种子/守护线程。返回是否真的执行了。"""
+    import sys
     if getattr(sys, _BOOTSTRAPPED, False):
         return False
     setattr(sys, _BOOTSTRAPPED, True)
@@ -15388,6 +15845,7 @@ def _macro_loop():
                 # 提前量是按「配号数涨到目标需要几个交易日」倒推的，不是拍脑袋的常数。
                 if mconf.get("ipo_quota_alert_enabled", True):
                     try:
+                        import ipo_quota_alert
                         qa_alerts = ipo_quota_alert.build_alerts(
                             holdings=_holdings_for_ipo(),
                             days=int(mconf.get("ipo_quota_lookahead_days", 45)),
@@ -15514,6 +15972,7 @@ def _start_daemon(target, name: str, args=()) -> bool:
 
     sys 里的键不能用一个裸常量（模块各自一份），所以用固定字符串。
     """
+    import sys
     started = getattr(sys, "sa_started_daemons", None)
     if started is None:
         started = set()
@@ -15770,6 +16229,7 @@ _start_daemon(_market_volume_loop, "sa_market_volume")
 # paper.enabled=false 轮内跳过）
 # replica 的其余副作用（通知抑制 / 模拟盘不跑 / 落库不失效）在下面接线。
 if _IS_REPLICA:
+    import notifier as _notifier_mod
     import daily_pnl as _daily_pnl_mod
     _notifier_mod.SUPPRESS = True
     _daily_pnl_mod.INHIBIT = True

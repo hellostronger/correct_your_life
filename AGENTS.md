@@ -10932,3 +10932,64 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 - 换容器命令照抄原 `Cmd`：`sh -c 'python -m uvicorn app:app --host 0.0.0.0 --port 8686 & APP=$!; /opt/nanobot-venv/bin/python -m nanobot serve --port 8900 & NANO=$!; wait $APP; ...'`；端口映射 `18686:8686`、`8900:8900`
 - 改了 `mcp/trading_mcp.py` → **必须重启容器**（MCP 是 nanobot 拉起的 stdio 子进程）
 - **磁盘仍是 99%（约 560M 可用）**：旧镜像已清到只剩 2 个，但整体水位没降 —— 后续发版前先看 `docker system df`
+
+---
+
+### 🧾 需求池 id=8~13 全部实现（2026-12-20，用户「项目登记了好几个待实现的需求，你查数据库看看，把他们都实现了」）
+
+**背景**：`sa_demands` 表里 6 条 open 需求（id=8~13），全是 nanobot agent 自己提的（它干活时最清楚哪儿别扭）。逐条查证根因后实现 —— **没有一条是靠猜的**，每条都先查了真实数据源、确认根因、再动手。
+
+| id | 需求 | 实现 | 真机数字（2026-12-20） |
+|---|---|---|---|
+| 8 | 实盘交易记录挂截图 | **复核发现早已上线**：`sa_trades.img_name` + `trade_evidence.py` + `/api/trades/evidence/{upload,adopt,get,delete}` + `/api/trades/{id}/evidence` + 网页「记一笔/流水弹窗」上传预览 + 微信图片经 `wx_media` 下载解密→视觉模型识别→`trade_add` 自动 adopt 挂存证。本轮只做核验与状态回写 | `trade_evidence_test.py` 54 项断言全绿 |
+| 9 | 评审现价与实时行情不一致 | **根因不是缓存**：agent 报的记忆价被当成「现价」跟日内均价比，评审答的是另一个价位。改 `trade_review.py`：现价一律取实时行情（与持仓页/行情接口**同一数据源**）用于市场判据；报的价格降级为「成交价」，只用于金额与买不买得起 | 智谱 446.2 vs 460.4 的分歧消失；评审输出带 `price_source`/`quote_time`/`price_asof` |
+| 10 | 筹码分布支持股东户数/十大流通股东修正 | 新增 `chip_correction.py`（纯计算）+ `holder_data.py`（取数）；`/api/chip-distribution` 增加 `correction` 段；新增 `/api/holder-research` | 茅台：机构锁仓 **12.58%**（19 家机构）、股东户数骤降 **-6.09%**、成本上沿 1452.01→**1437.43** |
+| 11 | 历史相似形态回测（回本/反弹概率） | 新增 `chip_pattern_backtest.py` + `/api/chip-pattern-backtest` | 智谱：命中形态 **28 次**，20 日后正收益仅 **25%**、触及 +35% 仅 **12.5%**、最大回撤中位数 **30.98%** |
+| 12 | 港股总股本/总市值字段 | 新增 `share_capital.py` + `/api/share-capital`（两个口径并列 + 目标市值反推股价） | 智谱总股本 **487,588,090 股**（交易所登记口径），与「总市值÷现价」交叉校验偏差 **0.00%** |
+| 13 | 收入/PS 口径与合理市值锚定 | 新增 `company_valuation.py` + `/api/valuation-anchor`（TTM 营收 / PS 区间反推 / 对标锚定） | 智谱 TTM **14.87 亿港元**、PS **167.19**；MiniMax TTM **11.32 亿**、PS **68.15**；腾讯 PS 3.86 |
+
+#### 🔴 本轮最重要的发现：`sa_holder_inst` 的**港股数据是坏的**
+
+实测（2026-12-20）：`sa_holder_inst` 里 9 个港股代码（00100/00136/01024/01368/01888/02513/06658/09696/09896）**每个 736 行、内容完全相同** —— 全是 09896 平安的股东明细。采集时把同一份数据写到了所有港股代码下。
+
+这种数据一旦进修正层，会算出「智谱机构锁仓 49.56%」这种离谱结论（平安集团本级一家就占 49.56%）。
+
+**正解**：`holder_data.trust_note()` 做**重复污染检测** —— 同一报告期下若某 code 的 (holder, shares, ratio) 集合与另一个 code 完全相同 ⇒ 判定为采集污染 ⇒ **不用于修正**，只在 notes 里说清楚。A 股 29 个代码内容互不相同，通过检测。实测：600519 出修正（12.58%），02513 被拒并说明「与 00100、00136、01024、01368、01888 完全相同」。
+
+#### 三个数据源（都实测过，不是查文档）
+
+| 想要的 | 数据源 | 限制 |
+|---|---|---|
+| 港股登记总股本/流通股本 | 东财 `RPT_HKF10_FN_MAININDICATOR` 的 `ISSUED_COMMON_SHARES` / `HK_COMMON_SHARES` | 累计口径在 `OPERATE_INCOME` |
+| 港股 TTM 营收 | 同上，`TTM = 最新累计 − 上年同期累计 + 上一完整财年年报` | 与 `data_service/dividend.py` 算 TTM 净利的算法一致 |
+| A股十大股东 + 股东户数 | 东财 F10 股东研究 `PC_HSF10/ShareholderResearch/PageAjax` | **只支持 A 股**（港股返回 status/message） |
+
+#### 三条口径纪律
+
+1. **两个口径永远并列**：目标市值反推股价时，「总股本口径」与「流通股本口径」一起给并标明用的是哪个 —— 智谱同一目标市值下 **510.00 vs 945.30（流通口径高 85.35%）**，后者被显式告警。这正是需求说的「目标价偏乐观」的量级。
+2. **修正不是真相**：十大股东只有前 10 名 ⇒ 机构锁仓比例是**下限**；股东户数只给**方向提示**（骤降=筹码集中），不给编出来的集中度数字。
+3. **样本不足就不给结论**：形态回测的 60/120 日 horizon 在智谱上是 n=1 / n=0，接口明确写「有效样本仅 1 个，样本不足，未给分位数与概率」—— 宁可少给也不能给不可信的百分比。
+
+#### 坑（本轮真踩的）
+
+① 🔴 **`sa_holder_inst` 港股行不是「港股数据」，是复制粘贴的平安数据** —— 需求 id=10 说「引入十大流通股东修正」，差点把脏数据当真实数据用。**教训：把新数据源接进模型前，先验证它在不同 code 上是不是同一份内容。**
+② 🔴 **评审的「现价」不一定是行情价**：`price = user_price if user_price is not None else quote_price` —— agent 报的价永远优先，于是它比行情旧多少就偏多少（14 港元），而结论看着自洽。**拆成「现价/成交价」两个口径**才根治。
+③ ⚠️ **腾讯港股行情 f44/f45 的含义不同**：f44 = 流通市值、f45 = 总市值（智谱 f44=1341.60 亿、f45=2486.70 亿，两者不等；腾讯自己就相等，因为全流通）。只看 f45 会以为「港股没有流通/总市值之分」。
+④ ⚠️ **`sa_hk_kline.turnover_rate` 全是 0**：港股日线落库时换手率没填，所以「成交量/换手率反推流通盘」在库里做不了 —— 必须走 101 的 `/kline`（f61 有值，实测智谱 5.54%）。
+⑤ ⚠️ **腾讯行情的市值只保留到「亿」的小数 4 位**：反推总股本与登记数差 ~1e-5 相对误差（智谱 487,588,098 vs 487,588,090）—— 交叉校验要按相对误差判，不能按绝对值。
+⑥ ⚠️ **生产容器能否直连 datacenter.eastmoney.com 未验证**：本机可达（`valuation_data.py` 早就在用它抓 A 股估值），101 上的 data_service 也一直在用同一域名，但**生产 app 容器**没验过 —— 部署后要确认；若不通，退路是改走 101 data_service（需另发一版）。
+
+#### 验证
+
+- 离线：新增 `chip_correction_test.py` **72**、`chip_pattern_backtest_test.py` **101**、`company_valuation_test.py` **102**、`share_capital_test.py` **52**，`trade_review_test.py` 由 11 → **19** 项，全绿；
+- 全项目闸门 `python run_tests.py`：**PASS 51 / FAIL 0 / SKIP 4**（35.8s；SKIP 的是需真库的）；
+- 真机（TestClient 打真实数据，不 mock）：`/api/share-capital` 智谱登记总股本与「总市值÷现价」偏差 0.00%；`/api/valuation-anchor` 智谱 TTM 14.87 亿 / PS 167.19、MiniMax TTM 11.32 亿 / PS 68.15；`/api/chip-distribution?code=600519` 出机构锁仓 12.58% 与户数骤降 -6.09%；`/api/chip-distribution?code=02513` **拒用污染数据**；`/api/chip-pattern-backtest?code=02513` 命中 28 次、60/120 日明确说样本不足；
+- `sa_demands` 已回写：id 8~13 全部 `status='fixed'` + 逐条 `resolution`（含根因、做法、验证口径）。
+
+#### 部署提示（101）
+
+- **新增 3 张表**（只增不改）：`sa_holder_count`、`sa_holder_top`（股东研究缓存）、`sa_company_fundamentals`（收入/PS 事实）—— app 的 `init_db` 会自动建，幂等；
+- **改了 `app.py`** → **必须重启容器**；
+- **改了 `mcp/trading_mcp.py`**（新增 3 个工具：`chip_pattern_backtest`/`share_capital`/`valuation_anchor`，工具数 26→29）→ **必须重启容器**（MCP server 是 nanobot 拉的子进程）；
+- **没改 `data_service`**：本轮三个数据源都是直连东财 datacenter（与 `valuation_data.py` 同款做法），不需要动 101 的 data_service；
+- 新接口都在主应用 8686 上：`/api/share-capital`、`/api/valuation-anchor`、`/api/chip-pattern-backtest`、`/api/holder-research`，以及 `/api/chip-distribution` 的 `correction` 段。
