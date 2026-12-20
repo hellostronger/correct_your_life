@@ -130,9 +130,13 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           "trade_set_reason", "trade_reason_list", "trade_lessons",
           "trade_distill",
           # 2026-12-15：筹码/成本分布
-          "chip_distribution"}
+          "chip_distribution",
+          # 2026-12-17/18：生产 1.0.56-chip 基线（区间抛压 + 做T引擎状态）并入本仓库
+          "chip_pressure", "t_engine_status",
+          # 2026-12-20：需求 id=10/#11/#12/#13（修正层、形态回测、股本口径、PS 锚定）
+          "chip_pattern_backtest", "share_capital", "valuation_anchor"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 26 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 31 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------

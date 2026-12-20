@@ -52,6 +52,10 @@ DISSUADE_NET = -35.0
 # 用户口述价与实时价偏离超过这个比例时才提示（A 股单日涨跌幅上限 10%/20%，
 # 超过 20% 偏离不可能是同一天的正常成交价）。
 PRICE_DEV_WARN_PCT = 20.0
+# 小幅偏离也提示（2026-12-15 需求 id=9）：agent 报的价格是它自己的记忆值，
+# 差 1% 以上就该让用户知道「你听到的现价 ≠ 系统现在的现价」，
+# 否则评审与持仓页会给出两个看似自洽、实则不同的结论。
+PRICE_DEV_INFO_PCT = 1.0
 
 _MISS_BRANCHES = {
     "miss", "deep_miss",
@@ -266,6 +270,7 @@ def review(ctx: dict | None) -> dict:
         name = _s(quote.get("name"))
     bars = c.get("bars_daily") if isinstance(c.get("bars_daily"), list) else []
     intraday = c.get("intraday") if isinstance(c.get("intraday"), dict) else None
+    intraday_date = _s((intraday or {}).get("date"))[:10] if intraday else ""
 
     shares = max(0, _i(c.get("shares"), 0))
     user_price = _num(c.get("price"), None)
@@ -274,7 +279,27 @@ def review(ctx: dict | None) -> dict:
     quote_price = _num(quote.get("price"), None)
     if quote_price is not None and quote_price <= 0:
         quote_price = None
-    price = user_price if user_price is not None else quote_price
+    # 现价与成交价**分开**（2026-12-15 需求 id=9）：
+    # agent 报上来的 price 往往是它自己几分钟前的记忆值，评审却拿它当「现价」
+    # 去跟日内均价比 —— 结论看着自洽，其实答的是另一个价位（实测智谱评审取
+    # 446.2、同时段实时行情 460.4，差 14 港元；无法判断是盘中真涨还是评审
+    # 用了延迟快照）。所以：
+    #   market_price = 实时行情价（与持仓页/行情接口同一数据源）→ 市场判据、
+    #                  盈亏、技术位、趋势减仓
+    #   exec_price   = 调用方报的价（你真会成交的价）→ 金额、买不买得起
+    market_price = quote_price if quote_price is not None else user_price
+    exec_price = user_price if user_price is not None else quote_price
+    price = market_price
+    if quote_price is not None:
+        price_source = "live_quote"
+    elif user_price is not None:
+        price_source = "user_reported"
+    else:
+        price_source = "none"
+    # 取价时刻两个都要：行情自带的时间戳 = 这个价有多新；price_asof = 我什么时候拉的
+    quote_time = _s(quote.get("updated_at") or quote.get("date")
+                    or c.get("quote_time") or "")
+    price_asof = _s(c.get("price_asof") or "")
 
     held = max(0, _i(c.get("held"), 0))
     cost = _num(c.get("cost"), None)
@@ -303,16 +328,47 @@ def review(ctx: dict | None) -> dict:
         # 不补容差的话「恰好 20%」会被判成不提示 —— 边界必须是闭区间。
         if abs(dev) >= PRICE_DEV_WARN_PCT - 1e-9:
             _r(reasons, "info",
-               "你报的价 %s 与实时价 %s 相差 %+.1f%%，金额/盈亏/均价比较都按你报的价算；"
-               "若这是笔误，请按现价重说一次" % (_px(user_price), _px(quote_price), dev),
+               "你报的价 %s 与实时价 %s 相差 %+.1f%%：市场判据（与日内均价比较、盈亏、"
+               "技术位）按实时价 %s 算，金额按你报的价 %s 算；若这是笔误，请按现价重说一次"
+               % (_px(user_price), _px(quote_price), dev,
+                  _px(quote_price), _px(user_price)),
                0.0,
                inv="如果你报的价是笔误，换回实时价 %s 后结论会变" % _px(quote_price))
+        elif abs(dev) >= PRICE_DEV_INFO_PCT - 1e-9:
+            # 小幅偏离也要说：agent 报的价过期一点点时，用户最需要知道
+            # 「你听到的现价和系统现在的现价不是一回事」。
+            _r(reasons, "info",
+               "你报的价 %s 与实时价 %s 相差 %+.1f%%（市场判据按实时价 %s 算，"
+               "金额按你报的价 %s 算）"
+               % (_px(user_price), _px(quote_price), dev,
+                  _px(quote_price), _px(user_price)), 0.0)
+
+    # 取价口径的缺口必须说清楚（2026-12-15 需求 id=9）：
+    # 「没取到实时行情」和「取到了但行情本身是旧的」是两回事 ——
+    # 后者会让评审的现价落后于持仓页，用户却看不出来。
+    if price_source == "user_reported":
+        gaps.append("取不到实时行情，现价只能沿用调用方报的价格（可能已过期）")
+    elif price_source == "none":
+        gaps.append("没有现价：实时行情与调用方报的价格都没有")
+    if price is not None and not quote_time:
+        gaps.append("行情没带取价时刻，无法判断这个价格有多新")
+    if quote_time and price_asof and quote_time[:10] != price_asof[:10]:
+        gaps.append("行情时间 %s 与本次取价 %s 不是同一天，现价可能是上一交易日的收盘"
+                    % (quote_time[:10], price_asof[:10]))
+    # 分时与行情必须同一天：VWAP 是「当天均价」，配一张别的日期的现价，
+    # 「现价 vs 日内均价」这个判断就在答另一个问题（需求 id=9 的根子）。
+    if intraday_date and quote_time and intraday_date != quote_time[:10]:
+        gaps.append("分时是 %s 的、行情是 %s 的，不是同一天，"
+                    "「现价 vs 日内均价」这个比较跨日了"
+                    % (intraday_date, quote_time[:10]))
 
     # ---- 金额与汇率 ----
+    # 金额用 **exec_price**（你真会成交的价），不是 market_price：
+    # 「买不买得起」要按你实际付的钱算，判据才和结论自洽。
     amount = None
     amount_cny = None
-    if shares > 0 and price is not None:
-        amount = float(shares) * float(price)
+    if shares > 0 and exec_price is not None:
+        amount = float(shares) * float(exec_price)
         if hk:
             if fx_rate and fx_rate > 0:
                 amount_cny = amount * float(fx_rate)
@@ -321,7 +377,7 @@ def review(ctx: dict | None) -> dict:
                 gaps.append("缺港币汇率，资金检查按港元近似（结论可能偏严/偏松）")
         else:
             amount_cny = amount
-    elif shares > 0 and price is None:
+    elif shares > 0 and exec_price is None:
         gaps.append("没有现价，金额、成本与资金检查全部跳过")
 
     # ---- 阻塞项 ----
@@ -336,7 +392,8 @@ def review(ctx: dict | None) -> dict:
         if cash is None:
             gaps.append("没有可用资金数据，跳过「买不买得起」检查")
         elif amount_cny is not None and amount_cny > float(cash) + 1e-6:
-            per = (price * (fx_rate or 1.0)) if price else 0.0
+            # 可买股数必须用**同一个成交价**算，否则建议值仍会超现金
+            per = (exec_price * (fx_rate or 1.0)) if exec_price else 0.0
             sug = T._round_lot(code, int(float(cash) / per)) if per > 0 else 0
             if sug < lot:
                 sug = 0
@@ -473,6 +530,12 @@ def review(ctx: dict | None) -> dict:
         "side_label": SIDE_LABELS.get(side, side),
         "shares": shares,
         "price": price,
+        "exec_price": exec_price,
+        "user_price": user_price,
+        "quote_price": quote_price,
+        "price_source": price_source,
+        "quote_time": quote_time,
+        "price_asof": price_asof,
         "amount": amount,
         "amount_cny": amount_cny,
         "currency": currency,
@@ -786,6 +849,30 @@ def render(rv: dict) -> str:
     else:
         head = "%s %s %s %s（无现价）" % (side_label, code, name, qty)
     lines.append("标的：" + head)
+
+    # 取价时刻（2026-12-15 需求 id=9）：现价必须带「这价有多新」。
+    # 评审里的价与持仓页的价不一样时，用户要能一眼看出谁过期、
+    # 结论是按哪个价算的 —— 否则两个都自洽的数字会让人不知信哪个。
+    mkt_price = _num(rv.get("price"), None)
+    if mkt_price is not None:
+        bits = []
+        qt = _s(rv.get("quote_time"))
+        if qt:
+            bits.append("行情时间 " + qt[:16])
+        pa = _s(rv.get("price_asof"))
+        if pa:
+            bits.append("取价 " + pa[:16])
+        if _s(rv.get("price_source")) == "user_reported":
+            bits.append("无实时行情，这个价是调用方报来的，可能已过期")
+        line = "现价：%s" % _px(mkt_price)
+        if bits:
+            line += "（%s）" % "；".join(bits)
+        lines.append(line)
+    up = _num(rv.get("user_price"), None)
+    if up is not None and mkt_price is not None and abs(up - mkt_price) > 1e-9:
+        dev = (up / mkt_price - 1.0) * 100.0
+        lines.append("你报的价：%s（与现价差 %+.1f%%，金额按这个价算）"
+                     % (_px(up), dev))
 
     if rv.get("user_reason"):
         lines.append("你的说法：%s" % _clip(rv.get("user_reason"), 160))

@@ -138,6 +138,97 @@ def test_different_news_not_merged():
     assert len(rv["news"]) == 2, "不同事件不许误合并"
 
 
+# ---------------- 取价口径（2026-12-15 需求 id=9） ----------------
+#
+# 背景：用户问智谱要不要做 T，评审给出的现价是 446.2，同时段持仓页/行情接口
+# 给的是 460.4（差 14 港元），无法判断是盘中真涨还是评审用了延迟快照。
+# 根因：agent 把自己记忆里的价格当报价传进来，评审却拿它当「现价」跟日内
+# 均价比较 —— 结论看着自洽，其实在答另一个价位。
+
+def _ctx_price(quote=None, price=None, side="sell", **kw):
+    c = {"code": "02513", "name": "智谱", "side": side,
+         "today": "2026-12-15",
+         "quote": quote if quote is not None else {},
+         "price_asof": "2026-12-15 10:12",
+         "quote_time": "2026-12-15 10:12:57"}
+    if price is not None:
+        c["price"] = price
+    c.update(kw)
+    return c
+
+
+def test_market_price_prefers_live_quote():
+    rv = TR.review(_ctx_price(quote={"price": 460.4,
+                                     "updated_at": "2026-12-15 10:12:57"},
+                               price=446.2, shares=100))
+    assert rv["price"] == 460.4, rv["price"]
+    assert rv["quote_price"] == 460.4
+    assert rv["user_price"] == 446.2
+    assert rv["exec_price"] == 446.2
+    assert rv["price_source"] == "live_quote"
+    # 金额按你真会成交的价算（446.2），不是按现价
+    assert abs(rv["amount"] - 44620.0) < 1e-6, rv["amount"]
+
+
+def test_vwap_judgement_uses_live_price():
+    """「现价 vs 日内均价」必须用实时价：这是 id=9 的正题。"""
+    rv = TR.review(_ctx_price(quote={"price": 460.4,
+                                     "updated_at": "2026-12-15 10:12:57"},
+                               price=446.2, shares=100,
+                               intraday={"date": "2026-12-15", "vwap": 444.94}))
+    vw = [r for r in rv["reasons"] if "日内均价" in r["text"]]
+    assert vw, rv["reasons"]
+    assert "446.2" not in vw[0]["text"], vw[0]["text"]
+    assert "460.4" in vw[0]["text"], vw[0]["text"]
+
+
+def test_no_live_quote_falls_back_and_says_so():
+    rv = TR.review(_ctx_price(quote={}, price=446.2, shares=100))
+    assert rv["price"] == 446.2
+    assert rv["price_source"] == "user_reported"
+    assert any("取不到实时行情" in g for g in rv["gaps"]), rv["gaps"]
+
+
+def test_price_time_is_carried_and_rendered():
+    rv = TR.review(_ctx_price(quote={"price": 460.4,
+                                     "updated_at": "2026-12-15 10:12:57"},
+                               price=446.2, shares=100))
+    assert rv["quote_time"].startswith("2026-12-15 10:12"), rv["quote_time"]
+    assert rv["price_asof"] == "2026-12-15 10:12"
+    assert "460.4" in rv["text"], rv["text"]
+    assert "行情时间 2026-12-15 10:12" in rv["text"], rv["text"]
+    assert "取价 2026-12-15 10:12" in rv["text"], rv["text"]
+    assert "你报的价" in rv["text"], rv["text"]
+
+
+def test_small_deviation_is_reported():
+    rv = TR.review(_ctx_price(quote={"price": 460.4}, price=446.2, shares=100))
+    infos = [r for r in rv["reasons"]
+             if r["kind"] == "info" and "实时价" in r["text"]]
+    assert infos, rv["reasons"]
+    assert any("市场判据" in r["text"] for r in infos), infos
+
+
+def test_big_deviation_warns_about_typo():
+    rv = TR.review(_ctx_price(quote={"price": 460.4}, price=350.0, shares=100))
+    infos = [r for r in rv["reasons"] if r["kind"] == "info"]
+    assert any("笔误" in r["text"] for r in infos), rv["reasons"]
+
+
+def test_intraday_date_mismatch_is_gap():
+    rv = TR.review(_ctx_price(quote={"price": 460.4,
+                                     "updated_at": "2026-12-15 10:12:57"},
+                               price=446.2, shares=100,
+                               intraday={"date": "2026-12-14", "vwap": 444.94}))
+    assert any("不是同一天" in g for g in rv["gaps"]), rv["gaps"]
+
+
+def test_missing_quote_time_is_gap():
+    rv = TR.review({"code": "02513", "side": "sell", "today": "2026-12-15",
+                    "quote": {"price": 460.4}})
+    assert any("取价时刻" in g for g in rv["gaps"]), rv["gaps"]
+
+
 def main():
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     failed = 0

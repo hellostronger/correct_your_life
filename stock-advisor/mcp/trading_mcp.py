@@ -28,6 +28,9 @@
   - trade_distill  POST /api/trade-lessons/distill      立刻跑一次理由蒸馏
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
   - chip_distribution GET /api/chip-distribution?code=  筹码/成本分布（获利比例/成本区间/筹码峰）
+  - chip_pressure   GET /api/chip-pressure?code=&low=&high=
+                   **区间抛压**：某个价位区间压着多少筹码（占比/股数/市值），
+                   用来回答「涨到 X 元会遇到多少卖盘」
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 ⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
@@ -117,6 +120,7 @@ _CACHE_TTL = {
     "paper_status": 10,
     "paper_anchor": 10,
     "t_log": 30,
+    "t_engine_status": 15,
     "trade_summary": 30,
     "market_context": 30,
     "chip_distribution": 120,
@@ -281,6 +285,7 @@ def chip_distribution(code: str, days: int = 250) -> str:
     主要密集区、筹码支撑位/压力位、数据区间与口径说明。
     回答「XX 的筹码分布怎么样 / 获利比例多少 / 成本区间在哪 / 套牢盘在哪」
     这类问题时**先调这个工具拿真实数字**，不许凭印象答。
+    要问「某个价位区间压着多少筹码 / 涨到 X 会有多少卖盘」→ 用 chip_pressure。
     ⚠ 口径：三角分布+换手率衰减的**模型估算**（前复权价），不是交易所真实持仓成本。
     """
     code = str(code or "").strip()
@@ -311,6 +316,166 @@ def chip_distribution(code: str, days: int = 250) -> str:
     if isinstance(data, dict):
         # curve 是给前端画分布图用的（120 点），别塞进模型上下文
         data = {k: v for k, v in data.items() if k != "curve"}
+    return _cap(data)
+
+
+@mcp.tool()
+def chip_pattern_backtest(code: str, days: int = 750,
+                           max_profit_ratio: float = 10.0,
+                           drop_pct: float = 15.0,
+                           horizons: str = "") -> str:
+    """历史相似形态回测（只读）：历史上出现同样形态后，接下来怎么走。
+
+    回答「这只票回本几率大不大 / 历史上这种破位跌下去后来都涨回来了吗」
+    时调它 —— 用**历史形态统计**，不靠模型推演。
+    形态 = 收盘破 MA5 且破 MA20 + 当时筹码获利盘 < max_profit_ratio（%）
+           + 距近 lookback_high 日高点回撤 > drop_pct（%）。
+    horizons = "20,60,120"（默认，看 N 个交易日后）。
+    返回：命中样本数、各 horizon 的收益率分位数/最大回撤中位数/
+    触及目标涨幅的概率、每个样本的日期与数值（可复现）。
+    ⚠ 样本不足时后端会明确说样本不够、**不给结论**（不给不可信的百分比）——
+    见到「样本不足」就如实转告用户，不要自己编一个概率。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    try:
+        days = max(120, min(int(days or 750), 2000))
+    except (TypeError, ValueError):
+        days = 750
+    qs = "code=%s&days=%d" % (requests.utils.quote(code), days)
+    qs += "&max_profit_ratio=%s&drop_pct=%s" % (float(max_profit_ratio),
+                                                 float(drop_pct))
+    if horizons.strip():
+        qs += "&horizons=" + requests.utils.quote(str(horizons)[:40])
+    try:
+        data = _cached_get("chip_pattern_backtest", "%s:%d" % (code, days),
+                           "/api/chip-pattern-backtest?" + qs, timeout=200)
+    except Exception as exc:           # noqa: BLE001
+        detail = ""
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                detail = str(getattr(resp, "text", "") or "")[:160]
+            except Exception:          # noqa: BLE001
+                detail = ""
+        return json.dumps({"error": "形态回测失败：%s%s"
+                           % (exc, ("（后端：%s）" % detail) if detail else "")},
+                          ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def share_capital(code: str, target_mcap: float = 0.0) -> str:
+    """股本与市值口径（只读）：登记总股本 / 流通股本 / 总市值。
+
+    回答「XX 总股本多少 / 总市值多少 / 按这个目标市值该给多少股价」时调它。
+    target_mcap 单位**元（原币）**，给了就同时返回按总股本口径反推的股价。
+    ⚠ 口径：默认用**总股本**（含未流通老股）反推股价。用流通股本反推会系统性
+    偏高（智谱实测同一目标市值：总股本口径 510.0、流通口径 945.3，高 85%）——
+    这正是「目标价偏乐观」的来源，**别用流通口径当目标价**。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    qs = "code=" + requests.utils.quote(code)
+    try:
+        if target_mcap:
+            qs += "&target_mcap=%s" % float(target_mcap)
+    except (TypeError, ValueError):
+        pass
+    try:
+        data = _cached_get("share_capital", "%s:%s" % (code, target_mcap),
+                           "/api/share-capital?" + qs, timeout=60)
+    except Exception as exc:           # noqa: BLE001
+        return json.dumps({"error": "股本口径查询失败：%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def valuation_anchor(code: str, ps_low: float = 0.0, ps_high: float = 0.0,
+                     revenue: float = 0.0, target_mcap: float = 0.0,
+                     peer_code: str = "", peer_mcap: float = 0.0,
+                     peer_revenue: float = 0.0) -> str:
+    """收入 / PS 锚定（只读）：按 PS 区间反推合理市值 → 对应股价。
+
+    典型用法：拿对标（如 Anthropic）的市值与收入算出它的 PS，再用这个 PS
+    给目标公司锚定合理市值与股价 —— peer_mcap/peer_revenue 填对标数据。
+    ps_low/ps_high = PS 区间；revenue = 直接给定的收入口径（原币）；
+    target_mcap = 目标市值（原币），给了就返回按总股本口径反推的股价。
+    返回：收入口径与来源、当前 PS、PS 区间对应的合理市值与股价区间、对标锚定结果。
+    ⚠ 没有收入口径时后端会明确说「只能做市值比例→股价换算，给不出应该值多少亿」，
+    见到这句就如实转告，**不要自己编一个收入或 PS**。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    qs = "code=" + requests.utils.quote(code)
+    for k, v in (("ps_low", ps_low), ("ps_high", ps_high), ("revenue", revenue),
+                 ("target_mcap", target_mcap), ("peer_mcap", peer_mcap),
+                 ("peer_revenue", peer_revenue)):
+        try:
+            if v:
+                qs += "&%s=%s" % (k, float(v))
+        except (TypeError, ValueError):
+            pass
+    if peer_code:
+        qs += "&peer_code=" + requests.utils.quote(str(peer_code)[:16])
+    try:
+        data = _cached_get("valuation_anchor", qs, "/api/valuation-anchor?" + qs,
+                           timeout=60)
+    except Exception as exc:           # noqa: BLE001
+        return json.dumps({"error": "估值锚定查询失败：%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    return _cap(data)
+@mcp.tool()
+def chip_pressure(code: str, low: float, high: float, days: int = 250) -> str:
+    """区间抛压 / 套牢盘查询（只读）：某个价位区间里压着多少筹码。
+
+    回答「12.6 到 13.0 这段压着多少筹码 / 涨到 13 块会遇到多少卖盘 /
+    这段套牢盘值多少钱 / 上方压力位在哪」这类问题时**先调这个工具**，
+    不要凭印象估，也不要拿获利比例代替（那是全量口径，不是这个区间）。
+    low/high 是**价格**（不是涨跌幅；涨跌幅要用上面那张抛压阶梯表）。
+    返回：区间筹码占比(%)、区间均价、套牢股数、套牢市值、流通盘、
+    该区间在现价上方还是下方（上方=套牢盘/解套卖压，下方=获利盘/了结压力）。
+    ⚠ 口径：三角分布+换手率衰减的**模型估算**；股数由「成交量/换手率」反推
+    流通盘后换算，不是交易所登记口径。
+    """
+    code = str(code or "").strip()
+    if not code:
+        return json.dumps({"error": "code 必填（A 股 6 位 / 港股 4-5 位）"},
+                          ensure_ascii=False)
+    try:
+        lo = float(low)
+        hi = float(high)
+    except (TypeError, ValueError):
+        return json.dumps({"error": "low/high 必须是数字（价格）"}, ensure_ascii=False)
+    if not (lo > 0 and hi > 0):
+        return json.dumps({"error": "low/high 都必须大于 0"}, ensure_ascii=False)
+    try:
+        days = max(30, min(int(days or 250), 1200))
+    except (TypeError, ValueError):
+        days = 250
+    url = ("/api/chip-pressure?code=%s&low=%s&high=%s&days=%s"
+           % (code, lo, hi, days))
+    try:
+        data = _cached_get("chip_pressure", "%s:%s:%s:%s" % (code, lo, hi, days),
+                            url, timeout=50)
+    except Exception as exc:           # noqa: BLE001
+        detail = ""
+        resp = getattr(exc, "response", None)
+        if resp is not None:
+            try:
+                detail = str(getattr(resp, "text", "") or "")[:160]
+            except Exception:          # noqa: BLE001
+                detail = ""
+        return json.dumps({"error": "区间抛压查询失败：%s%s"
+                           % (exc, ("（后端：%s）" % detail) if detail else "")},
+                          ensure_ascii=False)
     return _cap(data)
 
 
@@ -635,6 +800,24 @@ def t_log(days: int = 1) -> str:
         data = _cached_get("t_log", str(days), f"/api/t/log?days={days}")
     except Exception as exc:
         return json.dumps({"error": f"主应用 8686 不可达: {type(exc).__name__}"}, ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def t_engine_status(code: str = "") -> str:
+    """查实盘做T引擎状态（只读、亚秒返回）：引擎在不在跑、最近一轮判了什么、
+    某票最近一次判定与原因。**判断引擎死活优先用它**，别拿 t_log 试。
+    """
+    code = (code or "").strip()
+    try:
+        data = _cached_get("t_engine_status", code,
+                            "/api/t/status?code=%s&timeline=12" % code, timeout=12)
+    except Exception as exc:
+        return json.dumps({
+            "error": "主应用 8686 不可达: %s" % type(exc).__name__,
+            "hint": "读不到状态**不等于**引擎没跑；只能如实说查不到，"
+                    "不许据此断言引擎没有产出建议",
+        }, ensure_ascii=False)
     return _cap(data)
 
 
