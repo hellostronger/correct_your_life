@@ -151,8 +151,7 @@ T_DEFAULTS = {
         "fly_pct": 3.0,          # 现价高于卖出价多少算「卖飞」
         "require_stabilize": True,   # 接回必须止跌确认
         "fresh_low_days": 5,     # 趋势仍在恶化：收盘创近 N 日新低
-    },
-}
+    },}
 
 # T 操作的标记前缀。用来区分「做 T 的成交」和「普通 LLM 决策的成交」，
 # 因为做 T 的锚定价要沿着自己的成交链走，不能被普通买卖干扰。
@@ -205,7 +204,6 @@ def _conf(raw: dict | None) -> dict:
     sub3 = (raw or {}).get("early")
     if isinstance(sub3, dict):
         er.update(sub3)
-    c["early"] = er
     return c
 
 
@@ -1867,6 +1865,143 @@ def _quotes_fn(deps: dict):
     return deps.get("fetch_quotes") or deps.get("quote_fn")
 
 
+def _risk_weight_map(quotes: dict, positions: dict,
+                     risk_ctx: dict | None) -> tuple[dict, float]:
+    """集中度占比：**唯一分母** = 持仓市值合计（实时市值折人民币，不含现金）。
+
+    与 app._risk_total_cny / risk_rules.BASIS_TEXT **同一个口径** ——
+    页面持仓徽标、/api/risk/audit 体检、做T闸门三处必须显示同一个占比；
+    分母各算各的就会出现「页面写 12%、闸门按 18% 判」，用户只会觉得规则乱拦。
+
+    港股按 risk_ctx["fx_hkd"] 折人民币（_hkd_cny_rate 给的是
+    1 港币 = ? 人民币），A 股原值。**汇率取不到就整个不判集中度**：
+    分母缺一块港股时算出来的占比是错的，宁可让 R1 失效也不给错数
+    （R2 浮亏禁加仓 / R3 暴跌日禁卖 / R6 减仓不清仓不依赖占比，仍然生效）。
+    """
+    ctx = risk_ctx or {}
+    fx = None
+    try:
+        fx = float(ctx.get("fx_hkd")) if ctx.get("fx_hkd") else None
+    except (TypeError, ValueError):
+        fx = None
+    _mv: dict = {}
+    for code, p in (positions or {}).items():
+        held = int((p or {}).get("shares") or 0)
+        if held <= 0:
+            continue
+        q = (quotes or {}).get(code) or {}
+        px = q.get("price")
+        try:
+            px = float(px) if px else None
+        except (TypeError, ValueError):
+            px = None
+        if not px:
+            continue
+        val = px * held
+        if MD.is_hk(code):
+            if not fx:
+                return {}, 0.0        # 汇率缺 → 整个集中度口径不可信
+            val = val * fx
+        _mv[code] = val
+    _tot = sum(_mv.values())      # 分母 = 持仓市值合计（与页面体检同口径）
+    if _tot <= 0:
+        return {}, 0.0
+    return ({c: round(v / _tot * 100.0, 4) for c, v in _mv.items()},
+            round(_tot, 2))
+
+
+def _sync_ticket_after_risk(it: dict, hits: list) -> None:
+    """风控命中后把执行单改成「被拦下」，不能还显示一张可卖的单。
+
+    页面与推送都读 ticket.status：不改这一步，风控拦了动作却照样显示
+    「高抛 1600 股」，用户照单下单 —— 那闸门等于没开。
+    """
+    t = it.get("ticket")
+    if not isinstance(t, dict):
+        return
+    blocked = [h for h in (hits or []) if h.get("effect") == "hold"]
+    if blocked:
+        t["status"] = "blocked"
+        t["blocked_reason"] = "风控拦截：" + "；".join(
+            str(h.get("why") or "") for h in blocked)
+        t["blocked_hint"] = ("风控规则把这条建议拦下了（只提示、不下单），"
+                             "条件解除后下一轮会自动恢复。")
+        for k in ("sell", "buy_back"):
+            if isinstance(t.get(k), dict):
+                t[k] = None
+        t["net"] = None
+        return
+    # R6 夹股数：执行单里的股数必须跟着改，否则页面显示 0 股、扣的是别的数
+    for h in hits or []:
+        if h.get("effect") != "clamp_shares":
+            continue
+        try:
+            n = int(h.get("shares") or 0)
+            for k in ("sell", "buy_back"):
+                leg = t.get(k)
+                if isinstance(leg, dict):
+                    leg["shares"] = n
+            t["shares"] = n
+        except (TypeError, ValueError):
+            pass
+
+
+def _risk_gates_judge(it: dict, quotes: dict, positions: dict,
+                      risk: dict | None, weights: dict | None) -> list:
+    """**只判定不执行**：返回这一条建议命中的风控规则（R1/R2/R3/R6）。
+
+    为什么单独拆一个「判定」：命中之后要交给 **agent 仲裁**
+    （risk_arbitrator.py，用户 2026-12-13 裁决「规则是默认值，不是圣旨」），
+    先改了再改回来极易漏字段/漏还原 —— 所以拆成
+    judge（纯判定）→ 整轮仲裁 → apply（只执行被维持的）。
+
+    risk is None → 调用方没接风控（回测脚本 / 模拟盘路径）→ **完全不判**，
+    保持旧行为；risk 是 dict（哪怕空的 {}）→ 走 risk_rules 的模块
+    默认值，也就是**默认开启**（用户 2026-12-15 明确要求）。
+    """
+    if not isinstance(it, dict) or risk is None:
+        return []
+    code = str(it.get("code") or "")
+    p = (positions or {}).get(code) or {}
+    held = int(p.get("shares") or it.get("shares") or 0)
+    try:
+        return RR.evaluate_gates(
+            it,
+            quote=(quotes or {}).get(code) or {},
+            avg_cost=(it.get("cost") or p.get("cost")),
+            held=held,
+            weight_pct=(weights or {}).get(code),
+            sellable=it.get("sellable"),
+            conf=risk)
+    except Exception as exc:          # noqa: BLE001
+        print("[t-adv] 风控闸门异常（跳过该条）: %s" % exc, flush=True)
+        return []
+
+
+def _apply_risk_gates(it: dict, quotes: dict, positions: dict,
+                       risk: dict | None, weights: dict | None,
+                       hits: list | None = None) -> list:
+    """把风控命中**落到 item 上**（原地修改）。
+
+    hits 给了 → 直接落这批命中（agent 仲裁后「被维持的那些」）；
+    没给 → 自己判定再落（无仲裁的旧路径，回测脚本 / 单元测试）。
+
+    命中后：动作降级 hold、股数清零、why 追加「 ｜ 风控拦截：…」，
+    并把命中条目放进 it["risk_hits"] —— 落库后可以在
+    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」，**绝不静默拦**。
+    """
+    if not isinstance(it, dict):
+        return []
+    if hits is None:
+        hits = _risk_gates_judge(it, quotes, positions, risk, weights)
+    if not hits:
+        return []
+    RR.apply_hits(it, hits)
+    it["risk_hits"] = hits
+    _sync_ticket_after_risk(it, hits)
+    return hits
+
+
 def _early_state_from_log(get_conn, codes, today):
     """从 advisory 日志还原「每票未结清的提前抛单」+「今日已发起的单数」。
 
@@ -1978,9 +2113,13 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
     用户要自己动手，就必须知道自己的判断在什么时候作废，
     否则只能盲从，而盲从一个不会说「我可能错了」的建议比不做更危险。
 
-    风控硬规则（2026-12-13）：`risk` 是 risk: 配置段，`risk_ctx` 是组合上下文
-    （总资产/现金/港币汇率）。两者都传才生效 —— 模拟盘路径（preview/scan_once）
-    不传，闸门不启用（模拟盘不动真钱，不需要设防）。
+    风控闸门（2026-12-13，规则本体在 risk_rules.py）：risk 传配置、
+    risk_ctx 传组合上下文（港币汇率 / 当月）。**默认开启** ——
+    risk 是 dict 就生效（哪怕是空的 {}，走模块默认值）；传 None
+    才表示「调用方没接风控」→ 完全跳过，保持旧行为。
+    命中 R1/R2/R3/R6 的建议：动作降级为 hold、股数清零，并在 why
+    里写明原因；命中条目落在 it["risk_hits"]，落库后可在
+    sa_t_advisory_log.detail 里查「哪条被哪条规则拦了」。
     """
     c = _conf(conf)
     # 风控硬规则（2026-12-13）：实盘建议要过 R1/R2/R3/R6 闸门。
@@ -2037,24 +2176,16 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                 "error": "行情获取失败：%s" % str(exc)[:160],
                 "read_only": True}
 
-    # 集中度权重（每票市值占持仓市值合计 %）：分母固定为**持仓市值合计**
-    # （risk_rules.BASIS_TEXT），与持仓页徽标、体检端点同一口径 —— 曾优先用
-    # risk_ctx.total_cny（sa_daily_pnl 的账户总资产，含现金且是日终快照），
-    # 那张表在 101 上是空的，一旦回填三处就会分叉成两个数。
-    # 港股按 fx_hkd 折人民币 —— 否则港股占比会被高估 17%。
-    _rc = risk_ctx or {}
-    _fx = float(_rc.get("fx_hkd") or 1.0) or 1.0
-    _mv = {}
-    for _c in codes:
-        _q = quotes.get(_c) or {}
-        _px = _q.get("price")
-        _sh = int((positions.get(_c) or {}).get("shares") or 0)
-        if not _px or _sh <= 0:
-            continue
-        _k = _fx if str(_q.get("currency") or "").upper() == "HKD" else 1.0
-        _mv[_c] = float(_px) * _sh * _k
-    _tot = sum(_mv.values())      # 分母 = 持仓市值合计（与页面体检同口径）
-    _weights = {c: (v / _tot * 100.0 if _tot else None) for c, v in _mv.items()}
+    # 集中度占比的权重：**一次算全**，所有票共用同一个分母
+    risk_weights: dict = {}
+    if risk is not None:
+        try:
+            risk_weights, _risk_total = _risk_weight_map(
+                quotes, positions, risk_ctx)
+        except Exception as exc:          # noqa: BLE001
+            print("[t-adv] 风控占比计算失败（跳过集中度闸门）: %s" % exc,
+                  flush=True)
+            risk_weights = {}
 
     items = []
     for code in (codes[:max_codes] if max_codes else codes):
@@ -2352,7 +2483,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                 it["ticket"]["note"] = it["override_note"]
             if it.get("big_drop"):
                 it["ticket"]["big_drop"] = it["big_drop"]
-
+        # 风控闸门（R1/R2/R3/R6）**最后**才判：只有走到这里 action 才是
+        # 最终动作（趋势减仓 / 异常拉升减持都在上面覆盖过）。命中后动作
+        # 降级 hold、股数清零、why 写明原因 —— 绝不静默拦。
         # ---- 提前抛覆盖（优先级最高）----
         # 为什么排在趋势减仓/异常拉升**之后**：提前抛带接回价，是更完整的闭环；
         # 趋势减仓是单向永久减仓。两者对同一仓位给的建议不同，就并存必然让用户
@@ -2413,18 +2546,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         # ---- 风控硬规则闸门（2026-12-13）：**只判定，不执行** ----
         # 放在**所有覆盖之后**：趋势减仓/异常拉升可能已经把动作换成卖出类，
         # 闸门必须看到最终动作才拦得住。
-        # 为什么不是直接 apply_gates：命中之后要交给 **agent 仲裁**
-        # （risk_arbitrator.py，用户裁决「全部规则 agent 都能放行」），
-        # 而「先改了再改回来」极易漏字段/漏还原 —— 所以拆成
-        # evaluate（纯判定）→ 整轮仲裁 → apply_hits（只执行被维持的）。
-        try:
-            _hits = RR.evaluate_gates(
-                it, quote=q, avg_cost=cost, held=held,
-                weight_pct=_weights.get(code), sellable=sellable,
-                conf=c.get("risk"))
-        except Exception as exc:          # noqa: BLE001
-            _hits = []
-            print(f"[t] {code} 风控闸门判定异常（忽略）: {exc}", flush=True)
+        # 判定与执行分开：命中先挂 _pending_gate_hits，等整轮结束后
+        # 交给 agent 仲裁，只执行「被维持的」那些。
+        _hits = _risk_gates_judge(it, quotes, positions, risk, risk_weights)
         if _hits:
             it["_pending_gate_hits"] = _hits
         items.append(it)
@@ -2484,7 +2608,6 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
         _hits = it.pop("_pending_gate_hits", None)
         if not _hits:
             continue
-        it["risk_hits"] = _hits
         _decs = it.pop("_arb_decisions", []) or []
         it["risk_arbitration"] = {"called": bool(_arb_info.get("called")),
                                   "model": _arb_info.get("model", ""),
@@ -2492,7 +2615,9 @@ def advisory(deps: dict, conf: dict, positions: dict, today: str = "",
                                   "decisions": _decs}
         _kept = [h for h in _hits
                  if (h.get("arbitration") or {}).get("decision") != "override"]
-        RR.apply_hits(it, _kept)
+        # 只落「被维持的」命中（agent 放行的不生效）；执行单同步跟着闸门走。
+        _apply_risk_gates(it, quotes, positions, risk, risk_weights, hits=_kept)
+        it["risk_hits"] = _hits      # 落库留痕：全部命中（含被 agent 放行的）
         _blk = [h for h in _kept if h.get("block")]
         if _blk:
             it["risk_blocked"] = True
@@ -2878,6 +3003,11 @@ CREATE TABLE IF NOT EXISTS sa_t_advisory_log (
 CREATE INDEX IF NOT EXISTS idx_tadv_code_time
     ON sa_t_advisory_log (code, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tadv_run ON sa_t_advisory_log (run_id);
+-- 2026-12-17：按时间倒序取「最近一轮 / 最近 N 轮」的主索引。
+-- 没有它时 ORDER BY created_at DESC 只能全表排序（22.7 万行），引擎状态
+-- 接口与日志回看都会退化成慢查询。
+CREATE INDEX IF NOT EXISTS idx_tadv_created
+    ON sa_t_advisory_log (created_at DESC, id DESC);
 """
 
 # 落库列（顺序即 _log_rows 行元组顺序，execute_values 按位置填）。
@@ -2893,6 +3023,12 @@ LOG_ROW_COLS = ("run_id", "run_type", "code", "name", "trade_date", "action",
                 "threshold_pct", "anchor_price", "trigger_price", "net",
                 "layer", "movable", "base_shares", "pending", "stabilizing",
                 "why", "invalidate", "created_at", "detail")
+
+# 读侧列（**去掉 detail**）：detail 是当轮完整 item 快照，也是每行最大的字段，
+# 整窗带上它，1 天窗口要 19 秒（2026-12-17 实测）。只有「最近一轮」需要保真的
+# detail，单独补取（见 _latest_detail）。detail 原本就在最后一列，列顺序不变，
+# 所以 _read_row 的下标仍然对得上（缺列 -> None -> 跳过解包）。
+LOG_ROW_COLS_NODETAIL = tuple(c for c in LOG_ROW_COLS if c != "detail")
 
 
 def _num_log(v):
@@ -3022,6 +3158,125 @@ def _read_row(row) -> dict:
     return d
 
 
+STATUS_COLS = ("created_at", "run_id", "run_type", "code", "name", "action",
+               "bias", "price", "cost", "pnl_pct", "edge_pct", "threshold_pct",
+               "why", "invalidate")
+
+
+def _status_row(row) -> dict:
+    """一行日志 -> 轻量 dict（Decimal->float、时间->字符串，**不解包 detail**）。"""
+    g = lambda i, k: _r(row, i, k)            # noqa: E731
+    return {
+        "created_at": str(g(0, "created_at") or ""),
+        "run_id": g(1, "run_id"), "run_type": g(2, "run_type"),
+        "code": g(3, "code"), "name": g(4, "name"),
+        "action": g(5, "action"), "bias": g(6, "bias"),
+        "price": _num_log(g(7, "price")), "cost": _num_log(g(8, "cost")),
+        "pnl_pct": _num_log(g(9, "pnl_pct")),
+        "edge_pct": _num_log(g(10, "edge_pct")),
+        "threshold_pct": _num_log(g(11, "threshold_pct")),
+        "why": (g(12, "why") or "")[:400],
+        "invalidate": (g(13, "invalidate") or "")[:300],
+    }
+
+
+def read_status(deps: dict, code: str = "", timeline: int = 12) -> dict:
+    """做T引擎状态（轻量、只读、**亚秒返回**）。
+
+    与 read_log 的分工：read_log 回看历史（重查询），read_status 只回答
+    「引擎在不在跑 / 最近一轮判了什么 / 某票最近一次判定」。
+
+    为什么必须有它（2026-12-17 实测）：/api/t/log 1 天窗口有 1.26 万行判定，
+    整窗 JSONB 拉取把接口拖到 9 分钟以上，微信机器人的 MCP 工具 20s 超时必然
+    踩爆 ⇒ 机器人读不到日志就编出「引擎压根没产出建议」（库里明明每轮都在判）。
+    这个接口只取**最近一轮**（几十行）+ 指定票最近 12 条 ⇒ 亚秒返回。
+    """
+    out: dict = {"ok": False, "code": code or None, "last_run": None,
+                 "code_verdict": None, "timeline": []}
+    code = (code or "").strip()
+    try:
+        with deps["get_conn"]() as conn, conn.cursor() as cur:
+            # 1) 最近一轮（靠 idx_tadv_created 倒序取 1 行）
+            cur.execute(
+                "SELECT run_id, run_type, created_at FROM sa_t_advisory_log "
+                "ORDER BY created_at DESC, id DESC LIMIT 1")
+            r = cur.fetchone()
+            if r:
+                out["last_run"] = {
+                    "run_id": _r(r, 0, "run_id"), "run_type": _r(r, 1, "run_type"),
+                    "created_at": str(_r(r, 2, "created_at") or ""), "items": []}
+                # 2) 最近一轮的全部判断（几十行，不取 detail）
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE run_id = %%s "
+                    "ORDER BY created_at DESC" % ",".join(STATUS_COLS),
+                    (out["last_run"]["run_id"],))
+                out["last_run"]["items"] = [_status_row(x) for x in cur.fetchall()]
+                out["last_run"]["n_items"] = len(out["last_run"]["items"])
+            # 3) 某票最近判定 + 时间线（走 idx_tadv_code_time）
+            if code:
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE code = %%s "
+                    "ORDER BY created_at DESC LIMIT %%s" % ",".join(STATUS_COLS),
+                    (code, max(1, int(timeline or 12))))
+                for i, row in enumerate(cur.fetchall()):
+                    d = _status_row(row)
+                    out["timeline"].append(d)
+                    if i == 0:
+                        out["code_verdict"] = d
+    except Exception as exc:                  # noqa: BLE001
+        out["error"] = str(exc)[:200]
+        return out
+    out["ok"] = True
+    return out
+
+
+def _latest_detail(cur, rows: list) -> dict:
+    """只取**最近一轮**的 detail（按 code 索引）。
+
+    2026-12-17：整窗带 detail JSONB 时 read_log 要 19 秒，微信机器人的 MCP
+    超时（20s）必被踩爆；把 detail 收窄到最近一轮，接口回到秒级。
+    """
+    out: dict = {}
+    if not rows:
+        return out
+    head = rows[0]
+    run_id = head.get("run_id") if isinstance(head, dict) else head[0]
+    if not run_id:
+        return out
+    try:
+        cur.execute("SELECT code, detail FROM sa_t_advisory_log "
+                    "WHERE run_id = %s", (run_id,))
+        for r in cur.fetchall():
+            code = r.get("code") if isinstance(r, dict) else r[0]
+            raw = r.get("detail") if isinstance(r, dict) else r[1]
+            if not (code and raw):
+                continue
+            try:
+                det = json.loads(raw) if isinstance(raw, (str, bytes)) else dict(raw)
+                if isinstance(det, dict):
+                    det.pop("detail", None)
+                    out[code] = det
+            except (ValueError, TypeError):
+                pass
+    except Exception as exc:                  # noqa: BLE001
+        print(f"[t-log] detail 补取失败（不影响主结果）: {exc}", flush=True)
+    return out
+
+
+def _recent_run_ids(cur, where: str, params: list, limit_runs: int) -> list:
+    """窗口内最近 N 轮的 run_id（先圈轮次、再取行，避免拉整窗 JSONB）。
+
+    2026-12-17：read_log 原来一次性拉整窗（1 天 1.26 万行），接口挂死，
+    微信机器人的 MCP 工具 20s 超时必然踩爆。
+    """
+    cur.execute(
+        "SELECT run_id, max(created_at) AS c FROM sa_t_advisory_log "
+        "WHERE %s GROUP BY run_id ORDER BY c DESC LIMIT %%s" % where,
+        list(params) + [max(1, int(limit_runs or 40))])
+    # ⚠️ 不能写 r[0]：生产调用方可能传 RealDictCursor（dict 行），
+    # 按 tuple 下标取会 KeyError → read_log 直接返回 error。
+    return [_r(r, 0, 'run_id') for r in cur.fetchall()]
+
 def read_log(deps: dict, days: int = 3, code: str = "",
              limit_runs: int = 40) -> dict:
     """读判断日志：每轮摘要 + 每只票的统计与最近原因 + 最近一轮完整判断。
@@ -3045,6 +3300,7 @@ def read_log(deps: dict, days: int = 3, code: str = "",
                  "latest": None, "history": []}
     since = (datetime.now() - timedelta(days=days)
              ).strftime("%Y-%m-%d %H:%M:%S")
+    latest_detail: dict = {}
     try:
         where = "created_at >= %s"
         params: list = [since]
@@ -3052,11 +3308,37 @@ def read_log(deps: dict, days: int = 3, code: str = "",
             where += " AND code = %s"
             params.append(code)
         with deps["get_conn"]() as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT %s FROM sa_t_advisory_log WHERE %s "
-                "ORDER BY created_at DESC, id DESC"
-                % (",".join(LOG_ROW_COLS), where), params)
+            # ⚠️ 窗口行数是「轮次 × 持仓数」量级：2026-12-17 实测 1 天就有
+            # 1.26 万行（每轮 33 只票落一行、每轮约 1 分钟）。原来这里一次性
+            # fetchall 整窗 + 整窗 detail JSONB ⇒ 接口挂死 9 分钟以上，MCP 的
+            # 20s 超时必然踩爆 ⇒ 微信机器人读不到日志就误判「引擎没产出建议」。
+            # 现在：**先按 run_id 圈定最近 limit_runs 轮**，只拉这些轮的行。
+            if code:
+                # 单只票：每轮 1 行、行数很少，直接按时间倒序取前 400 条，
+                # 走 idx_tadv_code_time，不受窗口大小影响。
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE %s "
+                    "ORDER BY created_at DESC, id DESC LIMIT 400"
+                    % (",".join(LOG_ROW_COLS), where), params)
+            else:
+                run_ids = _recent_run_ids(cur, where, params, limit_runs)
+                if not run_ids:
+                    out["n_rows"] = 0
+                    return out
+                # ⚠️ 三个坑叠在一起：
+                #  1) 百分号格式化会把 ANY(%s) 里的 %s 也当成占位符 → run_ids 被
+                #     直接拼进 SQL 变成字面量 ANY([...]) ⇒ 语法错。必须写成 %%s。
+                #  2) psycopg2 的数组参数要包成**元组**传，list 会被当成一串
+                #     占位符参数。
+                #  3) **不带 detail**：整窗带 JSONB 是接口变慢的根因，只给最近一轮补。
+                cur.execute(
+                    "SELECT %s FROM sa_t_advisory_log WHERE run_id = ANY(%%s) "
+                    "ORDER BY created_at DESC, id DESC"
+                    % (",".join(LOG_ROW_COLS_NODETAIL),),
+                    (run_ids,))
             rows = cur.fetchall()
+            if not code and rows:
+                latest_detail = _latest_detail(cur, rows)
     except Exception as exc:                  # noqa: BLE001
         out["error"] = str(exc)[:160]
         return out
@@ -3117,6 +3399,12 @@ def read_log(deps: dict, days: int = 3, code: str = "",
         if code and len(out["history"]) < 400:
             out["history"].append(d)
 
+    # 最近一轮的 detail 补回（窗口内其余轮次不带 detail）
+    if latest_detail:
+        for _it in latest_items:
+            _extra = latest_detail.get(_it.get("code"))
+            if isinstance(_extra, dict):
+                _it.update(_extra)
     out["runs"] = list(runs.values())[:limit_runs]
     out["codes"] = sorted(codes.values(),
                           key=lambda x: (-x["total"], x["code"]))

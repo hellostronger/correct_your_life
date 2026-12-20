@@ -219,8 +219,19 @@ html_src = open(os.path.join(here, "static", "index.html"), encoding="utf-8").re
 ck('@app.get("/api/intraday-assets")' in app_src, "W1 端点已注册")
 ck("intraday_assets.build_intraday" in app_src, "W2 app 调用模块")
 ck("fetch_tx_trends" in app_src, "W3 今天走分时源")
-ck("kline_candle" in app_src.split("/api/intraday-assets")[1][:4000] if "/api/intraday-assets" in app_src else False,
+def _func_src(src, name):
+    """取某个函数的源码片段（按函数边界切，不靠字符窗口 —— 窗口会随文件变长 rotting）。"""
+    i = src.find("def %s(" % name)
+    if i < 0:
+        return ""
+    j = src.find("\ndef ", i + 1)
+    return src[i:j if j > 0 else len(src)]
+
+
+ck("kline_candle" in _func_src(app_src, "_intraday_minute_prices"),
    "W4 历史走分钟K")
+ck("_intraday_minute_prices" in _func_src(app_src, "intraday_assets_get"),
+   "W4b 日内端点用分钟K取价")
 ck('id="intraday-view"' in html_src or "loadIntradayAssets" in html_src, "W5 前端日内视图")
 ck("drawIntradayCurve" in html_src, "W6 前端日内曲线函数")
 

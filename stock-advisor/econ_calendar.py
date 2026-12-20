@@ -11,13 +11,16 @@
 | ETF期权到期 | 每月第四个周三 | 标的（50/300/500ETF 等）临近行权价磁吸/甩离 |
 | LPR 报价 | 每月 20 日（遇周末顺延下一工作日）9:15 | 利率敏感板块（银行/地产）异动 |
 
-FOMC 议息这类「不精确到规则」的日期没有可靠推算方式，
-走 sa_calendar_events 手动/脚本添加（UI 上有入口，也可让 Claude 定时查好写库），
-同样参与每日提醒。
+FOMC 议息：源站不提供、也无法用规则推算，**内置 2026/2027 全年日程**（FOMC_MEETINGS，
+日期记美东会议第二天、北京时间次日凌晨公布；2027-10-27 那场只讨论框架、不出利率决议）。
+其它不固定的事件走 sa_calendar_events 手动/脚本添加（UI 上有入口），同样参与每日提醒。
 
-中/美 CPI 的公布时间**不用手动**：从百度经济日历自动同步（见「CPI 排期自动同步」一节，
-2026-10-17 加）。它带确切日期时间和未来排期（实测 76 天逐日扫描 0 失败），
-缓存到 data/econ_sync.json，只读展示、**不进数据库**。
+国内外重大数据的公布时间**不用手动**：从百度经济日历自动同步（见「宏观数据白名单」一节，
+2026-10-17 加 CPI，2026-12-14 扩成白名单）。**不能只按重要性星级筛**——百度一天 100~130 行，
+2 星里约 8 成是噪音（上期所仓单、SPDR 黄金持仓、API/EIA 库存、国债竞拍…），所以按系列名白名单收：
+中国（GDP/PMI/CPI/PPI/M2/社融/新增贷款/社零/工业增加值/固投/失业率/进出口/工业利润/外储）、
+美国（CPI/PCE/零售/非农/失业率/ISM/ADP/耐用品/PPI/GDP）、欧元区 CPI、日本 CPI，约 30 类；
+同一 (code, 期次) 的分项合并成 1 条。缓存到 data/econ_sync.json，只读展示、**不进数据库**。
 
 提醒策略（_calendar_loop，交易日早 8:47 盘前）：
 - 今天/明天发生的事件合并一条推微信
@@ -186,6 +189,18 @@ AUTO_EVENT_TYPES = {
 }
 
 
+# FOMC 议息会议（2026-12-14 补：用户要「国外重大事情也要记录」）。
+# 日期取自美联储公开日历；记的是**美东会议第二天**（决议与发布会当天），
+# 对应北京时间次日凌晨，所以时间栏写清楚，别让用户按日期直接等 21:30。
+# 2027-10-26/27 是货币政策战略会议，不公布利率决议 —— 单独标注，不当作降息节点。
+FOMC_MEETINGS = {
+    2026: ["2026-01-28", "2026-03-18", "2026-04-29", "2026-06-17",
+           "2026-07-29", "2026-09-16", "2026-10-28", "2026-12-09"],
+    2027: ["2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09",
+           "2027-07-28", "2027-09-15", "2027-10-27", "2027-11-17"],
+}
+_FOMC_STRATEGY = {"2027-10-27"}      # 只讨论框架、不出利率决议的那场
+
 def generate_events(from_date: date | None = None, months: int = 3) -> list[dict]:
     """生成 from_date 起 months 个月内的规则事件（按日期升序）。"""
     today = from_date or date.today()
@@ -250,6 +265,19 @@ def yearly_events(year: int, *, llm_conf: dict | None = None) -> list[dict]:
                        "market": "cn", "level": "high", "source": "auto",
                        "note": note,
                        "source_url": lh.get("source_url", "")})
+    for d0 in FOMC_MEETINGS.get(year, []):
+        if d0 < date.today().isoformat():
+            continue
+        strategy = d0 in _FOMC_STRATEGY
+        events.append({
+            "date": d0, "code": "fomc",
+            "title": "美联储FOMC议息会议" + ("（货币政策战略会议）" if strategy
+                                            else "（利率决议）"),
+            "time": "决议与发布会在北京时间次日凌晨 03:00（夏令时 02:00）",
+            "market": "us", "level": "high", "source": "auto",
+            "note": ("只讨论货币政策框架，不公布利率决议" if strategy else
+                     "直接影响美债/美元与成长股估值，次日 A 股与港股情绪受传导"),
+        })
     return events
 
 
@@ -292,23 +320,89 @@ SYNC_REQUEST_DELAY = 0.25         # 逐日请求间隔（秒），对源礼貌
 
 _SYNC_LOCK = threading.Lock()     # 同进程内防并发同步（守护线程 + 手动接口）
 
-# 只认「头条系列」，不抓 CPI 分项（住房/新车/能源/食品/二手车/克里夫兰等）和他国 CPI。
-# 中国香港的「综合CPI年率」也刻意不收（不是内地口径；^中国 后面必须直接跟月份数字）。
-_CN_CPI_RE = re.compile(r"^中国(\d+)月CPI(年率|月率)\(%\)$")
-_US_CPI_RE = re.compile(r"^美国(\d+)月((?:核心)?CPI(?:年率-?未季调|月率-?季调后))\(%\)$")
+# 2026-12-14 用户：「国内国外的重大事情都要记录的呀」。原来只抓中/美 CPI，
+# 60 天窗口实测只出 1 条事件，日历基本是空的。现在改成「白名单收国内外重大数据」。
+#
+# 为什么必须是白名单、不能只按「重要性」筛（实测依据）：
+# - 百度一天 100~130 行，2 星里 26~29 条，其中绝大多数是噪音：
+#   上期所每日仓单变动、SPDR/iShares 黄金持仓、API/EIA 每周库存、国债竞拍、
+#   全社会用电量、发电装机容量、银行结售汇、产能利用率…这些对 A 股定价没有意义。
+# - 所以按「系列名白名单」收，国内外都收，且只收真正有传导的头条读数。
+#
+# 规则：(正则, code, market, level, 标题, 备注)。同一 (code, 月份) 的多个分项
+# （年率/月率/单月/年初至今）合并成 1 条事件，备注里列出分项。
+# CPI 分项噪音：百度对「临近公布」的美/中 CPI 会展开成几十个分项
+# （住所/食品/能源/二手汽车/新交通工具…），只留头条读数，分项一律丢。
+_CPI_SUB_KW = ("住所", "二手汽车", "新交通工具", "食品", "服装", "医疗",
+               "交通", "通信", "教育", "住房", "能源", "核心商品")
 
-_SYNC_META = {
-    "cn": {"code": "cpi_cn", "market": "cn", "level": "mid",
-           "title": "中国{mm}月CPI公布",
-           "note": "国家统计局发布：{series}（同比/环比）"},
-    "us": {"code": "cpi_us", "market": "us", "level": "high",
-           "title": "美国{mm}月CPI公布",
-           "note": "美国劳工统计局发布：{series}"},
-}
+_NOISE_KW = ("仓单", "持仓", "库存", "每日", "竞拍", "引伸需求", "红皮书",
+             "抵押贷款", "用电量", "发电装机", "结售汇", "外商直接投资",
+             "产能利用", "资产负债表", "短观", "电力")
 
-# 百度日历的「地区」列 → 内部键（两者必须显式映射：早期版本的 bug 是直接
-# 拿中文地区当 bucket 键，而 _SYNC_META 键是 cn/us，必然 KeyError）
-_REGION_KEY = {"中国": "cn", "美国": "us"}
+MAJOR_EVENT_RULES = [
+    # ---------------- 国内 ----------------
+    (r"^中国(\d+月|第[一二三四]季度)GDP", "cn_gdp", "cn", "high", "中国{period}GDP",
+     "季度增长读数，政策力度与顺周期板块的总锚"),
+    (r"^中国\d+月官方(制造业|非制造业|综合)PMI$", "cn_pmi_official", "cn", "high",
+     "中国{mm}月官方PMI", "统计局 PMI，荣枯线上下决定周期股方向"),
+    (r"^中国\d+月RatingDog(制造业|服务业)PMI$", "cn_pmi_caixin", "cn", "mid",
+     "中国{mm}月财新PMI", "财新（RatingDog）PMI，中小企业口径"),
+    (r"^中国\d+月CPI", "cpi_cn", "cn", "mid",
+     "中国{mm}月CPI", "国家统计局发布，同比/环比"),
+    (r"^中国\d+月PPI年率", "cn_ppi", "cn", "mid",
+     "中国{mm}月PPI", "工业品价格，上游利润与通胀链条"),
+    (r"^中国\d+月M2货币供应年率", "cn_m2", "cn", "mid",
+     "中国{mm}月M2货币供应", "央行金融数据，宽松/收紧的先行读数"),
+    (r"^中国\d+月社会融资规模", "cn_tsf", "cn", "mid",
+     "中国{mm}月社会融资规模", "实体融资需求，与信贷数据同日发布"),
+    (r"^中国\d+月新增人民币贷款", "cn_loan", "cn", "mid",
+     "中国{mm}月新增人民币贷款", "信贷投放力度"),
+    (r"^中国\d+月社会消费品零售总额年率\(%\)$", "cn_retail", "cn", "mid",
+     "中国{mm}月社会消费品零售总额", "消费复苏强度，白酒/家电/汽车敏感"),
+    (r"^中国\d+月规模以上工业增加值年率-单月", "cn_iva", "cn", "mid",
+     "中国{mm}月规模以上工业增加值", "工业生产景气，顺周期/资源股敏感"),
+    (r"^中国\d+月城镇固定资产投资年率-年初至今", "cn_fai", "cn", "mid",
+     "中国{mm}月城镇固定资产投资", "基建/地产投资强度"),
+    (r"^中国\d+月城镇调查失业率", "cn_unemp", "cn", "mid",
+     "中国{mm}月城镇调查失业率", "就业读数，影响政策定调"),
+    (r"^中国\d+月(出口|进口)年率-美元计价", "cn_trade", "cn", "mid",
+     "中国{mm}月进出口", "外需读数，关税与汇率敏感"),
+    (r"^中国\d+月规模以上工业企业利润年率-单月", "cn_profit", "cn", "mid",
+     "中国{mm}月工业企业利润", "盈利周期读数"),
+    (r"^中国\d+月外汇储备", "cn_fx", "cn", "low",
+     "中国{mm}月外汇储备", "资本流动与汇率压力"),
+    # ---------------- 美国 ----------------
+    (r"^美国\d+月(核心)?CPI", "cpi_us", "us", "high",
+     "美国{mm}月CPI", "劳工统计局发布，直接决定降息路径与全球风险偏好"),
+    (r"^美国\d+月(核心)?PCE物价指数年率", "us_pce", "us", "high",
+     "美国{mm}月PCE物价指数", "美联储最看重的通胀指标"),
+    (r"^美国\d+月零售销售(年率|月率)\(%\)$", "us_retail", "us", "high",
+     "美国{mm}月零售销售", "消费韧性强弱"),
+    (r"^美国\d+月(季调后)?非农就业人口", "us_nfp_data", "us", "high",
+     "美国{mm}月非农就业", "就业读数，非农夜美股与次日 A 股情绪"),
+    (r"^美国\d+月失业率\(%\)$", "us_unemp", "us", "mid",
+     "美国{mm}月失业率", "与非农同日发布"),
+    (r"^美国\d+月ISM(制造业|非制造业)PMI", "us_ism", "us", "high",
+     "美国{mm}月ISM PMI", "美国景气度，影响全球风险偏好"),
+    (r"^美国\d+月ADP就业人数", "us_adp", "us", "mid",
+     "美国{mm}月ADP就业", "非农前瞻"),
+    (r"^美国\d+月耐用品订单", "us_dgo", "us", "mid",
+     "美国{mm}月耐用品订单", "制造业投资强度"),
+    (r"^美国\d+月PPI年率\(%\)$", "us_ppi", "us", "mid",
+     "美国{mm}月PPI", "通胀链条上游"),
+    (r"^美国(\d+月|第[一二三四]季度)GDP", "us_gdp", "us", "high",
+     "美国{period}GDP", "美国增长读数"),
+    # ---------------- 欧元区 / 日本（只收对全球流动性有传导的两个） ----------------
+    (r"^欧元区\d+月(调和)?CPI年率", "eu_cpi", "eu", "mid",
+     "欧元区{mm}月CPI", "欧央行路径对全球流动性有外溢"),
+    (r"^日本\d+月(全国)?(核心)?CPI年率", "jp_cpi", "jp", "low",
+     "日本{mm}月CPI", "日元套息交易的关键变量"),
+]
+
+# 百度日历的「地区」列 → 内部键（必须显式映射：早期 bug 是直接拿中文地区
+# 当 bucket 键，而元信息表键是 cn/us，必然 KeyError）
+_REGION_KEY = {"中国": "cn", "美国": "us", "欧元区": "eu", "日本": "jp", "英国": "uk"}
 
 
 def _clean_cell(v) -> str:
@@ -326,40 +420,68 @@ def _fetch_day(day: date) -> list[dict]:
     return [dict(r) for r in df.to_dict("records")]
 
 
-def _cpi_events_for_day(day: date, rows: list[dict]) -> list[dict]:
-    """从一天的行里汇总中/美 CPI 头条系列 → 事件（每国至多 1 条）。"""
-    bucket: dict[str, dict] = {}
+def _period_label(name: str) -> str:
+    """从事件名里取统计期：'11月' / '第三季度'；取不到给空串。"""
+    m = re.search(r"(\d+)月", name)
+    if m:
+        return m.group(1)
+    m = re.search(r"第([一二三四])季度", name)
+    return "第%s季度" % m.group(1) if m else ""
+
+
+def _series_label(name: str) -> str:
+    """去掉「国家+期次」前缀与 (%) 后缀，留下系列名（合并时列进备注）。"""
+    s = re.sub(r"^[^\d]{2,5}?(\d+月|第[一二三四]季度)", "", name)
+    return s.replace("(%)", "").strip() or name
+
+
+def _major_events_for_day(day: date, rows: list[dict]) -> list[dict]:
+    """按白名单汇总一天里的国内外重大事件（同 code 的分项合并成 1 条）。
+
+    未命中白名单的行直接丢弃 —— 这是刻意的：宁缺毋滥，宁可少记也不要让
+    「上期所每日仓单」「黄金持仓」这类噪音把日历淹掉。
+    """
+    bucket: dict[tuple, dict] = {}
     for r in rows:
         if not isinstance(r, dict):
             continue
-        key = _REGION_KEY.get(_clean_cell(r.get("地区")))
-        if not key:
-            continue
         name = _clean_cell(r.get("事件"))
-        m = (_CN_CPI_RE if key == "cn" else _US_CPI_RE).match(name)
-        if not m:
+        market = _REGION_KEY.get(_clean_cell(r.get("地区")))
+        if not name or not market:
             continue
-        label = f"CPI{m.group(2)}" if key == "cn" else m.group(2)
-        info = bucket.setdefault(key, {"month": m.group(1), "times": set(),
-                                       "series": []})
-        info["series"].append(label)
-        t = _clean_cell(r.get("时间"))
-        if t:
-            info["times"].add(t)
+        if any(k in name for k in _NOISE_KW):
+            continue
+        for rule in MAJOR_EVENT_RULES:
+            rx, code, rmarket, level, title, note = rule
+            if rmarket != market:
+                continue
+            if not re.search(rx, name):
+                continue
+            if code in ("cpi_cn", "cpi_us") and any(k in name for k in _CPI_SUB_KW):
+                continue
+            info = bucket.setdefault((code, _period_label(name)),
+                                     {"times": set(), "series": []})
+            t = _clean_cell(r.get("时间"))
+            if t:
+                info["times"].add(t)
+            info["series"].append(_series_label(name))
+            break
 
     out = []
-    for key, info in bucket.items():
-        meta = _SYNC_META[key]
+    by_code = {r[1]: r for r in MAJOR_EVENT_RULES}
+    for (code, period), info in bucket.items():
+        _, _, market, level, title, note = by_code[code]
         series = list(dict.fromkeys(info["series"]))       # 去重保序
         times = sorted(info["times"])
         out.append({
-            "date": day.isoformat(), "code": meta["code"],
-            "title": meta["title"].format(mm=info["month"]),
+            "date": day.isoformat(), "code": code,
+            "title": title.replace("{mm}", period).replace("{period}", period),
             "time": times[0] if times else "",
-            "market": meta["market"], "level": meta["level"],
-            "note": meta["note"].format(series="、".join(series)),
+            "market": market, "level": level,
+            "note": note.replace("{series}", "、".join(series)),
             "source": "econ_sync",
         })
+    out.sort(key=lambda e: (e["time"], e["code"]))
     return out
 
 
@@ -411,13 +533,15 @@ def sync_due(interval_hours: float) -> bool:
 
 def sync_cpi_events(*, days: int | None = None, delay: float | None = None,
                     fetch_fn=None, today: date | None = None) -> dict:
-    """滚动扫描未来窗口，汇总中/美 CPI 排期写入缓存（拿不到锁就跳过）。
+    """滚动扫描未来窗口，汇总国内外重大数据排期写入缓存（拿不到锁就跳过）。
+
+    函数名沿用 sync_cpi_events（历史名字，调用方不改），实际收的是白名单里的全部宏观数据。
 
     三条防呆都写在这里（每条对应一种「静默把数据弄丢」的场景）：
     - 单日失败不中断整轮，**失败的日期沿用旧缓存**（网络抖一下不该抹掉已知排期）；
     - 全部日期都失败 → 不写缓存、synced_at 不更新，下一轮自动重试；
     - 扫到 0 条而旧缓存非空 → 保留旧数据并标 warn（源头口径变了也不能
-      让 CPI 从日历里静默消失）。
+      让已知排期从日历里静默消失）。
     """
     if not _SYNC_LOCK.acquire(blocking=False):
         return {"ok": False, "busy": True, "error": "已有同步任务在跑"}
@@ -450,7 +574,7 @@ def _sync_impl(*, days: int | None = None, delay: float | None = None,
             print(f"[calendar] CPI 同步 {day} 失败: "
                   f"{type(exc).__name__}: {str(exc)[:120]}", flush=True)
         else:
-            events += _cpi_events_for_day(day, rows or [])
+            events += _major_events_for_day(day, rows or [])
         if delay:
             time.sleep(delay)
 
@@ -547,7 +671,7 @@ def _ipo_events(end_iso: str) -> list[dict]:
 
 
 def _earn_events(end_iso: str) -> list[dict]:
-    """财报排期（持仓 + 所属板块龙头）并进日历视图。失败静默（同 _ipo_events）。"""
+    """财报排期（持仓 + 所属板块龙头 + 常备龙头清单）并进日历视图。失败静默（同 _ipo_events）。"""
     try:
         import earnings_sync
         return [e for e in earnings_sync.load_events() if e["date"] <= end_iso]

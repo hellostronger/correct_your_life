@@ -1,0 +1,42 @@
+# CI 专用配置（2026-12-20 新增）
+#
+# 为什么需要它：部分单测断言的是**配置的结构**（顶层 risk 段、R2/R3 阈值、
+# llm.tiers 三档、mp_retrieval.embed_base_url），而生产的 config.yaml 不入 git
+# （里面有真实 key / DB 口令）。CI 没有 config.yaml 就会在这一步红 ——
+# 那是「环境缺文件」，不是「代码坏了」。
+#
+# 这里只放**结构占位**：不含任何真实凭据，不指向任何真实网关。
+# CI 里由 .github/workflows/docker-publish.yml 复制成 config.yaml 使用。
+
+llm:
+  # 占位：测试只断言 base_url/api_key **非空**与模型档位，不发真实请求
+  # （chat_transfer_test.py 用 mock 拦掉 requests.post）。
+  api_key: 'placeholder'
+  base_url: 'https://api.minimax.cn/anthropic'
+  model: 'MiniMax-M3.1-Flash'
+  tiers:
+    fast: 'MiniMax-M3.1-Flash'
+    standard: 'MiniMax-M3.1-Flash'
+    deep: 'MiniMax-M3.1-Flash'
+
+mp_retrieval:
+  embed_base_url: 'http://127.0.0.1:3000'
+  embed_api_key: 'placeholder'
+
+risk:
+  enabled: true
+  max_position_pct: 15
+  max_theme_pct: 30
+  themes:
+    ai: ""
+  no_add_dd_pct: 15
+  crash_day_pct: -5
+  stale_review_days: 30
+  max_trades_per_month: 8
+  min_keep_pct: 20
+  arbitration:
+    enabled: true
+    allow_override: true
+    cache_seconds: 7200
+    max_hits_per_call: 20
+    task: ""

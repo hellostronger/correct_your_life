@@ -33,6 +33,11 @@ jobs:
         run: |
           cd stock-advisor
           python -m pip install --quiet --disable-pip-version-check -r requirements.prod.txt
+          # 生产的 config.yaml 不入 git（里面有真实 key / DB 口令），但部分单测
+          # 断言配置的**结构**（顶层 risk 段与 R2/R3 阈值、llm.tiers 三档、
+          # mp_retrieval.embed_base_url）—— 缺文件会红。这里用无凭据的
+          # config.ci.yaml（只有结构占位，不指向任何真实网关）。
+          cp config.ci.yaml config.yaml
           python run_tests.py
 
       - name: 设置 Buildx
@@ -76,8 +81,12 @@ jobs:
       - name: 部署（拉 ghcr 镜像 -> 换容器 -> 健康检查 -> 失败回滚）
         env:
           IMAGE: ghcr.io/${{ github.repository_owner }}/stock-advisor:${{ github.sha }}
+          # ghcr 包是**私有**的（匿名 tags/list 返回 401）⇒ 101 必须带 token 登录。
+          # token 走环境变量，不内联进命令行（避免出现在 runner 的命令回显里）。
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s' "${{ secrets.GITHUB_TOKEN }}" > /tmp/.ghtoken
+          printf '%s' "$GHCR_TOKEN" > /tmp/.ghtoken
           scp -i ~/.ssh/id_ed25519 /tmp/.ghtoken stock-advisor/scripts/deploy_101.sh root@101.43.25.101:/tmp/
           rm -f /tmp/.ghtoken
-          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "bash /tmp/deploy_101.sh '$IMAGE'"
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "GHCR_USER='$GHCR_USER' bash /tmp/deploy_101.sh '$IMAGE'"

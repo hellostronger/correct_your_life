@@ -4,6 +4,71 @@
 
 ---
 
+
+### 🏗️ GitHub Actions 流水线构建生产镜像（2026-12-20，用户「你可以改造github，增加流水线构建镜像」）
+
+**背景**：101 的发版方式是「服务器上本地构建 overlay 镜像」—— 镜像链已到 **125 层**（Docker 硬上限），
+服务器磁盘常年 98%、每次发版先 prune 磁盘再 build，且**没有统一出口**：推代码靠人肉回忆
+「这文件改过没有、对应测试跑了吗」。2026-12-16 建的 run_tests.py 闸门只挂在 **pre-push 钩子**上，
+而本机 git push 根本不通（github.com 的 git 端口被墙）⇒ **闸门在真正的推送路径上从没跑过**。
+
+**做法**：把「构建镜像」搬进 GitHub Actions，镜像进 ghcr，101 只负责 pull + 换容器。
+
+| 文件 | 作用 |
+|---|---|
+| .github/workflows/docker-publish.yml | push main → **单测闸门** → buildx 构建 → 推 ghcr（tag = commit sha + latest，带 org.opencontainers.image.source 标签自动关联仓库，gha cache）。**deploy job 仅手动 workflow_dispatch 且勾选 deploy 才跑** |
+| stock-advisor/Dockerfile.prod | 从源码自建（python:3.12.14 + curl + 主应用 78 包 + nanobot 独立 venv 128 包 + nanobot 本体从 submodule 源码装），env/cmd/healthcheck 与现网一致 |
+| stock-advisor/requirements.prod.txt / requirements.nanobot.txt | 逐条从 101 生产容器 pip freeze 导出 |
+| stock-advisor/scripts/deploy_101.sh | 101 部署脚本：**磁盘预检 → 清旧备份容器 → 拉镜像 → 停旧容器改名保留 → 起新容器 → 健康检查 → 冒烟打新旧端点 → 失败自动回滚** |
+| stock-advisor/config.ci.yaml | **CI 专用无凭据配置**：生产的 config.yaml 不入 git，但部分单测断言配置的**结构**（顶层 risk 段与 R2/R3 阈值、llm.tiers 三档、mp_retrieval.embed_base_url）—— 缺文件会红。CI 里 cp config.ci.yaml config.yaml，里面只有占位、不含任何真实 key |
+
+#### 🔴 流水线第一次跑就抓出 7 项失败 —— 仓库自己本来就不自洽
+
+CI 首次运行 **PASS 48 / FAIL 7 / SKIP 5**。逐条查证后，**没有一条是「CI 环境缺东西」**：
+
+| 失败 | 真因 | 处置 |
+|---|---|---|
+| mcp/trading_mcp_test.py | 远端测试文件仍是 12-18 版（期望 28 工具），而 MCP 已是 31 个 | 推本地版（31 工具） |
+| t_trading_test.py | 远端测试文件缺 EARLY_ACTIONS 分组断言，而引擎的 ACT_ACTIONS 已含它 | 推本地版 |
+| mp_retrieval_conf_test.py / risk_rules_test.py | CI 缺 config.yaml（配置不入 git） | 加 config.ci.yaml |
+| chat_transfer_test.py | 同上（无 llm 配置 → 视觉调用被跳过 → 断言拿不到 body） | 同上 |
+| intraday_assets_test.py | W4 断言靠「app.py 里往后 4000 字符」找 kline_candle —— **文件一变长就 rotting** | 改成按函数边界切源码 |
+| _t_log_test.py | 断言「表+2 索引」，但 12-17 引擎加了第三个索引 idx_tadv_created（否则 22.7 万行全表排序） | **引擎是对的，断言过期** → 改断言 |
+
+**真正的大鱼在 t_trading.py**（真金白银路径，必须查清再动）：
+
+- 远端 main 的 t_trading.py 是个**半合并的坏文件** —— 仲裁块是**死代码**：
+  _pending_gate_hits 从来不被设置，且 RA./RR. **没有 import**（12-18 那次重构把 12-13 的
+  agent 仲裁流换成了「直接 apply」，却没把仲裁块删干净）。
+  ⇒ 仓库里的 agent 仲裁**从来没有真正跑过**；而 risk_rules_test.py（12-13 起没动过）
+  恰恰要求它必须在。
+- 同时 _recent_run_ids 用 r[0] 取 run_id，而同文件的 _r() 注释明写
+  「生产调用方可能传 RealDictCursor，按 tuple 下标取会 KeyError」—— **这一处漏改了**。
+
+**合并结果**（远端的性能/口径修复 + 本地的仲裁流）：
+
+| 改动 | 内容 |
+|---|---|
+| 保留远端 | 先圈 run_id 再取行（12-17，1 天 1.26 万行 → 接口不再挂死 9 分钟）、idx_tadv_created 索引、_risk_weight_map（**汇率拿不到就整个不判集中度**，宁可 R1 失效也不给错占比） |
+| 恢复本地 | 模块级 import risk_rules as RR / import risk_arbitrator as RA；闸门改**两段式**：_risk_gates_judge（只判定，在 items.append 之前）→ 整轮 agent 仲裁 → _apply_risk_gates(..., hits=_kept)（只落**被维持的**命中） |
+| 补口径 | 仲裁用**调用方传进来的** risk 配置段（本地版用 c.get("risk") ⇒ 拿不到用户自己的阈值，实际用的是模块默认值）；保留「risk is None ⇒ 完全不判」（模拟盘/回测路径不受影响）；执行单跟闸门同步（拦了却还显示一张可卖的单 = 闸门等于没开） |
+| 修 bug | _recent_run_ids 改用 _r(r, 0, "run_id")（dict 游标不再 KeyError） |
+
+**验证**：本地闸门 **PASS 57 / FAIL 0 / SKIP 5**（62 个测试文件）；CI 闸门 PASS 54 → 逐项修到 **PASS 60 / FAIL 0 / SKIP 5**。
+
+#### 三条纪律（这一轮踩出来的）
+
+1. **闸门必须在真正的推送路径上**。挂在 pre-push 钩子上而推送走别的通道 ⇒ 闸门形同虚设。
+   这次是 CI 第一次真正跑起来，7 项失败里有 3 项是「仓库里本来就有的不自洽」。
+2. **仓库 ≠ 生产 ≠ 本地工作区，三方各自都有独有内容**。本轮远端 main 的 t_trading.py 与生产的、
+   与本地 HEAD 的**都不相同**；合并要以**仓库自己的测试文件为准**（它们定义了哪个版本才是「设计」）。
+   ⚠️ 反过来：推**依赖还没进仓库的文件的测试**同样会让 CI 红 ——
+   t_early_test / intraday_range_test 断言 config.example.yaml 的 early 段与 static/index.html
+   的日内区间前端，而这两处改动**只在本地未提交**（另一会话的 WIP）⇒ 这两个测试只能留在本地。
+3. **101 拉镜像前必须先腾磁盘**：镜像 ~2.1GB，磁盘常年只剩 ~1G，直接 pull 必失败。
+   部署脚本已内置：清旧备份容器 → docker image prune -a -f → docker builder prune -af →
+   **不足 4GB 直接中止（现网未动）**。
+
 ### 🔧 微信机器人「压根没产出建议」是假的：日志接口挂死 + 机器人据此编结论（2026-12-17，用户「看看这个服务为什么会这样」「微信机器人调用有问题」）
 
 **现象**：用户在微信问「智谱为什么不 t」，机器人回「不是引擎判智谱不做T，是**压根没产出建议**」

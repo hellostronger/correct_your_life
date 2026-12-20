@@ -314,10 +314,11 @@ ok(out9["codes"] == [] and out9["latest"] is None and not out9.get("error"),
 # ================= 5) DDL =================
 print("=== 5) DDL：幂等建表 ===")
 ok("CREATE TABLE IF NOT EXISTS sa_t_advisory_log" in TT.DDL, "表 IF NOT EXISTS")
-ok(TT.DDL.count("CREATE INDEX IF NOT EXISTS") == 2, "两个索引均幂等")
+ok(TT.DDL.count("CREATE INDEX IF NOT EXISTS") == 3,
+   "三个索引均幂等（code+time / run_id / created_at）")
 ok("JSONB" in TT.DDL and "BIGSERIAL PRIMARY KEY" in TT.DDL, "detail JSONB + 主键")
 stmts = [s for s in TT.DDL.split(";") if "CREATE" in s.upper()]
-ok(len(stmts) == 3, f"3 条 CREATE（表+2 索引），got {len(stmts)}")
+ok(len(stmts) == 4, f"4 条 CREATE（表+3 索引），got {len(stmts)}")
 
 # ================= 6) 静态接线 =================
 print("=== 6) 静态接线 ===")
