@@ -9,6 +9,8 @@
 # - 只加不改：容器只换 image，挂载/端口/env 与现网完全一致
 # - 旧容器改名保留（不删），出问题一条命令回滚
 # - 健康检查不过就自动回滚，不留半死不活的服务
+# - **拉镜像之前必须先腾磁盘**：101 常年只剩 ~1G，而镜像 ~2.1GB，
+#   直接 pull 必然 "no space left on device"。
 set -euo pipefail
 
 IMG="${1:?用法: deploy_101.sh <镜像引用>}"
@@ -17,6 +19,25 @@ NAME=stock-advisor
 BAK="stock-advisor-bak-$(date +%m%d-%H%M)"
 
 echo "=== 目标镜像: $IMG ==="
+
+# ---- 磁盘预检 + 清理 ----
+# 旧备份容器（stock-advisor-bak-*）的唯一用途是回滚；每次部署都会新建一个，
+# 老的留着只会把磁盘吃光（旧镜像 2.1GB/个，101 只剩 ~1G）。
+echo "=== 清理旧备份容器（本次部署会新建一个）==="
+for c in $(docker ps -a --filter "name=^@{NAME}-bak-" --format "{{.Names}}" 2>/dev/null); do
+  echo "  移除: $c"
+  docker rm -f "$c" >/dev/null 2>&1 || true
+done
+docker image prune -a -f >/dev/null 2>&1 || true
+docker builder prune -af >/dev/null 2>&1 || true
+echo "  清理后磁盘："
+df -h / | tail -1
+
+AVAIL_GB=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+if [ "${AVAIL_GB:-0}" -lt 4 ]; then
+  echo "!!! 磁盘不足 4GB（当前 ${AVAIL_GB}GB），拉不动 ~2.1GB 的镜像；中止（现网未动）"
+  exit 1
+fi
 
 # ---- 登录 ghcr（token 由 CI 传入，用完即删）----
 if [ -f "$TOKEN_FILE" ]; then
@@ -29,6 +50,7 @@ fi
 
 echo "=== 拉取镜像 ==="
 docker pull "$IMG"
+docker logout ghcr.io >/dev/null 2>&1 || true
 
 echo "=== 磁盘 ==="
 df -h / | tail -1
