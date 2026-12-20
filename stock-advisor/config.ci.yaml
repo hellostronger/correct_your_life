@@ -11,7 +11,7 @@
 llm:
   # 占位：测试只断言 base_url/api_key **非空**与模型档位，不发真实请求
   # （chat_transfer_test.py 用 mock 拦掉 requests.post）。
-  api_key: 'ci-placeholder-not-a-real-key'
+  api_key: 'placeholder'
   base_url: 'https://api.minimax.cn/anthropic'
   model: 'MiniMax-M3.1-Flash'
   tiers:
@@ -21,7 +21,7 @@ llm:
 
 mp_retrieval:
   embed_base_url: 'http://127.0.0.1:3000'
-  embed_api_key: 'ci-placeholder-not-a-real-key'
+  embed_api_key: 'placeholder'
 
 risk:
   enabled: true
