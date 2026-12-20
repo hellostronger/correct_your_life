@@ -1,0 +1,83 @@
+name: build-and-deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 构建成功后是否部署到 101 生产
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: stock-advisor-image
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 构建镜像并推送到 ghcr
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码（含 nanobot submodule）
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 1
+
+      - name: 单测闸门（与 pre-push 同一套）
+        run: |
+          cd stock-advisor
+          python -m pip install --quiet --disable-pip-version-check -r requirements.prod.txt
+          python run_tests.py
+
+      - name: 设置 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 ghcr
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 构建并推送镜像
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: stock-advisor/Dockerfile.prod
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/stock-advisor:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/stock-advisor:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: 部署到 101 生产
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: 准备 SSH
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 101.43.25.101 >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: 部署（拉 ghcr 镜像 -> 换容器 -> 健康检查 -> 失败回滚）
+        env:
+          IMAGE: ghcr.io/${{ github.repository_owner }}/stock-advisor:${{ github.sha }}
+        run: |
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" > /tmp/.ghtoken
+          scp -i ~/.ssh/id_ed25519 /tmp/.ghtoken stock-advisor/scripts/deploy_101.sh root@101.43.25.101:/tmp/
+          rm -f /tmp/.ghtoken
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "bash /tmp/deploy_101.sh '$IMAGE'"

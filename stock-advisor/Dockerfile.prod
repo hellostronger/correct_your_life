@@ -1,0 +1,61 @@
+# 生产镜像（stock-advisor 主应用 + nanobot agent）
+#
+# 为什么单独写这个文件：101 上的生产镜像是从 1.0.50 起步**逐文件叠层**出来的，
+# 已经 124 层（Docker 硬上限 125），再加一层就 build 失败；而且镜像只存在服务器上，
+# 每次发版都要上传 payload + 在服务器上构建 —— 这正是 12-18 事故的土壤。
+#
+# 这个文件让镜像**从源码自建**（CI 里构建，服务器只 pull），不再依赖叠层链。
+# 运行口径与生产 1.0.57-demands 一致：同一基础镜像、同一依赖版本、同一启动命令。
+#
+# 本地构建：
+#   docker build -f stock-advisor/Dockerfile.prod -t stock-advisor:local .
+# CI：见 .github/workflows/docker-publish.yml
+
+FROM python:3.12.14
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    TZ=Asia/Shanghai \
+    LANG=C.UTF-8 \
+    NO_PROXY="*" \
+    no_proxy="*"
+
+# curl 供容器 healthcheck 用
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---- nanobot 独立 venv（/opt/nanobot-venv）----
+# 为什么要单独一个 venv：nanobot 是 agent 本体（跑 8900 端口），它的依赖版本和
+# 主应用**冲突**（anthropic 0.125 vs 2.16、pydantic 2.13 等）。装一起必然打架，
+# 所以生产一直是两个 venv，这里照抄。
+RUN python3 -m venv /opt/nanobot-venv
+COPY stock-advisor/requirements.nanobot.txt /tmp/requirements.nanobot.txt
+RUN /opt/nanobot-venv/bin/pip install --no-cache-dir -r /tmp/requirements.nanobot.txt
+# nanobot 本体来自 submodule（hellostong/nanobot），按生产口径从源码目录装
+COPY nanobot/ /opt/nanobot/
+RUN /opt/nanobot-venv/bin/pip install --no-cache-dir /opt/nanobot \
+ && rm -rf /opt/nanobot/.git
+
+# ---- 主应用依赖（78 个包，版本与生产逐个对齐）----
+COPY stock-advisor/requirements.prod.txt /tmp/requirements.prod.txt
+RUN pip install --no-cache-dir -r /tmp/requirements.prod.txt
+
+# ---- 主应用代码 ----
+COPY stock-advisor/ /opt/stock-advisor/
+WORKDIR /opt/stock-advisor
+
+# PYTHONPATH=/app 与生产一致（生产里 /app 放的是 data_service，主应用不 import 它，
+# 但保持一致免得哪天依赖到相对导入）
+ENV PYTHONPATH=/app \
+    HOME=/home/svc \
+    NANOBOT_SKIP_WEBUI_BUILD=1
+
+EXPOSE 8686 8900
+
+HEALTHCHECK --interval=60s --timeout=15s --start-period=40s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8686/ || exit 1
+
+# 与生产完全相同的启动方式：主应用 + nanobot 两个进程，uvicorn 退出就整体退出
+CMD ["sh", "-c", "python -m uvicorn app:app --host 0.0.0.0 --port 8686 --log-level info & APP=$!; /opt/nanobot-venv/bin/python -m nanobot serve --port 8900 & NANO=$!; wait $APP; echo app-exited; kill -TERM $NANO 2>/dev/null; exit 1"]
