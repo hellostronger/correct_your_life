@@ -24,7 +24,9 @@
 - **不 import app** —— 数据函数靠 deps 注入（`holdings_fn`）。
 - **回补不由代码硬执行**：满足条件仍由 LLM 结合注入的预案决策，
   本模块只做「监控 + 告警 + 注入」，绝不直接下单。
-- 风控不撤：`check_stop_loss` 对全部持仓照常生效（在 app 侧保证）。
+- 风控不撤，但**锚定股豁免严格止损**：`check_stop_loss` 对其余持仓照常生效；
+  锚定股按 2026-11-09 用户要求不适用严格止损（app.py 传 `anchor_code=`，
+  2026-12-15 补齐参数，之前缺参数导致每轮盘中轮次 TypeError 全崩）。
 - 默认关（`paper.anchor.enabled=false`）：改的是决策口径，由用户在页面开启。
 """
 import json

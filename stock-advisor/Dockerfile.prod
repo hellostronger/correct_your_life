@@ -38,6 +38,13 @@ COPY nanobot/ /opt/nanobot/
 RUN /opt/nanobot-venv/bin/pip install --no-cache-dir /opt/nanobot \
  && rm -rf /opt/nanobot/.git
 
+# ---- agent 的 HOME（与生产口径一致）----
+# 生产镜像里 HOME=/home/svc，nanobot 的配置在 /home/svc/.nanobot/config.json。
+# **配置本身不烤进镜像**（里面有真实 API key，不能进 git / 镜像仓库）：
+# 部署时从宿主挂载进去，见 scripts/deploy_101.sh。
+# 这里只把目录建出来，否则 agent 的 sessions/workspace 无处安放。
+RUN mkdir -p /home/svc/.nanobot
+
 # ---- 主应用依赖（78 个包，版本与生产逐个对齐）----
 COPY stock-advisor/requirements.prod.txt /tmp/requirements.prod.txt
 RUN pip install --no-cache-dir -r /tmp/requirements.prod.txt

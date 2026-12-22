@@ -1523,6 +1523,14 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
 
   <section id="tab-snapshot" class="hide">
     <div class="card">
+      <b style="font-size:13px">💰 累计收益（今年至今）· 躺平 vs 实际</b>
+      <div class="faint" style="font-size:11.5px;margin-top:2px">
+        一眼看到「躺平到现在亏多少、现在是亏多少」。数字与下方「⚖️ 快照对照」里的
+        「今年累计盈亏」同一口径，随上面选中的快照联动。
+      </div>
+      <div id="snap-cumulative" class="muted" style="font-size:12px;margin-top:6px">加载中…</div>
+    </div>
+    <div class="card">
       <div class="row" style="justify-content:space-between;align-items:center">
         <b style="font-size:13px">📸 实盘快照 · 操作胜率</b>
         <span class="row">
@@ -1770,7 +1778,7 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
   <!-- 财经日历 -->
   <section id="tab-calendar" class="hide">
     <div class="card">
-      <b style="font-size:13px">手动添加事件（非农/交割/LPR 本地推算、中/美 CPI 自动同步；这里补充 FOMC 议息等）</b>
+      <b style="font-size:13px">手动添加事件（非农/交割/LPR/四巫/FOMC 都已本地推算或内置；这里补充央行、政要会议等特殊事件）</b>
       <div class="row" style="margin-top:8px">
         <input id="c-date" placeholder="日期" style="width:130px"
                onfocus="this.type='date'" onblur="if(!this.value)this.type='text'">
@@ -1781,13 +1789,13 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       </div>
       <div class="muted" style="margin-top:6px">
         规则事件本地推算：每月第 1 个周五<b>非农</b>、第 3 个周五<b>股指期货交割</b>（季月升级<b>四巫日</b>=富时罗素/标普季调生效）、
-        第 4 个周五 ETF 期权到期、每月 20 日 <b>LPR</b>；
+        第 4 个周五 ETF 期权到期、每月 20 日 <b>LPR</b>、<b>FOMC 议息</b>内置 2026/2027 全年日程（记美东会议第二天，北京次日凌晨公布）；
         年度政治事件：<b>美国中期选举</b>（偶数年 11 月第一个周一之后的周二）、
         <b>全国两会开幕</b>（从《政府工作报告》抽取，闭幕日不固定）。
-        <b>中/美 CPI 公布时间</b>从百度经济日历自动同步（默认每日一轮、滚动窗口 60 天，
+        <b>国内外重大数据公布时间</b>（中国/美国/欧元区/日本，约 30 类：GDP、CPI、PPI、PMI、非农、社融、M2、社零、固投、工业增加值、进出口、工业企业利润等）从百度经济日历<b>按白名单</b>自动同步（默认每日一轮、滚动窗口 60 天，
         可在「设置」里调；远月排期源头可能还没收录，出现即自动补上）。
         交易日早 8 点起盘前自动推微信：今明两日事件一条，
-        ⚡重要事件（非农/四巫/中期选举/两会/美国 CPI）另提前 3 天预告一次。
+        ⚡重要事件（非农/四巫/中期选举/两会/FOMC/中·美 CPI 等 high 级）另提前 3 天预告一次。
       </div>
     </div>
 
@@ -1833,10 +1841,10 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
 
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
-        <b style="font-size:13px">未来 3 个月（含新股排期、CPI 与财报同步）</b>
+        <b style="font-size:13px">未来 3 个月（含新股排期、国内外宏观数据与财报同步）</b>
         <div class="row">
           <button class="btn ghost" id="cal-sync-btn" onclick="syncEcon()"
-                  title="立即同步：中/美 CPI 公布时间 + 持仓及所属板块 A股/美股龙头财报排期（后台跑：CPI 约半分钟，财报几分钟）">同步日历</button>
+                  title="立即同步：国内外重大数据公布时间 + 持仓及所属板块龙头、常备龙头（英伟达/甲骨文/美光等）财报排期（后台跑：宏观数据约 1 分钟，财报几分钟）">同步日历</button>
           <button class="btn ghost" onclick="calendarCheck()" title="按当前日期跑一次盘前提醒逻辑">模拟提醒</button>
           <button class="btn ghost" onclick="loadCalendar()">刷新</button>
         </div>
@@ -7274,6 +7282,7 @@ async function loadSnapshotReport(date) {
     const sel = $('snap-pick');
     if (sel) sel.value = date;                  // 列表里点「查看」也要同步下拉框
     renderSnapshotReport(rep);
+    renderSnapshotCumulative(rep.ytd, rep.account, rep.snapshot);
   } catch (e) {
     box.innerHTML = `<span style="color:var(--up)">加载失败：${esc(e.message || e)}</span>`;
     if (date !== _SNAP.latest && _SNAP.latest) await loadSnapshotReport(_SNAP.latest);
@@ -10960,6 +10969,7 @@ async function loadHoldings() {
         ${advCell}
         <td class="muted">${i.trade_count}</td>
         <td style="white-space:nowrap">
+          <button class="link-btn" onclick="event.stopPropagation();chipOpen('${i.code}')" title="筹码分布与区间抛压：上方套牢盘、获利比例、某价位区间压着多少">筹码</button>
           <button class="link-btn" onclick="event.stopPropagation();openCostCalc('${i.code}')" title="按拟买价试算加仓后的摊薄成本">试算</button>
           <button class="del" onclick="event.stopPropagation();clearTrades('${i.code}',${i.trade_count})" title="清账：删除该股全部流水">×</button></td>
       </tr>`;
@@ -12065,10 +12075,10 @@ async function loadCalendar() {
     const ts16 = v => fmtTs(v);
     const parts = [];
     parts.push(sy.last_synced_at
-      ? `CPI 自动同步：${ts16(sy.last_synced_at)} · 排期 ${sy.event_count} 条`
+      ? `宏观数据自动同步：${ts16(sy.last_synced_at)} · 排期 ${sy.event_count} 条`
         + (sy.running ? ' · 同步进行中…' : '')
         + (sy.warn ? ` · ⚠️ ${esc(sy.warn)}` : '')
-      : 'CPI 尚未同步过（点「同步日历」立即拉取）');
+      : '宏观数据尚未同步过（点「同步日历」立即拉取）');
     const mp = es.mapping || {};
     parts.push(es.last_synced_at
       ? `财报自动同步：${ts16(es.last_synced_at)} · 事件 ${es.event_count} 条`
@@ -12290,8 +12300,8 @@ async function syncEcon() {
     btn.disabled = true;
     const r = await api('/api/calendar/sync', { method: 'POST' });
     const st = [];
-    if (r.cpi && r.cpi.started) st.push('CPI');
-    else if (r.cpi && r.cpi.busy) st.push('CPI（已在跑）');
+    if (r.cpi && r.cpi.started) st.push('宏观数据');
+    else if (r.cpi && r.cpi.busy) st.push('宏观数据（已在跑）');
     const er = r.earnings || {};
     if (er.started) st.push('财报');
     else if (er.busy) st.push('财报（已在跑）');
@@ -16534,6 +16544,368 @@ $('page-date').textContent = '页面打开于 ' + new Date().toLocaleString('zh-
 setInterval(() => { if (!$('tab-market').classList.contains('hide')) loadWatch(); }, 30000);
 setInterval(loadUnreadBadge, 60000);
 setInterval(loadXhsUnreadBadge, 60000);
+
+// ============ 筹码分布 / 区间抛压（2026-12-18）============
+// 用户真正要的是「某个价位区间压着多少」——所以这里给四样东西：
+//   1) 整体读数：获利比例 / 平均成本 / 90%-70% 成本区间 / 集中度
+//   2) 横条分布图：现价上下分色（下方获利盘、上方套牢盘），密集区高亮
+//   3) 任意价位区间的抛压查询：占比 + 均价 + 套牢股数 + 套牢市值
+//   4) 上方抛压阶梯：涨到 +1/3/5/10/20% 各会遇到多少卖盘
+// 数据源 /api/chip-distribution（三角分布 + 换手率衰减，自算口径）。
+let _chipData = null;
+let _chipHit = [];
+
+function chipShares(v) {
+  const n = Number(v);
+  if (v == null || !isFinite(n)) return '—';
+  if (Math.abs(n) >= 1e8) return (n / 1e8).toFixed(2) + ' 亿股';
+  if (Math.abs(n) >= 1e4) return (n / 1e4).toFixed(1) + ' 万股';
+  return fmt(n) + ' 股';
+}
+function chipMoney(v) {
+  const n = Number(v);
+  if (v == null || !isFinite(n)) return '—';
+  if (Math.abs(n) >= 1e8) return (n / 1e8).toFixed(2) + ' 亿';
+  if (Math.abs(n) >= 1e4) return (n / 1e4).toFixed(1) + ' 万';
+  return fmt(n);
+}
+function chipNum(v, d) {
+  return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d == null ? 2 : d) : '—';
+}
+function chipErrText(e) {
+  let m = (e && e.detail) || (e && e.message) || String(e);
+  if (typeof m !== 'string') { try { m = JSON.stringify(m); } catch (_) { m = String(m); } }
+  return m;
+}
+function chipOpen(code) {
+  $('chip-modal').classList.remove('hide');
+  if (code) $('chip-code').value = code;
+  chipReload();
+}
+function chipClose() { $('chip-modal').classList.add('hide'); }
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Escape') {
+    const el = $('chip-modal');
+    if (el && !el.classList.contains('hide')) chipClose();
+  }
+});
+
+async function chipReload() {
+  const code = ($('chip-code').value || '').trim();
+  if (!code) { $('chip-note').textContent = '请输入股票代码'; return; }
+  const days = $('chip-days').value || '250';
+  $('chip-note').textContent = '计算中…（按日K + 换手率衰减，窗口越大越慢）';
+  $('chip-metrics').innerHTML = '';
+  $('chip-steps').innerHTML = '';
+  $('chip-pressure-out').textContent = '';
+  $('chip-legend').innerHTML = '';
+  try {
+    const d = await api('/api/chip-distribution?code=' + encodeURIComponent(code) + '&days=' + days);
+    _chipData = d;
+    chipRender(d);
+    $('chip-note').textContent = (d.name ? d.name + ' ' : '') + d.code
+      + ' · ' + d.data.bars + ' 根日K（' + d.data.from + ' ~ ' + d.data.to + '）'
+      + ' · 网格步长 ' + d.data.grid_step;
+  } catch (e) {
+    _chipData = null;
+    _chipHit = [];
+    $('chip-note').textContent = '计算失败：' + chipErrText(e);
+  }
+}
+
+function chipRender(d) {
+  const m = [];
+  const box = (label, value, tip) => m.push(
+    '<div class="field" style="min-width:118px"><label>' + esc(label) + '</label>'
+    + '<div style="font-size:15px">' + value + '</div>'
+    + (tip ? '<div class="cc-hint">' + esc(tip) + '</div>' : '') + '</div>');
+  const ov = d.overhead || {}, bl = d.below || {};
+  box('现价', fmtPx(d.price), '实时行情，取不到则用最后一根收盘');
+  box('获利比例', chipNum(d.profit_ratio, 2) + '%', '现价以下筹码占比');
+  box('平均成本', fmtPx(d.avg_cost), '全部筹码加权平均成本');
+  box('90% 成本区间', (d.cost_90 || []).map(x => fmtPx(x)).join(' ~ '), '90% 筹码所在价位带');
+  box('70% 成本区间', (d.cost_70 || []).map(x => fmtPx(x)).join(' ~ '), '');
+  box('集中度(90%)', chipNum(d.concentration_90, 4), '越小=筹码越集中');
+  box('流通盘（推算）', chipShares(d.free_float), '成交量/换手率反推');
+  box('上方套牢盘', chipNum(ov.pct, 2) + '% · ' + chipShares(ov.shares), '现价上方筹码（解套卖压）');
+  box('下方获利盘', chipNum(bl.pct, 2) + '% · ' + chipShares(bl.shares), '现价下方筹码（了结压力）');
+  $('chip-metrics').innerHTML = m.join('');
+
+  chipDraw(d);
+  chipRenderSteps(d);
+
+  const cav = (d.caveats || []).concat(d.warnings || []);
+  $('chip-caveats').innerHTML = '口径：' + esc(d.method || '')
+    + (cav.length ? '<br>' + cav.map(x => '· ' + esc(x)).join('<br>') : '')
+    + (d.disclaimer ? '<br>· ' + esc(d.disclaimer) : '')
+    + (d.free_float_note ? '<br>· ' + esc(d.free_float_note) : '');
+}
+
+function chipDraw(d) {
+  const cv = $('chip-cv');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.max(320, cv.clientWidth || (cv.parentElement && cv.parentElement.clientWidth) || 860);
+  const H = 340;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(H * dpr);
+  cv.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const pts = d.grid || [];
+  if (!pts.length) return;
+  const css = getComputedStyle(document.documentElement);
+  const gridC = css.getPropertyValue('--border').trim() || '#e3e7ee';
+  const textC = css.getPropertyValue('--text-3').trim() || '#8b95a7';
+  const upC = css.getPropertyValue('--up').trim() || '#e03131';
+  const dnC = css.getPropertyValue('--down').trim() || '#2f9e44';
+  const acC = css.getPropertyValue('--accent').trim() || '#3b82f6';
+
+  // 价格分箱：把网格压成固定档数，每档取该档内最大占比（视觉=密集程度）
+  const N = 42;
+  const lo = pts[0].price, hi = pts[pts.length - 1].price;
+  const span = (hi - lo) || 1;
+  const bins = [];
+  for (let i = 0; i < N; i++) {
+    const b0 = lo + span * i / N, b1 = lo + span * (i + 1) / N;
+    let best = null, cumHi = 0;
+    for (const g of pts) {
+      if (g.price < b0 || g.price >= b1) continue;
+      if (!best || g.pct > best.pct) best = g;
+      if (g.cum > cumHi) cumHi = g.cum;
+    }
+    bins.push({ rep: b1, price: best ? best.price : (b0 + b1) / 2,
+                pct: best ? best.pct : 0, cum: cumHi });
+  }
+  const maxPct = Math.max.apply(null, bins.map(b => b.pct)) || 1;
+  const padL = 58, padR = 112, padT = 10, padB = 22;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const X = v => padL + (v / maxPct) * iw;
+  const Y = p => padT + ih - ((p - lo) / span) * ih;
+
+  ctx.strokeStyle = gridC; ctx.fillStyle = textC; ctx.lineWidth = 1;
+  ctx.font = '10px system-ui, sans-serif';
+  for (let i = 0; i <= 4; i++) {
+    const x = padL + iw * i / 4;
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ih); ctx.stroke();
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillText((maxPct * i / 4).toFixed(1) + '%', x, padT + ih + 5);
+  }
+
+  const bands = d.bands || [];
+  const inBand = p => bands.some(b => p >= b.low && p <= b.high);
+  const bh = Math.max(2, ih / bins.length - 1.5);
+  _chipHit = [];
+  bins.forEach(b => {
+    if (b.pct <= 0) return;
+    const y = Y(b.rep) - bh / 2;
+    const x1 = X(b.pct);
+    const isUp = d.price != null && b.price > d.price;
+    ctx.fillStyle = inBand(b.price)
+      ? (isUp ? upC : dnC)
+      : (isUp ? 'rgba(224,49,49,.30)' : 'rgba(47,158,68,.30)');
+    ctx.fillRect(padL, y, Math.max(1, x1 - padL), bh);
+    _chipHit.push({ x0: padL, x1: x1, y: y, h: bh, b: b });
+  });
+
+  if (d.price != null && d.price >= lo && d.price <= hi) {
+    const y = Y(d.price);
+    ctx.strokeStyle = acC; ctx.lineWidth = 1.4; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + iw, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = acC; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+    ctx.fillText('现价 ' + fmtPx(d.price), padL + 4, Math.max(padT + 6, y - 7));
+  }
+
+  ctx.fillStyle = textC; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (let i = 0; i <= 5; i++) {
+    const p = hi - span * i / 5;
+    ctx.fillText(fmtPx(p), padL - 6, Y(p));
+  }
+  ctx.textAlign = 'left';
+  bands.slice(0, 3).forEach(b => {
+    const y = Y(b.peak);
+    ctx.fillStyle = (d.price != null && b.peak > d.price) ? upC : dnC;
+    ctx.fillText(b.low.toFixed(2) + '-' + b.high.toFixed(2) + '  ' + b.pct.toFixed(1) + '%',
+                 padL + iw + 6, y);
+  });
+
+  const lg = [];
+  lg.push('<span class="row" style="gap:4px;align-items:center"><i class="lg" style="background:' + dnC + '"></i>获利盘（现价下方）</span>');
+  lg.push('<span class="row" style="gap:4px;align-items:center"><i class="lg" style="background:' + upC + '"></i>套牢盘（现价上方）</span>');
+  lg.push('<span class="row" style="gap:4px;align-items:center"><i class="lg" style="background:' + acC + '"></i>现价</span>');
+  $('chip-legend').innerHTML = lg.join('');
+}
+
+function chipHover(ev) {
+  const cv = $('chip-cv');
+  const tip = $('chip-tip');
+  if (!cv || !tip) return;
+  const r = cv.getBoundingClientRect();
+  const x = ev.clientX - r.left, y = ev.clientY - r.top;
+  let hit = null;
+  for (const h of _chipHit) {
+    if (y >= h.y - 1 && y <= h.y + h.h + 1 && x >= h.x0 - 2 && x <= h.x1 + 2) { hit = h; break; }
+  }
+  if (!hit) { tip.classList.add('hide'); return; }
+  const b = hit.b;
+  const d = _chipData || {};
+  const isUp = d.price != null && b.price > d.price;
+  const rows = [['价位', fmtPx(b.price)],
+                ['该价位筹码', chipNum(b.pct, 2) + '%'],
+                ['累计筹码', chipNum(b.cum, 2) + '%'],
+                ['性质', isUp ? '套牢盘（上方）' : '获利盘（下方）']];
+  tip.innerHTML = rows.map(r2 => '<div>' + esc(r2[0]) + '：' + r2[1] + '</div>').join('');
+  tip.classList.remove('hide');
+  tip.style.left = Math.min(ev.clientX + 12, window.innerWidth - 190) + 'px';
+  tip.style.top = (ev.clientY + 16) + 'px';
+}
+
+function chipRenderSteps(d) {
+  const st = d.pressure_steps || [];
+  if (!st.length) { $('chip-steps').innerHTML = ''; return; }
+  const rows = [];
+  rows.push('<table class="tbl" style="width:100%;font-size:12px"><thead><tr>'
+    + '<th>涨幅</th><th>到价位</th><th>该区间筹码</th><th>区间均价</th>'
+    + '<th>套牢股数</th><th>套牢市值</th></tr></thead><tbody>');
+  st.forEach(s => {
+    rows.push('<tr><td>+' + s.up_pct + '%</td><td>' + fmtPx(s.high) + '</td>'
+      + '<td>' + chipNum(s.pct, 2) + '%</td><td>' + fmtPx(s.avg_price) + '</td>'
+      + '<td>' + chipShares(s.shares) + '</td><td>' + chipMoney(s.amount) + '</td></tr>');
+  });
+  rows.push('</tbody></table>');
+  $('chip-steps').innerHTML = '<b style="font-size:12px">上方抛压阶梯（涨到各价位会遇到多少卖盘）</b>'
+    + rows.join('');
+}
+
+async function chipQueryPressure() {
+  const code = ($('chip-code').value || '').trim();
+  const lo = parseFloat($('chip-low').value);
+  const hi = parseFloat($('chip-high').value);
+  const out = $('chip-pressure-out');
+  if (!code) { out.textContent = '请输入股票代码'; return; }
+  if (!(lo > 0) || !(hi > 0)) { out.textContent = '请填写有效的价位区间（下沿与上沿都要大于 0）'; return; }
+  out.textContent = '查询中…';
+  try {
+    const d = await api('/api/chip-pressure?code=' + encodeURIComponent(code)
+      + '&low=' + lo + '&high=' + hi + '&days=' + ($('chip-days').value || '250'));
+    const parts = ['区间 ' + fmtPx(d.low) + ' ~ ' + fmtPx(d.high) + '：筹码 '
+      + chipNum(d.pct, 2) + '% · 均价 ' + fmtPx(d.avg_price) + ' · '
+      + chipShares(d.shares) + ' · ' + chipMoney(d.amount) + ' 元'
+      + '（' + (d.side_label || '') + '）'];
+    if (d.free_float) parts.push('流通盘推算 ' + chipShares(d.free_float));
+    out.innerHTML = esc(parts.join(' '));
+  } catch (e) {
+    out.textContent = '查询失败：' + chipErrText(e);
+  }
+}
+
+// ---- 累计收益（今年至今）卡片：躺平 vs 实际（2026-12-18 用户要「躺平到现在亏多少、现在亏多少」）----
+// 数据来自 /api/trade-snapshots/report 外层的 ytd（后端已算好），这里只做呈现，不另立口径。
+// 口径要点（必须写清楚，否则会被误读）：
+//   · 「躺平」＝ 快照前的**实际**盈亏 ＋ 快照后保持该快照持仓不动 —— 不是「从第一笔起全程躺平」
+//   · 「实际」＝ 系统口径（浮动＋已实现，自 2026-01-09 开户起，未计费用/汇兑）
+//   · 收益率分母统一取「隐含本金」（按流水推算的累计投入），两条线同分母才好比
+function renderSnapshotCumulative(ytd, account, snap) {
+  const box = $('snap-cumulative');
+  if (!box) return;
+  if (!ytd) {
+    box.innerHTML = '<span class="muted">这份报告没有累计收益数据（后端未返回 ytd）</span>';
+    return;
+  }
+  const comp = ((account || {}).computed) || {};
+  const principalRaw = Number(comp.implied_principal_cny);
+  const principal = Number.isFinite(principalRaw) ? principalRaw : 0;
+  const rate = v => (principal > 0 && v != null
+    ? (Number(v) / principal * 100).toFixed(2) + '%' : '—');
+  const flat = ytd.flat_total, real = ytd.total, gap = ytd.gap_vs_flat;
+  // 差额用「少亏/多亏 + 绝对值」表述：不要带正负号（"少亏 +3,233" 读着别扭）
+  const gapTxt = gap == null ? '—'
+    : (gap >= 0 ? '少亏 ' + _snMoney(gap) : '多亏 ' + _snMoney(Math.abs(gap)));
+  const rows = [
+    ['躺平（该快照持仓不动到现在）', flat, rate(flat)],
+    ['实际操作（现在）', real, rate(real)],
+  ];
+  const cards = rows.map(r => '<div class="jq-metric">'
+    + '<div class="jq-metric-v" style="color:' + _snColor(r[1]) + '">' + _snMoney(r[1], true) + '</div>'
+    + '<div class="jq-metric-k">' + esc(r[0]) + '　<span class="faint">' + r[2] + '</span></div></div>').join('');
+  const detail = [];
+  detail.push('差额：<b style="color:' + _snColor(gap) + '">操作比躺平' + gapTxt + '</b>');
+  if (ytd.before != null && ytd.flat_gain != null) {
+    detail.push('躺平口径 ＝ 快照前实际盈亏 ' + _snMoney(ytd.before, true)
+      + ' ＋ 快照后躺平 ' + _snMoney(ytd.flat_gain, true)
+      + '（<b>不是</b>从第一笔交易起全程躺平）');
+  }
+  detail.push('收益率分母：隐含本金 '
+    + (principal > 0 ? _snMoney(principal) : '（缺失）') + '（按流水推算的累计投入）');
+  if (ytd.anchor_real_pnl != null) {
+    detail.push('参考：账户锚点口径 ' + _snMoney(ytd.anchor_real_pnl, true)
+      + '（与系统口径差 ' + _snMoney(Math.abs(ytd.anchor_gap))
+      + ' ＝ 手填基准/费用/汇兑/未覆盖缺口）');
+  }
+  box.innerHTML = '<div class="jq-metrics" style="margin:8px 0 8px">' + cards + '</div>'
+    + '<div style="line-height:1.85">' + detail.join('<br>') + '</div>'
+    + '<div class="faint" style="font-size:11px;margin-top:4px">'
+    + '基准：账户 2026-01-09 开户至今 · 系统口径（浮动＋已实现，未计费用/汇兑）'
+    + (snap && snap.date ? ' · 躺平起点＝快照 ' + esc(snap.date) : '') + '</div>';
+}
 </script>
+  <div id="chip-modal" class="modal-mask hide" onclick="if(event.target===this)chipClose()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="chip-modal-title"
+         style="width:min(900px,100%)">
+      <div class="modal-head">
+        <b id="chip-modal-title">筹码分布 / 区间抛压</b>
+        <button class="modal-close" onclick="chipClose()" title="关闭（Esc）">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="cc-inputs">
+          <div class="field">
+            <label for="chip-code">股票代码</label>
+            <input id="chip-code" type="text" placeholder="600737 / 02513"
+                   onkeydown="if(event.key==='Enter')chipReload()">
+          </div>
+          <div class="field">
+            <label for="chip-days">回溯窗口</label>
+            <select id="chip-days" onchange="chipReload()">
+              <option value="60">60 交易日（3 个月）</option>
+              <option value="120">120 交易日（半年）</option>
+              <option value="250" selected>250 交易日（1 年）</option>
+              <option value="500">500 交易日（2 年）</option>
+            </select>
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;padding-bottom:8px">
+            <button class="btn" onclick="chipReload()">查询筹码分布</button>
+          </div>
+        </div>
+        <div id="chip-note" class="muted" style="font-size:12px"></div>
+        <div id="chip-metrics" class="cc-inputs" style="margin:10px 0"></div>
+        <canvas id="chip-cv" class="chart" height="340"
+                aria-label="筹码分布横条图"
+                onmousemove="chipHover(event)"
+                onmouseleave="document.getElementById('chip-tip').classList.add('hide')"></canvas>
+        <div id="chip-legend" class="row" style="gap:14px;flex-wrap:wrap;margin:8px 0 4px;font-size:12px"></div>
+        <div id="chip-tip" class="hide"
+             style="position:fixed;z-index:120;background:var(--card);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px;pointer-events:none;box-shadow:0 4px 14px rgba(0,0,0,.12)"></div>
+        <div style="border-top:1px solid var(--border);margin:14px 0 10px"></div>
+        <div class="cc-inputs" style="align-items:flex-end">
+          <div class="field">
+            <label for="chip-low">区间下沿（价格）</label>
+            <input id="chip-low" type="number" step="0.001" placeholder="如 12.60">
+          </div>
+          <div class="field">
+            <label for="chip-high">区间上沿（价格）</label>
+            <input id="chip-high" type="number" step="0.001" placeholder="如 13.00">
+          </div>
+          <div class="field" style="display:flex;align-items:flex-end;padding-bottom:8px">
+            <button class="btn" onclick="chipQueryPressure()">查这段压着多少</button>
+          </div>
+        </div>
+        <div id="chip-pressure-out" class="muted" style="font-size:12px;margin-top:6px"></div>
+        <div id="chip-steps" style="margin-top:14px"></div>
+        <div id="chip-caveats" class="muted" style="font-size:11px;line-height:1.7;margin-top:10px"></div>
+      </div>
+    </div>
+  </div>
 </body>
 </html>

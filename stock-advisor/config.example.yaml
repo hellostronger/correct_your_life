@@ -814,6 +814,10 @@ web_chat:
 instance:
   role: primary
 
+# 实盘风控硬规则（2026-12-13）。规则本体在 risk_rules.py，闸门接在实盘做T建议上。
+# **默认开启**：enabled: true 时 R1/R2/R3/R6 会把命中的建议降级成「不做」，
+# 并在理由里写明是哪条规则拦的（只拦建议、绝不自动下单）。
+risk:
 
 # 选股打分机制（2026-12-15）
 # 五分项权重合计 100：净值/胜率证据 + 政策面 + 板块轮动 + 前景/基本面 + 技术面。
@@ -824,6 +828,13 @@ instance:
 # 只给建议，绝不自动下单。
 stock_picker:
   enabled: true
+  max_position_pct: 15.0
+  max_theme_pct: 30.0
+  no_add_dd_pct: 15.0
+  crash_day_pct: -5.0
+  stale_review_days: 30
+  max_trades_per_month: 8
+  min_keep_pct: 20.0
   weights:
     evidence: 30             # 净值/胜率证据
     policy: 25               # 政策面
@@ -846,6 +857,9 @@ stock_picker:
   backtest_start: ""        # 留空 = 用最近 730 天（截面日历要够密）；填日期可改窗口
   policy_keywords: "政策,补贴,国产替代,专项,规划,试点,关税,出口管制,招标,订单,批复,立项"
 
+# 上线自检（2026-12-15）
+selfcheck:
+  interval_minutes: 30
 # 港股板块评分（2026-12-15）
 # 港股没有现成板块口径（data_service 只有 A 股板块；东财也没有港股板块指数行情），
 # 所以是**自算**：拿 sa_hk_kline 按板块成分等权合成板块指数 -> 涨幅/量能/动量。
