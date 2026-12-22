@@ -9,3 +9,11 @@ MediaCrawler/
 TradingAgents-astock/
 **/node_modules/
 *.tar.gz
+
+# 2026-12-23：config.yaml 含**真实 API key / DB 口令**（Step / MiniMax / 网关令牌）。
+# .gitignore 忽略了它，但 **docker 构建上下文只认 .dockerignore** ——
+# Dockerfile.prod 里 `COPY stock-advisor/ /opt/stock-advisor/` 会把它整份 COPY 进去，
+# 等于把线上密钥烤进镜像层（本地 build 出来再 push 到 ghcr = 密钥泄露）。
+# CI 侧从 git checkout 构建，本来就没有这个文件；这条是给本地构建兜底。
+stock-advisor/config.yaml
+**/.env
