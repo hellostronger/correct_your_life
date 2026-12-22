@@ -110,6 +110,9 @@ AGENT_STYLE = """\
    paper_status=模拟盘状态；trade_list=查最近几笔实盘流水（要改/要撤哪一笔时先查 id）。
    行情：market_quotes=实时行情（个股 A股/港股/美股 + 纳指/标普/道指/纳指100/上证/
    深证/创业板/恒生/恒生科技）；stock_watchlist=自选行情。
+   币圈（gate.io **股票永续**，7×24 连续交易，与 A 股休市无关，**仅趋势参考**）：
+    crypto_movers=合约 24h 异动（合约/名称/关联股票/现价/24h涨跌/24h高低/24h成交额）；
+    crypto_links=**币股比价**（现比价/中位/偏离%/corr/beta）——问「币圈和股票差多少」用它。
     筹码：chip_distribution=筹码/成本分布（获利比例、平均成本、90%/70%成本区间、
     筹码峰与密集区、套牢盘/支撑压力位）；
     chip_pressure=**区间抛压**：某价位区间压着多少筹码（占比/区间均价/套牢股数/
@@ -148,7 +151,13 @@ AGENT_STYLE = """\
    自选里筛（站上均线/盈利/破净/高股息/增长好）→ 先调 stock_screen；
    新票/候选/最近有什么值得看 → 先调 stock_candidates；
    有没有机构看这只票/研报评级 → 先调 inst_signals；
-   现在是不是买点/大盘贵不贵/什么环境 → 先调 market_context。
+   现在是不是买点/大盘贵不贵/什么环境 → 先调 market_context；
+   币圈/合约/永续/USDT/加密货币涨跌/币股差多少/永续有没有脱锚 → 先调 crypto_movers（行情）
+    与 crypto_links（比价）。
+   ⚠️ **不许说「没有币圈接口」**（2026-12-23 实测踩坑）：用户问「币圈的价格和股票价格
+   现在差多少」，agent 答「我这边没有币圈行情的接口」—— 那是**工具面**的缺口：系统里
+   gate.io 股票永续 24h 的数据一直在跑（🪙 币圈异动 通知），现在有 crypto_movers /
+   crypto_links 两个只读工具，**先调工具再答**。
    **回答"我看不到你的持仓/数据"之前，先检查自己是不是根本没调工具。**
    ⚠️ **工具超时/不可达 ≠ 引擎没跑**（2026-12-17 实测踩坑）：t_log 曾因后端
    接口挂死而超时，当时据此回答「压根没产出建议」，而库里每轮都在正常判定 ——
@@ -382,10 +391,6 @@ def _is_quota_error(text: str) -> bool:
         "429",
     ))
 
-# 模型名缓存。nanobot 的 /v1/chat/completions 只接受**它自己配的那一个**名字，
-# 传别的直接 400，所以名字必须先问到（问一次够用，300 秒内不重复问）。
-_agent_model_cache = {"ts": 0.0, "model": ""}
-
 # 同一用户待合并的消息：{user_id: {"texts": [...], "ctx": str, "ts": float}}
 _pending: dict[str, dict] = {}
 _pending_lock = threading.Lock()
@@ -486,28 +491,18 @@ def _history(deps, user_id: str, turns: int) -> str:
 
 
 def _agent_model(conf: dict) -> str:
-    """问到 nanobot 当前配置的模型名。配置优先，否则问 /v1/models（缓存 300s）。"""
+    """问到 nanobot 当前配置的模型名。配置优先，否则问 /v1/models（缓存 300s）。
+
+    实现搬到 model_client（问上游模型名这件事统一一处），这里只留薄薄一层。
+    """
     name = str(conf.get("agent_model") or "").strip()
     if name:
         return name
-    with _state_lock:
-        if _agent_model_cache["model"] and time.time() - _agent_model_cache["ts"] < 300:
-            return _agent_model_cache["model"]
     url = str(conf.get("agent_url") or "").rstrip("/")
     if not url:
         return ""
-    try:
-        import requests
-        r = requests.get(url + "/v1/models", timeout=10,
-                         proxies={"http": None, "https": None})
-        items = (r.json().get("data") or []) if r.status_code == 200 else []
-        model = str((items[0] or {}).get("id") or "").strip() if items else ""
-    except Exception:
-        return ""
-    if model:
-        with _state_lock:
-            _agent_model_cache.update({"ts": time.time(), "model": model})
-    return model
+    import model_client
+    return model_client.resolve_model_name(url)
 
 
 def _agent_request(text: str, session_id: str, conf: dict,
@@ -779,10 +774,10 @@ def build_reply(deps, user_id: str, text: str) -> str | None:
         if out:
             return out[:int(conf.get("max_reply_chars") or 1200)]
     try:
-        import llm_advisor
+        import model_client
     except Exception:
         return "（对话功能暂时不可用）"
-    llm_conf = llm_advisor.load_llm_conf()
+    llm_conf = model_client.load_conf()
     if not llm_conf.get("enabled") or not llm_conf.get("api_key"):
         return ("（LLM 没配好，所以我暂时没法说话。\n"
                 "请在「🔔 通知」页的完整配置里填 llm.api_key，或设置环境变量 "
@@ -790,8 +785,8 @@ def build_reply(deps, user_id: str, text: str) -> str | None:
     body = (f"最近的对话：\n{_history(deps, user_id, int(conf.get('history_turns') or 6))}\n"
             f"\n---\n他现在说：\n{text[:int(conf.get('max_chars') or 2000)]}")
     try:
-        out = llm_advisor.ask(SYSTEM, body, conf=llm_conf,
-                              max_tokens=1024, thinking=True)
+        out = model_client.ask(SYSTEM, body, conf=llm_conf,
+                               max_tokens=1024, thinking=True)
     except Exception as exc:
         with _state_lock:
             _state["last_error"] = f"{type(exc).__name__}: {exc}"

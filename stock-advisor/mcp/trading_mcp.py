@@ -31,6 +31,8 @@
   - chip_pressure   GET /api/chip-pressure?code=&low=&high=
                    **区间抛压**：某个价位区间压着多少筹码（占比/股数/市值），
                    用来回答「涨到 X 元会遇到多少卖盘」
+  - crypto_movers   GET /api/crypto/quotes          gate.io 股票永续 24h 异动（币圈行情）
+  - crypto_links    GET /api/crypto/links           币股比价（合约 vs 关联股票的当前差距）
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 ⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
@@ -124,6 +126,8 @@ _CACHE_TTL = {
     "trade_summary": 30,
     "market_context": 30,
     "chip_distribution": 120,
+    "crypto_quotes": 30,
+    "crypto_links": 60,
 }
 
 
@@ -1339,6 +1343,123 @@ def trade_distill() -> str:
         return json.dumps({"ok": False, "error": "%s: %s"
                            % (type(exc).__name__, exc)}, ensure_ascii=False)
     return _cap(data)
+
+
+# ---------------- 币圈（gate.io 股票永续）—— 2026-12-23 ----------------
+# 背景：微信里问「币圈/合约/USDT/永续/币股差多少」时，agent 答「我这边没有币圈
+# 行情的接口」—— 那是**工具面**的缺口，不是系统没有数据：crypto_watch.py 一直在
+# 抓 gate.io 股票永续 24h 并推微信（🪙 币圈异动），但只做后台推送，没暴露成
+# 只读工具。现在补上：agent 自己就能查，不再说"查不了"。
+#
+# 口径（必须随数据一起转告）：gate.io 的**股票永续**合约价格锚定美股/港股现货，
+# 7×24 连续交易（与 A 股休市无关），**只作趋势参考**，不是现货报价。
+
+
+def _crypto_match(items, key):
+    """按合约名 / 股票代码挑出目标合约。返回 (命中的行, 是否命中)。
+
+    容错三级：① 合约名精确（大小写不敏感）② 合约名包含 ③ 股票代码等于。
+    agent 常常只说「zhipu」或者干脆给股票代码「02513」——只做精确匹配会返回
+    空列表，它就会把「没匹配上」误判成「查不到币圈数据」，又回到那句
+    「我这边没有币圈接口」。所以这里宁可放宽，也不要返回空。
+    """
+    k = (key or "").strip().upper()
+    if not k:
+        return list(items), False
+    for pred in (
+        lambda i: str(i.get("contract") or "").upper() == k,
+        lambda i: k in str(i.get("contract") or "").upper(),
+        lambda i: k == str(i.get("stock_code") or ""),
+    ):
+        hit = [i for i in items if pred(i)]
+        if hit:
+            return hit, True
+    return [], False
+
+
+@mcp.tool()
+def crypto_movers(contract: str = "", threshold_pct: float = 3.0, limit: int = 12) -> str:
+    """币圈异动（只读）：gate.io 股票永续合约的 24h 行情 + 关联的股票。
+
+    数据源 gate.io（api.gateio.ws）**股票永续**，7×24 连续交易，与 A 股休市无关；
+    永续价格锚定现货，**只作趋势参考**，不是现货报价。
+
+    contract 非空只查该合约（如 MINIMAX_USDT、ZHIPU_USDT，大小写不敏感；
+    也接受只写一段（zhipu）或直接写股票代码（02513））；**点名了合约就不套阈值**；
+    threshold_pct=0 取全部，否则只留 |24h涨跌| ≥ 阈值的（默认 3%，与系统告警阈值一致）；
+    limit 默认按波动绝对值从大到小取前 12 条。
+
+    回答「币圈现在怎么样」「某合约跌了多少」「今天币圈有什么异动」时**先调这个**，
+    **不要再说「没有币圈接口」** —— gate.io 的数据一直在跑。
+    字段：合约/名称/关联股票代码/现价(USDT)/24h涨跌%/24h高/24h低/24h成交额/更新时间。
+    """
+    c = (contract or "").strip().upper()
+    try:
+        data = _cached_get("crypto_quotes", c, "/api/crypto/quotes")
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "币圈行情查询失败：%s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    all_items = list((data.get("items") or [])) if isinstance(data, dict) else []
+    items = all_items
+    if c:
+        items, hit = _crypto_match(all_items, c)
+        if not hit:
+            return json.dumps({"error": "没有匹配的币圈合约：%s" % c,
+                               "available": [i.get("contract") for i in all_items],
+                               "hint": "合约名大小写不敏感；也可以直接给股票代码"},
+                              ensure_ascii=False)
+    thr = abs(float(threshold_pct or 0))
+    # 明确点名了某个合约时**不套阈值**：否则「某合约跌了多少」会因为波动不到 3%
+    # 而返回空列表，agent 又会把它误判成「查不到」。
+    if thr > 0 and not c:
+        items = [i for i in items if abs(float(i.get("change_pct") or 0)) >= thr]
+    items.sort(key=lambda i: abs(float(i.get("change_pct") or 0)), reverse=True)
+    items = items[: max(1, min(int(limit or 12), 50))]
+    rows = [{"contract": i.get("contract"), "name": i.get("name"),
+             "stock_code": i.get("stock_code"), "last": i.get("last"),
+             "change_pct": i.get("change_pct"), "high_24h": i.get("high_24h"),
+             "low_24h": i.get("low_24h"), "vol_quote": i.get("vol_quote"),
+             "ts": i.get("ts")} for i in items]
+    return _cap({"source": (data.get("source") if isinstance(data, dict) else "") or "gate.io 股票永续",
+                 "updated_at": data.get("updated_at") if isinstance(data, dict) else "",
+                 "count": len(rows), "items": rows,
+                 "note": "gate.io 股票永续 24h，7×24 连续交易（与 A 股休市无关），价格锚定现货，仅趋势参考"})
+
+
+@mcp.tool()
+def crypto_links(contract: str = "") -> str:
+    """币股比价（只读）：永续合约 vs 关联股票的**当前差距**与历史关系。
+
+    每个配了股票的合约返回：关联股票现价与涨跌、**当前比价**（股票收盘/合约收盘）、
+    比价中位（近 30 日）、**比价偏离%**（现比价 vs 中位，>0 = 股票相对合约偏贵）、
+    日涨跌相关系数 corr、beta、样本天数、统计日期。
+
+    回答「币圈的价格和股票价格现在差多少」「合约和股票脱锚了吗」**用这个**。
+    口径：比价是两边**同一日**的收盘价之比，不是实时价差。
+    """
+    c = (contract or "").strip().upper()
+    try:
+        data = _cached_get("crypto_links", c, "/api/crypto/links")
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "币股比价查询失败：%s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    all_items = list((data.get("items") or [])) if isinstance(data, dict) else []
+    items = all_items
+    if c:
+        items, hit = _crypto_match(all_items, c)
+        if not hit:
+            return json.dumps({"error": "没有匹配的币股比价合约：%s" % c,
+                               "available": [i.get("contract") for i in all_items],
+                               "hint": "合约名大小写不敏感；也可以直接给股票代码"},
+                              ensure_ascii=False)
+    rows = []
+    for i in items:
+        st = dict(i.get("stats") or {})
+        st.pop("series", None)          # 31 天双线序列不进模型上下文（省 token）
+        rows.append({"contract": i.get("contract"), "stock_code": i.get("stock_code"),
+                     "label": i.get("label"), "quote": i.get("quote"), "stats": st})
+    return _cap({"count": len(rows), "items": rows,
+                 "note": "比价 = 同日股票收盘/合约收盘；偏离% = 现比价 vs 近30日中位，>0 = 股票相对合约偏贵"})
 
 
 if __name__ == "__main__":

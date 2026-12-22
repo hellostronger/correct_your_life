@@ -134,9 +134,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           # 2026-12-17/18：生产 1.0.56-chip 基线（区间抛压 + 做T引擎状态）并入本仓库
           "chip_pressure", "t_engine_status",
           # 2026-12-20：需求 id=10/#11/#12/#13（修正层、形态回测、股本口径、PS 锚定）
-          "chip_pattern_backtest", "share_capital", "valuation_anchor"}
+          "chip_pattern_backtest", "share_capital", "valuation_anchor",
+          # 2026-12-23：币圈（gate.io 股票永续）异动 + 币股比价
+          "crypto_movers", "crypto_links"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 31 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 33 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -586,6 +588,119 @@ _FakeRequests.queue = [_FakeResp(status_code=400, text="换手率缺失 30/40 �
 r2 = json.loads(TM.chip_distribution("000001"))
 ck("error" in r2 and "换手率缺失" in r2["error"],
    "筹码分布：后端拒绝原因原文透传")
+
+
+# ---------------- 币圈工具（2026-12-23） ----------------
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={
+    "source": "gate.io 股票永续（欧易 OKX 本机不可达）",
+    "updated_at": "2026-12-23T01:49:16",
+    "items": [
+        {"contract": "ZHIPU_USDT", "name": "智谱", "stock_code": "02513", "last": 60.45,
+         "change_pct": -13.79, "high_24h": 71.7, "low_24h": 59.91,
+         "vol_quote": 2768963.0, "ts": "2026-12-22T17:49:16+00:00"},
+        {"contract": "MINIMAX_USDT", "name": "MINIMAX", "stock_code": "00100", "last": 28.42,
+         "change_pct": -8.65, "high_24h": 32.5, "low_24h": 28.31,
+         "vol_quote": 3422620.0, "ts": "2026-12-22T17:49:16+00:00"},
+        {"contract": "AAPL_USDT", "name": "苹果", "stock_code": "", "last": 220.1,
+         "change_pct": 0.8, "high_24h": 221.0, "low_24h": 218.4,
+         "vol_quote": 900000.0, "ts": "2026-12-22T17:49:16+00:00"}]})]
+out = json.loads(TM.crypto_movers())
+c0 = _FakeRequests.calls[-1]
+ck(c0["kind"] == "get" and c0["url"] == "http://127.0.0.1:8686/api/crypto/quotes",
+   "币圈异动：GET /api/crypto/quotes")
+ck(out["count"] == 2, "币圈异动：默认阈值 ±3% 滤掉小于阈值的")
+ck(out["items"][0]["contract"] == "ZHIPU_USDT" and out["items"][0]["change_pct"] == -13.79,
+   "币圈异动：按波动绝对值从大到小排序")
+ck(out["items"][0]["stock_code"] == "02513", "币圈异动：带关联股票代码")
+ck("趋势参考" in out.get("note", ""), "币圈异动：口径说明随数据一起返回")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={
+    "source": "gate.io 股票永续", "updated_at": "2026-12-23T01:49:16",
+    "items": [{"contract": "MINIMAX_USDT", "name": "MINIMAX", "stock_code": "00100",
+                "last": 28.42, "change_pct": -8.65, "high_24h": 32.5,
+                "low_24h": 28.31, "vol_quote": 3422620.0,
+                "ts": "2026-12-22T17:49:16+00:00"}]})]
+out = json.loads(TM.crypto_movers("minimax_usdt", threshold_pct=0))
+ck(out["count"] == 1 and out["items"][0]["contract"] == "MINIMAX_USDT",
+   "币圈异动：合约名大小写不敏感 + threshold_pct=0 取全部")
+
+# ---- 合约名容错（2026-12-23 生产实测踩坑）----
+# 只说「zhipu」或干脆给股票代码「02513」时，精确匹配会返回**空列表**，
+# agent 会把「没匹配上」误判成「查不到币圈数据」，又绕回那句
+# 「我这边没有币圈接口」。所以：能模糊命中就命中，实在匹配不上就**报错
+# + 列出可用合约**，绝不静默返回空。
+_TOL = {"source": "gate.io 股票永续", "updated_at": "2026-12-23T01:49:16",
+        "items": [
+            {"contract": "ZHIPU_USDT", "name": "智谱", "stock_code": "02513",
+             "last": 60.45, "change_pct": -13.79, "high_24h": 71.7,
+             "low_24h": 59.91, "vol_quote": 2768963.0,
+             "ts": "2026-12-22T17:49:16+00:00"},
+            {"contract": "MINIMAX_USDT", "name": "MINIMAX", "stock_code": "00100",
+             "last": 28.42, "change_pct": -8.65, "high_24h": 32.5,
+             "low_24h": 28.31, "vol_quote": 3422620.0,
+             "ts": "2026-12-22T17:49:16+00:00"},
+            {"contract": "AAPL_USDT", "name": "苹果", "stock_code": "",
+             "last": 220.1, "change_pct": 0.8, "high_24h": 221.0,
+             "low_24h": 218.4, "vol_quote": 900000.0,
+             "ts": "2026-12-22T17:49:16+00:00"}]}
+
+
+def _tol_call(fn, *a, **kw):
+    TM._CACHE.clear()
+    _FakeRequests.calls.clear()
+    _FakeRequests.queue = [_FakeResp(payload=_TOL)]
+    return json.loads(fn(*a, **kw))
+
+
+_r = _tol_call(TM.crypto_movers, "zhipu")
+ck(_r.get("count") == 1 and _r["items"][0]["contract"] == "ZHIPU_USDT",
+   "币圈异动：合约名只写一半（zhipu）也能查到")
+_r = _tol_call(TM.crypto_movers, "02513")
+ck(_r.get("count") == 1 and _r["items"][0]["contract"] == "ZHIPU_USDT",
+   "币圈异动：直接给股票代码（02513）也能查到对应合约")
+_r = _tol_call(TM.crypto_movers, "AAPL_USDT")
+ck(_r.get("count") == 1 and _r["items"][0]["contract"] == "AAPL_USDT",
+   "币圈异动：点名了合约就不套 ±3% 阈值（+0.8% 也照返回）")
+_r = _tol_call(TM.crypto_movers, "不存在的合约")
+ck("error" in _r and "available" in _r,
+   "币圈异动：合约查不到时如实报错并列出可用合约，不静默返回空")
+_r = _tol_call(TM.crypto_links, "zhipu")
+ck(_r.get("count") == 1 and _r["items"][0]["contract"] == "ZHIPU_USDT",
+   "币股比价：合约名只写一半（zhipu）也能查到")
+_r = _tol_call(TM.crypto_links, "不存在的合约")
+ck("error" in _r and "available" in _r,
+   "币股比价：合约查不到时如实报错并列出可用合约，不静默返回空")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.queue = [_FakeResp(payload={
+    "items": [{"contract": "ZHIPU_USDT", "stock_code": "02513",
+                "quote": {"code": "02513", "price": 486.4, "change_pct": -13.912},
+                "stats": {"ratio": 7.9672, "ratio_ma": 7.8302, "ratio_dev_pct": 1.75,
+                          "corr": 0.7531, "beta": 0.6569, "n_obs": 31,
+                          "stat_date": "2026-12-22",
+                          "series": {"dates": ["2026-12-22"], "crypto": [61.05],
+                                     "stock": [486.4]}}}]})]
+out = json.loads(TM.crypto_links())
+ck(out["count"] == 1, "币股比价：返回每个配了股票的合约")
+ck(out["items"][0]["stats"]["ratio_dev_pct"] == 1.75, "币股比价：带比价偏离%")
+ck("series" not in out["items"][0]["stats"], "币股比价：31 天双线序列不进模型上下文")
+ck("偏离" in out.get("note", ""), "币股比价：口径说明随数据一起返回")
+
+TM._CACHE.clear()
+_FakeRequests.queue = []
+_FakeRequests.next_resp = ConnectionError("refused")
+r = json.loads(TM.crypto_movers())
+ck("error" in r, "币圈异动：接口不可达时如实报错，不编造")
+TM._CACHE.clear()
+_FakeRequests.queue = []
+_FakeRequests.next_resp = ConnectionError("refused")
+r2 = json.loads(TM.crypto_links())
+ck("error" in r2, "币股比价：接口不可达时如实报错，不编造")
 
 _FakeRequests.queue = []
 print()
