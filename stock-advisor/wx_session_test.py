@@ -250,12 +250,14 @@ wx_chat._history = lambda deps, uid, turns: "（这是第一次对话）"
 wx_chat.match_command = lambda text: None
 wx_chat._agent_call = lambda text, sid, conf, deps=None: None
 
-import llm_advisor
+# 2026-12-21：调模型收口到 model_client（llm_advisor 变成转发层），wx_chat 的
+# 单轮 LLM 回退现在走 model_client —— stub 也跟着挪到真正的接缝上。
+import model_client
 
-_orig_load = llm_advisor.load_llm_conf
-_orig_ask = llm_advisor.ask
-llm_advisor.load_llm_conf = lambda: {"enabled": True, "api_key": "k",
-                                     "base_url": "https://x", "model": "m"}
+_orig_load = model_client.load_conf
+_orig_ask = model_client.ask
+model_client.load_conf = lambda: {"enabled": True, "api_key": "k",
+                                   "base_url": "https://x", "model": "m"}
 
 
 def _raise(exc):
@@ -264,7 +266,7 @@ def _raise(exc):
     return _ask
 
 
-llm_advisor.ask = _raise(RuntimeError(
+model_client.ask = _raise(RuntimeError(
     "Claude API 调用失败: basic: RateLimitError: Error code: 429 - "
     "{'type': 'rate_limit_error', 'message': '当前已达到 Token Plan 用量上限 (2067)'}"))
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
@@ -272,12 +274,12 @@ ck(reply == wx_chat.QUOTA_REPLY, "额度耗尽 → 给用户看的是干净中�
 ck("429" not in reply and "RateLimit" not in reply and "Token Plan" not in reply,
    "回复里不含任何内部报错原文")
 
-llm_advisor.ask = _raise(RuntimeError("ConnectionResetError: 连接被重置"))
+model_client.ask = _raise(RuntimeError("ConnectionResetError: 连接被重置"))
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == wx_chat.FALLBACK_REPLY, "其它失败 → 通用兜底文案")
 ck("ConnectionReset" not in reply, "同样不泄露内部报错")
 
-llm_advisor.ask = lambda *a, **kw: "正常回答"
+model_client.ask = lambda *a, **kw: "正常回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "正常回答", "单轮 LLM 正常时照常返回")
 
@@ -285,8 +287,8 @@ wx_chat._agent_call = lambda text, sid, conf, deps=None: "agent 回答"
 reply = wx_chat.build_reply(_deps, "u1", "你是谁")
 ck(reply == "agent 回答", "agent 可用时优先用 agent")
 
-llm_advisor.load_llm_conf = _orig_load
-llm_advisor.ask = _orig_ask
+model_client.load_conf = _orig_load
+model_client.ask = _orig_ask
 wx_chat._history = _orig_history
 wx_chat.match_command = _orig_match
 wx_chat._agent_call = _orig_agent_call
