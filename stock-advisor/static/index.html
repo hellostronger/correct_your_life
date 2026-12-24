@@ -1293,7 +1293,9 @@ tr > td[colspan="13"] b { color: var(--text-2); font-weight: 600; }
       <div class="tbl-scroll" id="da-month-tbl" style="max-height:240px;margin-top:8px">
         <table class="hold-table">
           <thead><tr><th>日期</th><th>持仓市值(¥)</th><th>真实现金(¥)</th>
-            <th>总资产(¥)</th><th>日变化(¥)</th></tr></thead>
+            <th>总资产(¥)</th><th>日变化(¥)</th>
+            <th title="当日总资产曲线的盘中最高（分钟K口径）">盘中最高(¥)</th>
+            <th title="当日总资产曲线的盘中最低（分钟K口径）">盘中最低(¥)</th></tr></thead>
           <tbody id="da-body"></tbody>
         </table>
       </div>
@@ -9921,7 +9923,9 @@ async function loadAdviceFollowup() {
     const tb = $('advice-fu-body');
     tb.innerHTML = (d.signals || []).map(x => {
       const lab = {t_sell:'🔺高抛', t_buy:'🔻买回', trend_reduce:'📉减仓',
-                   hard_stop:'🛑止损', spike_reduce:'⚡减持'}[x.action] || x.action;
+                   hard_stop:'🛑止损', spike_reduce:'⚡减持',
+                   t_early_sell:'⏳提前抛', t_early_buy:'🧲接回',
+                   t_early_expire:'⌛到期', t_early_fly:'🛫卖飞'}[x.action] || x.action;
       const hit = x.followed
         ? '<b class="up">✓ 照做</b>'
         : '<b class="down">✗ 未理</b>';
@@ -10027,6 +10031,21 @@ async function loadDailyAssets() {
   $('da-summary').textContent = '计算中…（首次需取当月全部持仓日K，约 10 秒）';
   try {
     const q = await api('/api/daily-assets?month=' + encodeURIComponent(month));
+    // 逐日「盘中最高/最低」是独立接口：失败不拖垮主图（2026-12-17 新增）
+    try {
+      const ir = await api('/api/intraday-range?month=' + encodeURIComponent(month));
+      const byDate = {};
+      (ir.rows || []).forEach(x => { byDate[String(x.date).slice(0, 10)] = x; });
+      (q.rows || []).forEach(r => {
+        const x = byDate[String(r.date).slice(0, 10)];
+        if (x) r.intraday = x;
+      });
+      q.intraday_pending = ir.pending || [];
+      q.intraday_notes = ir.notes || [];
+    } catch (e2) {
+      q.intraday_pending = [];
+      q.intraday_error = (e2.message || e2);
+    }
     renderDailyAssets(q);
   } catch (e) {
     $('da-summary').textContent = '加载失败：' + (e.message || e);
@@ -10053,7 +10072,14 @@ function drawDailyAssetsCurve(rows, peakDate) {
   const padL = 62, padR = 16, padT = 14, padB = 26;
   const iw = W - padL - padR, ih = H - padT - padB;
   const vals = rows.map(r => Number(r.total_cny) || 0);
-  const lo = Math.min(...vals), hi = Math.max(...vals);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  // 盘中最高/最低也要进纵轴范围，否则日内影线会被裁掉（2026-12-17）
+  rows.forEach(r => {
+    const x = r.intraday;
+    if (!x || x.price_complete === false) return;
+    if (x.low_total_cny != null) lo = Math.min(lo, Number(x.low_total_cny));
+    if (x.peak_total_cny != null) hi = Math.max(hi, Number(x.peak_total_cny));
+  });
   const m = (hi - lo) * 0.08 || Math.max(1, hi * 0.01);
   const yLo = lo - m, yHi = hi + m;
   const X = i => padL + (rows.length < 2 ? iw / 2 : (i / (rows.length - 1)) * iw);
@@ -10066,6 +10092,19 @@ function drawDailyAssetsCurve(rows, peakDate) {
     ctx.fillStyle = text; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
     ctx.fillText((v / 10000).toFixed(1) + '万', padL - 6, y);
   }
+  // 盘中最高/最低影线（2026-12-17）：每个交易日一根竖线，低→高
+  ctx.save();
+  ctx.strokeStyle = accent; ctx.globalAlpha = 0.30; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  rows.forEach((r, i) => {
+    const x = r.intraday;
+    if (!x || x.price_complete === false) return;
+    if (x.low_total_cny == null || x.peak_total_cny == null) return;
+    ctx.beginPath();
+    ctx.moveTo(X(i), Y(Number(x.peak_total_cny)));
+    ctx.lineTo(X(i), Y(Number(x.low_total_cny)));
+    ctx.stroke();
+  });
+  ctx.restore();
   ctx.beginPath(); ctx.moveTo(X(0), Y(vals[0]));
   vals.forEach((v, i) => ctx.lineTo(X(i), Y(v)));
   ctx.lineTo(X(vals.length - 1), padT + ih); ctx.lineTo(X(0), padT + ih); ctx.closePath();
@@ -10093,18 +10132,37 @@ function drawDailyAssetsCurve(rows, peakDate) {
     redraw: () => drawDailyAssetsCurve(rows, peakDate) };
   el._daTip = (i) => {
     const r = rows[i] || {}, chg = r.day_change_cny;
-    return [['日期', r.date],
+    const x = r.intraday;
+    const rowsTip = [['日期', r.date],
             ['总资产', '¥' + _daNum(r.total_cny)],
             ['持仓市值', '¥' + _daNum(r.holdings_mv_cny)],
             ['真实现金', '¥' + _daNum(r.cash_cny)],
             ['日变化', chg == null ? '—' : signed(chg),
              chg == null ? null : (chg >= 0 ? up : down)]];
+    if (x && x.price_complete !== false) {
+      rowsTip.push(['盘中最高', '¥' + _daNum(x.peak_total_cny) + (x.peak_t ? ' @' + x.peak_t : '')]);
+      rowsTip.push(['盘中最低', '¥' + _daNum(x.low_total_cny) + (x.low_t ? ' @' + x.low_t : '')]);
+    }
+    return rowsTip;
   };
   if (!el._daHoverBound) {
     el._daHoverBound = true;
     el.addEventListener('mousemove', _daHoverMove);
     el.addEventListener('mouseleave', _daHoverLeave);
   }
+}
+
+// 逐日「盘中最高/最低」单元格（2026-12-17）：口径同「日内」视图 —— 当日总资产
+// 曲线（含真实现金）的极值。缺价票被剔除的日子不给数字（显示 —）。
+function _daRangeCells(r) {
+  const x = r.intraday;
+  const f2 = (v, t) => {
+    if (!x || x.price_complete === false) return '<td class="muted">—</td>';
+    if (v == null) return '<td class="muted">—</td>';
+    return `<td class="num" title="${t || ''}">${Number(v).toLocaleString('zh-CN', {maximumFractionDigits: 2})}`
+      + (t ? ` <span class="muted" style="font-size:10px">${esc(t)}</span>` : '') + '</td>';
+  };
+  return f2(x && x.peak_total_cny, x && x.peak_t) + f2(x && x.low_total_cny, x && x.low_t);
 }
 
 function renderDailyAssets(q) {
@@ -10130,13 +10188,23 @@ function renderDailyAssets(q) {
       + `<td>${num(r.holdings_mv_cny)}</td><td>${num(r.cash_cny)}</td>`
       + `<td><b>${num(r.total_cny)}</b></td>`
       + `<td class="${cls(r.day_change_cny)}">${r.day_change_cny == null ? '—' : signed(r.day_change_cny)}</td>`
+      + _daRangeCells(r)
       + '</tr>';
   }).join('');
   const chk = q.anchor_check || {};
   let extra = `汇率 ${q.fx}（${esc(q.fx_source || '')}）；`;
   if (chk.diff_cny != null) extra += `今日与账户真实总资产差 ¥${num(chk.diff_cny)}；`;
   if ((q.negative_cash_days || []).length) extra += `${q.negative_cash_days.length} 天回溯现金为负（见下方说明）；`;
-  $('da-notes').textContent = extra + (q.notes || []).join('；');
+  const pend = q.intraday_pending || [];
+  if (pend.length) {
+    extra += `${pend.length} 天缺分钟K，盘中高低未显示（`
+      + pend.slice(0, 3).map(p => p.date + (p.reason ? '：' + p.reason : '')).join('；')
+      + (pend.length > 3 ? ' 等' : '') + '）；';
+  }
+  if (q.intraday_error) extra += '盘中最高/最低加载失败：' + q.intraday_error + '；';
+  $('da-notes').textContent = extra
+    + (q.notes || []).join('；')
+    + ((q.intraday_notes || []).length ? '｜' + q.intraday_notes.join('；') : '');
 }
 
 // ---- 日内总资产变化（2026-11-28）：同一卡片双视图。今天=分时1分钟（A+HK），
@@ -10933,6 +11001,8 @@ async function loadHoldings() {
         t_sell:      ['🔺 高抛', 'up'],   t_buy: ['🔻 买回', 'dn'],
         hard_stop:   ['🛑 止损', 'warn'], trend_reduce: ['📉 减仓', 'dn'],
         spike_reduce:['⚡ 异动减', 'dn'], trend_wait: ['⏳ 等趋势', 'mut'],
+        t_early_sell:['⏳ 提前抛', 'dn'], t_early_buy: ['🧲 接回', 'up'],
+        t_early_expire:['⌛ 到期', 'warn'], t_early_fly: ['🛫 卖飞', 'warn'],
         hold:        ['✋ 持有', 'mut'],  none: ['—', 'mut'],
         error:       ['⚠️ 异常', 'warn'],
       };

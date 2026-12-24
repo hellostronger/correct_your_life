@@ -77,6 +77,7 @@ import integration_api
 import lot_rate
 import macro_rates
 import market_temperature
+import model_client
 import notify_events
 import project_api
 import skill_api
@@ -91,6 +92,7 @@ import share_capital
 # 需求 id=13（2026-12-20）：收入 / PS 估值锚定
 import company_valuation
 import trade_reason
+import price_watch
 import risk_rules
 import stock_picker
 import hk_sector
@@ -786,6 +788,12 @@ def init_db():
         ddl += trade_reason.DDL
     except Exception as exc:
         print(f"[init_db] 交易理由 DDL 跳过: {exc}", flush=True)
+    # 价格监控（2026-12-24 用户裁决「机器人回答能不能买时，把价格条件挂成定时任务」）：
+    # sa_price_watch —— 只记「条件 + 状态」，不产生任何成交。price_watch.py 自带 DDL（幂等）。
+    try:
+        ddl += price_watch.DDL
+    except Exception as exc:
+        print(f"[init_db] 价格监控 DDL 跳过: {exc}", flush=True)
     # 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
     # sa_earnings_events(每条排期) + sa_earnings_map(板块映射) +
     # sa_earnings_state(单行元信息)；earnings_sync.py 自带 DDL（幂等）。
@@ -4517,6 +4525,242 @@ def distill_trade_reasons():
     return res
 
 
+# ---------------- 价格监控（定时任务，2026-12-24 用户裁决） ----------------
+# 场景：用户在微信问「XX 现在能不能买」，机器人查完真实行情后回答
+# 「基本面可以，但等跌到 18.5 元再建仓」——**这个条件只活在那轮对话里**，
+# 用户关掉微信就再也没人检查它。这里把条件挂成**真会执行的定时任务**：
+# 守护线程按分钟采样真实行情，命中就推微信。
+#
+# 红线：**只提醒、绝不下单**（不碰券商、不碰持仓、不产生成交）。
+# 判定只用真实行情：拿不到 / 不新鲜就**不判定** —— 拿旧价硬判会误报，
+# 而误报的代价是用户按一个不存在的信号下单。
+
+class PriceWatchIn(BaseModel):
+    code: str = Field(default="", description="股票代码，如 600519 / 02513")
+    condition: str = Field(default="lte",
+                           description="lte(价格≤目标价) | gte(价格≥目标价) | "
+                                       "pct_drop(较现价跌N%) | pct_rise(较现价涨N%)")
+    target: float = Field(default=0.0, description="目标价 或 百分比")
+    name: str = Field(default="", max_length=64, description="名称（留空自动取）")
+    note: str = Field(default="", max_length=500, description="原话理由（不润色）")
+    days: int = Field(default=0, description="有效天数，0=用配置默认")
+    source: str = Field(default="api", description="来源标记 wx/manual/api")
+
+
+def _price_watch_conf() -> dict:
+    """price_watch 段（config.yaml 顶层）。缺段/坏值 → 走默认。"""
+    c = _conf_section("price_watch") or {}
+    return {
+        "enabled": bool(c.get("enabled", True)),
+        "interval_minutes": max(1, int(c.get("interval_minutes") or 5)),
+        "expire_days": max(1, int(c.get("expire_days") or 30)),
+        "max_active": max(1, int(c.get("max_active") or 30)),
+        "max_quote_age_min": max(0, int(c.get("max_quote_age_min") or 15)),
+    }
+
+
+def _price_watch_quote(code: str) -> dict:
+    """取一只票的真实行情快照。拿不到就返回空 dict（**不猜、不用旧价**）。"""
+    try:
+        q = (fetch_quotes([code]) or {}).get(code) or {}
+    except Exception as exc:  # noqa: BLE001
+        print(f"[price-watch] {code} 行情失败: {exc}", flush=True)
+        return {}
+    if q.get("error"):
+        return {}
+    return q
+
+
+def _price_watch_notify(row: dict, price: float, change_pct=None, now=None) -> dict:
+    """命中 → 推一条微信提醒（event=price_watch，渠道走通知事件矩阵）。"""
+    now = now or datetime.now()
+    code = price_watch.normalize_code(row.get("code"))
+    title = "🔔 价格到了：%s（%s）" % (row.get("name") or code, code)
+    msg = price_watch.build_message(row, price=price, change_pct=change_pct, now=now)
+    try:
+        return notifier.notify(title, msg, event="price_watch")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[price-watch] 推送失败: {exc}", flush=True)
+        return {"sent": False, "error": str(exc)}
+
+
+@app.post("/api/price-watch")
+def create_price_watch(body: PriceWatchIn):
+    """挂一个价格监控（机器人调这个，把「等 XX 元再买」变成真会执行的定时任务）。
+
+    幂等：同一只票 + 同一条件 + 同一目标已有监控时不重复创建。
+    建完那一刻如果条件**已经满足**（用户问的时候正好跌到了），立刻推一条提醒，
+    不让用户再等下一轮。
+    """
+    conf = _price_watch_conf()
+    code = price_watch.normalize_code(body.code)
+    if not code:
+        raise HTTPException(400, "股票代码不能为空")
+    cond, target, err = price_watch.normalize_condition(body.condition, body.target)
+    if err:
+        raise HTTPException(400, err)
+    with get_conn() as conn:
+        actives = price_watch.list_watches(conn, status="active", limit=200)
+    if len(actives) >= conf["max_active"]:
+        raise HTTPException(400, "监控数已达上限 %d 条，先取消几条再来"
+                                  % conf["max_active"])
+    quote = _price_watch_quote(code)
+    try:
+        price = float(quote.get("price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if cond in price_watch.PCT_CONDS and price <= 0:
+        raise HTTPException(400, "拿不到 %s 的现价，百分比条件没法定基准，建不了监控" % code)
+    name = str(body.name or quote.get("name") or "").strip()[:64]
+    expires_at = price_watch.default_expires_at(days=body.days or conf["expire_days"])
+    with get_conn() as conn:
+        res = price_watch.add_watch(conn, code=code, condition=cond, target=target,
+                                    name=name, note=body.note,
+                                    source=body.source or "api",
+                                    ref_price=price, expires_at=expires_at)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "挂监控失败")
+    row = {"code": code, "name": name, "condition": cond, "target": target,
+           "ref_price": price, "note": body.note}
+    out = {"ok": True, "id": res.get("id"), "already": res.get("already", False),
+           "notice": res.get("notice") or "", "code": code, "name": name,
+           "condition": cond, "target": target,
+           "condition_text": price_watch.condition_text(row),
+           "current_price": price or None,
+           "expires_at": expires_at.isoformat(timespec="seconds")}
+    if price > 0 and not res.get("already") and not _IS_REPLICA:
+        fresh, _why = price_watch.quote_is_fresh(
+            quote, now=datetime.now(),
+            max_age_minutes=conf["max_quote_age_min"])
+        if fresh:
+            hit, _detail = price_watch.eval_condition(row, price)
+            if hit:
+                with get_conn() as conn:
+                    price_watch.mark_triggered(conn, res["id"], price)
+                out["triggered"] = True
+                out["notified"] = _price_watch_notify(row, price,
+                                                     quote.get("change_pct"))
+    return out
+
+
+@app.get("/api/price-watch")
+def list_price_watches(status: str = "", limit: int = 50, with_quotes: bool = True):
+    """列价格监控。status 空 = 全部（active/triggered/expired/cancelled）。"""
+    with get_conn() as conn:
+        rows = price_watch.list_watches(conn, status=status, limit=limit)
+    quotes = {}
+    if with_quotes and rows:
+        try:
+            codes = [price_watch.normalize_code(r.get("code")) for r in rows
+                     if r.get("code")]
+            quotes = fetch_quotes(codes)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[price-watch] 列表行情失败: {exc}", flush=True)
+    items = []
+    for r in rows:
+        item = dict(r)
+        q = (quotes or {}).get(price_watch.normalize_code(r.get("code"))) or {}
+        item["price"] = q.get("price")
+        item["change_pct"] = q.get("change_pct")
+        item["condition_text"] = price_watch.condition_text(r)
+        item["describe"] = price_watch.describe_watch(r, price=q.get("price"))
+        items.append(item)
+    return {"count": len(items), "items": items}
+
+
+@app.delete("/api/price-watch/{watch_id}")
+def cancel_price_watch(watch_id: int):
+    """取消一个监控。"""
+    with get_conn() as conn:
+        res = price_watch.cancel_watch(conn, watch_id)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "取消失败")
+    return {"ok": True, "id": watch_id}
+
+
+@app.post("/api/price-watch/check")
+def check_price_watches_now():
+    """立刻跑一轮检查（不等守护线程；也供排查用）。"""
+    return _price_watch_round()
+
+
+def _price_watch_round(conf: dict | None = None) -> dict:
+    """跑一轮：取活跃监控 → 拉行情 → 判定 → 命中就推微信。
+
+    判定前先过「行情新鲜度」这一关：快照不是今天的、或超过 max_quote_age_min
+    的，一律**不判定**。命中后立刻置 triggered，同一个条件不重复提醒。
+    """
+    conf = conf or _price_watch_conf()
+    now = datetime.now()
+    # 🔴 replica 只读实例**不能判价**：它会把命中行置成 triggered，
+    # 而 replica 的通知是被抑制的（notifier.SUPPRESS）—— 结果就是
+    # 「监控被判掉、但用户一条提醒都没收到」。primary 之后看到的是
+    # status='triggered'，不会再推。所以只读实例整轮跳过。
+    if _IS_REPLICA:
+        return {"checked": 0, "triggered": [], "expired": 0,
+                "skipped": "replica 只读实例不判价（命中状态只能由 primary 写）"}
+    with get_conn() as conn:
+        expired = price_watch.expire_due(conn, now=now)
+        rows = price_watch.due_watches(conn, now=now)
+    if not rows:
+        return {"checked": 0, "triggered": [], "expired": expired}
+    try:
+        codes = [price_watch.normalize_code(r.get("code")) for r in rows
+                 if r.get("code")]
+        quotes = fetch_quotes(codes)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[price-watch] 行情拉取失败: {exc}", flush=True)
+        quotes = {}
+    triggered = []
+    for row in rows:
+        code = price_watch.normalize_code(row.get("code"))
+        q = (quotes or {}).get(code) or {}
+        fresh, _why = price_watch.quote_is_fresh(
+            q, now=now, max_age_minutes=conf["max_quote_age_min"])
+        if not fresh:
+            continue
+        try:
+            price = float(q.get("price") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        hit, detail = price_watch.eval_condition(row, price)
+        if not hit:
+            if price > 0:
+                with get_conn() as conn:
+                    price_watch.touch_check(conn, row.get("id"), price, now=now)
+            continue
+        with get_conn() as conn:
+            changed = price_watch.mark_triggered(conn, row.get("id"), price, now=now)
+        if not changed:
+            continue        # 别的轮次已经触发过 → 不重复提醒
+        _price_watch_notify(row, price, q.get("change_pct"), now=now)
+        triggered.append({"id": row.get("id"), "code": code, "price": price,
+                          "detail": detail})
+    return {"checked": len(rows), "triggered": triggered, "expired": expired}
+
+
+def _price_watch_loop():
+    """价格监控守护线程：每 interval_minutes 跑一轮，命中即推微信。
+
+    只提醒、绝不下单；行情不新鲜就跳过本轮（不拿旧价硬判）。
+    """
+    while True:
+        try:
+            conf = _price_watch_conf()
+            if conf.get("enabled"):
+                res = _price_watch_round(conf)
+                if res.get("triggered"):
+                    print("[price-watch] 命中 %d 条: %s"
+                          % (len(res["triggered"]),
+                             ", ".join("%s@%s" % (t["code"], t["price"])
+                                       for t in res["triggered"])), flush=True)
+            time.sleep(max(60, int(conf.get("interval_minutes") or 5) * 60))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[price-watch] loop error: {exc}", flush=True)
+            time.sleep(60)
+
+
+
 @app.delete("/api/holdings/{code}")
 def remove_holding(code: str):
     """清账：删除该股票的全部交易流水（持仓由流水推导，删完即清）。"""
@@ -6020,6 +6264,10 @@ class LLMConfIn(BaseModel):
     auto_advice: bool | None = None
     timeout: int | None = None      # 客户端超时（秒）
     tiers: dict | None = None       # {fast, standard, deep}；空串 = 沿用 model
+    # 兜底端点（第二端点）：主端点失败时自动切过去重试一次。空串 = 不修改。
+    fallback_base_url: str | None = None
+    fallback_model: str | None = None
+    fallback_api_key: str | None = None
 
 
 def _plan_market_note() -> str:
@@ -6260,6 +6508,10 @@ def llm_get_config():
     conf = llm_advisor.load_llm_conf()
     conf.pop("api_key")  # 不回显 key 本体
     conf.update(llm_advisor.mask_key(llm_advisor.load_llm_conf()["api_key"]))
+    # 兜底端点的令牌同理：不回显本体，只报是否已配 + 尾 4 位
+    fb_key = str(conf.pop("fallback_api_key", "") or "")
+    conf.update({"has_fallback_key": bool(fb_key),
+                 "fallback_key_tail": fb_key[-4:] if fb_key else ""})
     return conf
 
 
@@ -6289,6 +6541,13 @@ def llm_update_config(body: LLMConfIn):
                 continue
             cur[t] = str(v).strip()[:200]   # 空串 = 沿用默认 model，允许
         conf["tiers"] = cur
+    # 兜底端点（第二端点）：空串 = 不修改，与 api_key 同约定
+    if body.fallback_base_url is not None:
+        conf["fallback_base_url"] = body.fallback_base_url.strip()
+    if body.fallback_model is not None:
+        conf["fallback_model"] = body.fallback_model.strip()
+    if body.fallback_api_key:              # 空串视为不修改
+        conf["fallback_api_key"] = body.fallback_api_key.strip()
     llm_advisor.save_llm_conf(conf)
     return llm_get_config()
 
@@ -6296,7 +6555,17 @@ def llm_update_config(body: LLMConfIn):
 @app.get("/api/llm/models")
 def llm_list_models(refresh: bool = False):
     """拉上游 /v1/models 供前端做模型下拉。只读、带 120s 缓存；失败返回 ok:false + 可读原因。"""
-    return llm_advisor.list_upstream_models(refresh=refresh)
+    return model_client.list_models(refresh=refresh)
+
+
+@app.get("/api/model/status")
+def model_status():
+    """当前生效的模型端点/模型名/档位 + 最后一次成功与失败（脱敏）。
+
+    有了它就不用翻日志判断「现在到底走的哪个模型」「上次为什么失败」
+    「兜底端点有没有接管过」—— 调模型的事全在 model_client 里，这里只做展示。
+    """
+    return model_client.status()
 
 
 # ---------------- 财经日历（econ_calendar.py：规则事件 + 手动事件 + 盘前提醒） ----------------
@@ -16168,6 +16437,9 @@ _start_daemon(_model_watch_loop, "sa_model_watch")
 
 # 交易理由蒸馏后台线程（每天一次，跑到点且今天没跑过才执行）
 _start_daemon(_trade_distill_loop, "sa_trade_distill")
+
+# 价格监控后台线程（每 interval_minutes 扫一轮价格监控，命中即推微信；只提醒不下单）
+_start_daemon(_price_watch_loop, "sa_price_watch")
 
 # 每日总资产「盘中最高/最低」落库守护线程（收盘后补算最近 5 个交易日，
 # 防腾讯 5 日窗口滚过后那天的极值永久丢失）

@@ -125,6 +125,15 @@ EVENTS: dict[str, dict[str, Any]] = {
                 "只在可执行信号集合（代码+动作）变化时推一次，不会每 N 分钟重发。",
         "source": "app._t_advisory_loop()",
     },
+    "price_watch": {
+        "label": "🔔 价格监控命中",
+        "group": "交易提醒",
+        # 默认只推微信：到价提醒时效性强，且内容是「该看了」而不是「该买了」。
+        "default": {"wx": True, "email": False},
+        "help": "你让机器人挂的价格条件到价了（「等跌到 12.5 元再建仓」之类）。"
+                "**只提醒、不下单** —— 命中后推一条微信，买不买仍然由你决定。",
+        "source": "app._price_watch_loop()",
+    },
     "strategy_daily": {
         "label": "📤 策略每日结论",
         "group": "交易提醒",

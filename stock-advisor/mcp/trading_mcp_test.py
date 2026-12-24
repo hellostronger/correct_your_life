@@ -136,9 +136,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           # 2026-12-20：需求 id=10/#11/#12/#13（修正层、形态回测、股本口径、PS 锚定）
           "chip_pattern_backtest", "share_capital", "valuation_anchor",
           # 2026-12-23：币圈（gate.io 股票永续）异动 + 币股比价
-          "crypto_movers", "crypto_links"}
+          "crypto_movers", "crypto_links",
+          # 2026-12-24：价格监控（定时任务）—— 机器人把「等 XX 元再买」挂成监控
+          "price_watch_add", "price_watch_list", "price_watch_cancel"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 33 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 36 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -205,7 +207,11 @@ ck(not app_imports, f"不 import app，实际 {app_imports or '无'}")
 WRITE_BY_FN = {"watchlist_add": {"post"}, "trade_add": {"post"},
                "trade_delete": {"delete"}, "trade_amend": {"patch"},
                "trade_set_reason": {"post", "patch"},
-               "trade_distill": {"post"}}
+               "trade_distill": {"post"},
+               # 2026-12-24 用户裁决：机器人回答「能不能买」时把价格条件挂成定时任务
+               # （只写 sa_price_watch，不产生任何成交）
+               "price_watch_add": {"post"},
+               "price_watch_cancel": {"delete"}}
 NAME2VERB = {"_post": "post", "_patch": "patch", "_delete": "delete"}
 fn_of = {}
 for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
@@ -701,6 +707,63 @@ _FakeRequests.queue = []
 _FakeRequests.next_resp = ConnectionError("refused")
 r2 = json.loads(TM.crypto_links())
 ck("error" in r2, "币股比价：接口不可达时如实报错，不编造")
+
+# ---------------- 8. 价格监控工具（2026-12-24） ----------------
+print("8. 价格监控工具")
+_FakeRequests.queue = []
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"ok": True, "id": 7, "code": "600519",
+                                             "name": "贵州茅台", "condition": "lte",
+                                             "condition_text": "价格 ≤ 12.5",
+                                             "target": 12.5, "current_price": 12.8,
+                                             "expires_at": "2027-01-23 13:00:00",
+                                             "already": False, "triggered": False,
+                                             "notice": ""})
+out = json.loads(TM.price_watch_add("600519", "lte", 12.5, note="等回调到 12.5"))
+c = _FakeRequests.calls[0]
+ck(c["kind"] == "post" and c["url"] == "http://127.0.0.1:8686/api/price-watch",
+   "挂监控 POST 到 /api/price-watch")
+ck(c["body"]["code"] == "600519" and c["body"]["condition"] == "lte"
+   and c["body"]["target"] == 12.5 and c["body"]["note"] == "等回调到 12.5",
+   "payload 带条件与原话理由")
+ck(c["body"]["source"] == "wx", "来源标记为 wx")
+d = out
+ck(d["watch_id"] == 7 and d["condition_text"] == "价格 ≤ 12.5",
+   "返回 watch_id 与条件文案")
+ck("不下单" in d["note"], "返回值写明只提醒不下单")
+
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(status_code=400,
+                                    payload={"detail": "目标值必须大于 0：0.0"})
+out = json.loads(TM.price_watch_add("600519", "lte", 0))
+ck("目标值必须大于 0" in out.get("error", ""), "400 detail 原文透传（不编造）")
+ck(out.get("ok") is False, "失败时 ok=False")
+
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"count": 1, "items": [
+    {"id": 7, "code": "600519", "name": "贵州茅台", "condition": "lte",
+     "condition_text": "价格 ≤ 12.5", "target": 12.5, "price": 12.8,
+     "change_pct": -1.2, "status": "active", "note": "等回调到 12.5",
+     "created_at": "2026-12-24 13:00:00", "expires_at": "2027-01-23 13:00:00"}]})
+out = json.loads(TM.price_watch_list("active"))
+c = _FakeRequests.calls[0]
+ck(c["kind"] == "get" and "/api/price-watch" in c["url"], "查监控 GET /api/price-watch")
+d = out
+ck(d["count"] == 1 and d["items"][0]["watch_id"] == 7, "列表返回 watch_id")
+ck(d["items"][0]["price"] == 12.8, "列表带现价")
+ck("不下单" in d["note"], "列表口径写明只提醒不下单")
+
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"ok": True, "id": 7})
+out = json.loads(TM.price_watch_cancel(7))
+c = _FakeRequests.calls[0]
+ck(c["kind"] == "delete" and c["url"].endswith("/api/price-watch/7"),
+   "取消监控 DELETE /api/price-watch/{id}")
+
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = ConnectionError("refused")
+out = json.loads(TM.price_watch_list("active"))
+ck("error" in out, "查监控接口不可达时如实报错，不编造")
 
 _FakeRequests.queue = []
 print()

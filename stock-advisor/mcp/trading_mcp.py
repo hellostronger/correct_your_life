@@ -10,6 +10,9 @@
   - trade_set_reason 给 sa_trades 已有那一行补「人工交易理由」（2026-12-15 用户裁决
                    「每条交易记录多加一条人工交易理由，我可以通过跟微信机器人对话
                    更新这个理由」）—— **只写 reason 一列**，不改成交事实
+  - price_watch_add    写 sa_price_watch 价格监控表（2026-12-24 用户裁决「机器人回答
+                   能不能买时，把价格条件挂成定时任务」）—— **只挂监控**，不产生成交
+  - price_watch_cancel 取消一条价格监控（同一张表，同一个裁决）
   **仍然不下单**（不碰券商）、不改配置、不 import app，其余工具全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
@@ -26,6 +29,9 @@
   - trade_reason_list GET /api/trade-reasons            查有理由的交易（蒸馏原料）
   - trade_lessons  GET /api/trade-lessons               查蒸馏出的交易教训
   - trade_distill  POST /api/trade-lessons/distill      立刻跑一次理由蒸馏
+  - price_watch_add POST /api/price-watch                挂价格监控（定时任务）
+  - price_watch_list GET /api/price-watch                查价格监控
+  - price_watch_cancel DELETE /api/price-watch/{id}      取消价格监控
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
   - chip_distribution GET /api/chip-distribution?code=  筹码/成本分布（获利比例/成本区间/筹码峰）
   - chip_pressure   GET /api/chip-pressure?code=&low=&high=
@@ -90,6 +96,13 @@ def _post(path: str, payload: dict) -> dict | list:
 def _patch(path: str, payload: dict) -> dict | list:
     r = requests.patch(SA_BASE + path, json=payload, timeout=_TIMEOUT,
                        proxies={"http": None, "https": None})
+    r.raise_for_status()
+    return r.json()
+
+
+def _delete(path: str) -> dict | list:
+    r = requests.delete(SA_BASE + path, timeout=_TIMEOUT,
+                        proxies={"http": None, "https": None})
     r.raise_for_status()
     return r.json()
 
@@ -1328,6 +1341,124 @@ def trade_distill() -> str:
     """
     try:
         data = _post("/api/trade-lessons/distill", {})
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(
+                               exc.response, "status_code", "?"))},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def price_watch_add(code: str, condition: str = "lte", target: float = 0.0,
+                    name: str = "", note: str = "", days: int = 0) -> str:
+    """给某只股票挂一个**价格监控**（真会执行的定时任务）：到价了微信提醒他。
+
+    **什么时候必须调用**：用户问「XX 现在能不能买」，你查完真实行情后给的结论
+    **带价格条件**（「基本面可以，但等跌到 12.5 元再建仓」）—— 这时**必须**把条件
+    挂成监控，否则那个条件只活在那一轮对话里，用户关掉微信就再也没人检查。
+
+    condition 只能用这四个：
+      - lte       价格 ≤ target（等跌到 target 再买；最常用）
+      - gte       价格 ≥ target（等涨到 target 再卖/止盈）
+      - pct_drop  较**建监控时的现价**下跌 target%（target 是百分比，1~100）
+      - pct_rise  较**建监控时的现价**上涨 target%（target 是百分比，1~100）
+
+    target 的单位跟着 condition 走：lte/gte 是**价格**（元/港元），pct_* 是**百分比**。
+    note：把条件**原话**写进来（用户说的、或你给的理由），**不要润色**。
+    days：有效天数，0 = 用配置默认（30 天）。
+
+    幂等：同一只票 + 同一条件 + 同一目标已有监控时不会重复创建。
+    **只提醒，绝不下单**（不碰券商、不产生任何成交）。
+    """
+    payload = {"code": code, "condition": condition, "target": target,
+               "name": name, "note": note, "days": days, "source": "wx"}
+    try:
+        data = _post("/api/price-watch", payload)
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(
+                               exc.response, "status_code", "?"))},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    out = {
+        "ok": True,
+        "watch_id": data.get("id"),
+        "code": data.get("code"),
+        "name": data.get("name"),
+        "condition": data.get("condition"),
+        "condition_text": data.get("condition_text"),
+        "target": data.get("target"),
+        "current_price": data.get("current_price"),
+        "expires_at": data.get("expires_at"),
+        "already_existed": bool(data.get("already")),
+        "triggered_immediately": bool(data.get("triggered")),
+        "notice": data.get("notice") or "",
+        "note": "已挂上价格监控，到价会微信提醒（只提醒，不下单）",
+    }
+    return _cap(out)
+
+
+@mcp.tool()
+def price_watch_list(status: str = "active", limit: int = 20) -> str:
+    """查价格监控（定时任务）清单。
+
+    status：active（默认，还在盯） | triggered（已命中） | expired（过期） |
+            cancelled（已取消） | 空字符串 = 全部。
+    回答「我挂着哪些监控」「之前提醒我买的那只到了没」时先调它，
+    别凭记忆编 —— 也避免重复挂同样的监控。
+    """
+    q = "/api/price-watch?status=%s&limit=%d" % (str(status or ""), int(limit or 20))
+    try:
+        data = _cached_get("price_watch_list", q, q)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "查价格监控失败：%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    items = []
+    for it in (data.get("items") or []) if isinstance(data, dict) else []:
+        items.append({
+            "watch_id": it.get("id"),
+            "code": it.get("code"),
+            "name": it.get("name"),
+            "condition": it.get("condition"),
+            "condition_text": it.get("condition_text"),
+            "target": it.get("target"),
+            "price": it.get("price"),
+            "change_pct": it.get("change_pct"),
+            "status": it.get("status"),
+            "note": it.get("note"),
+            "created_at": str(it.get("created_at") or ""),
+            "expires_at": str(it.get("expires_at") or ""),
+        })
+    return _cap({"count": len(items), "items": items,
+                 "note": "监控命中后会自动推一条微信提醒（只提醒，不下单）"})
+
+
+@mcp.tool()
+def price_watch_cancel(watch_id: int) -> str:
+    """取消一个价格监控（不再盯这个条件）。
+
+    watch_id 从 price_watch_list 拿。取消后不会再推提醒。
+    """
+    try:
+        data = _delete("/api/price-watch/%d" % int(watch_id))
     except requests.HTTPError as exc:
         detail = ""
         if exc.response is not None:

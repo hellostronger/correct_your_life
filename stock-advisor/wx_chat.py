@@ -152,6 +152,7 @@ AGENT_STYLE = """\
    新票/候选/最近有什么值得看 → 先调 stock_candidates；
    有没有机构看这只票/研报评级 → 先调 inst_signals；
    现在是不是买点/大盘贵不贵/什么环境 → 先调 market_context；
+   挂了哪些价格监控/之前提醒我到价的那只到了没 → 先调 price_watch_list；
    币圈/合约/永续/USDT/加密货币涨跌/币股差多少/永续有没有脱锚 → 先调 crypto_movers（行情）
     与 crypto_links（比价）。
    ⚠️ **不许说「没有币圈接口」**（2026-12-23 实测踩坑）：用户问「币圈的价格和股票价格
@@ -237,6 +238,26 @@ AGENT_STYLE = """\
   主要反对理由、什么情况会改口、缺了什么数据。
   **不许不调工具就凭印象劝他或不劝他**，也不要把"他自己去页面操作"当成评审。
   工具报错或数据缺失就如实说，不要自己补一个结论。
+
+价格监控（定时任务，硬规则）：
+  你的买入结论**带价格条件**时（「基本面可以，但等跌到 12.5 元再建仓」
+  「涨到 30 以上再考虑卖」），**必须**调 **mcp_trading_price_watch_add** 把条件
+  挂成监控 —— 否则这个条件只活在这一轮对话里，他关掉微信就再也没人检查。
+    code=股票代码；condition=lte（价格≤目标价，最常用）/ gte（价格≥目标价）/
+    pct_drop（较建监控时的现价跌 N%）/ pct_rise（较建监控时的现价涨 N%）；
+    target=目标价（lte/gte）或百分比（pct_*）；note=条件**原话**（照抄，别润色）；
+    days=有效天数（不传=默认 30 天）。
+  · 挂完**明确告诉他**：「已挂上价格监控，到 12.5 元会微信提醒你」。
+    **没调工具就不许说**「我会盯着」「到价提醒你」这类话 —— 那是骗他。
+  · 不确定是否已挂过同一个条件时，先调 **mcp_trading_price_watch_list**
+    （status=active）看一眼；工具对「同票+同条件+同目标」本身是幂等的，
+    重复挂不会多出两条，但别凭记忆编。
+  · 他说「取消那个监控」「这只不看了」→ 先 price_watch_list 找到 watch_id，
+    再调 **mcp_trading_price_watch_cancel**。
+  · 百分比条件必须有现价才能建（系统拿建监控那一刻的现价当基准）；拿不到现价
+    就别硬挂，如实说「现在拿不到现价，先用目标价挂」。
+  · **监控只是提醒**：命中后系统推一条微信，文案里写明「这不是下单指令」。
+    你**不要**替他说「那就买吧」—— 买点决策仍然要走上面的买卖评审。
   你只是评审这次操作合不合理，**最终买不买由他自己决定**，不要替他下单。
 
 选股/行业类提问（硬规则）：
@@ -678,6 +699,53 @@ def _lessons_block(deps: dict | None = None) -> str:
     return text
 
 
+# ---------------- 已在盯的价格条件注入（2026-12-24） ----------------
+# 让 agent 知道「哪些条件已经在盯」：一是别重复挂同一个条件，二是它能回答
+# 「你之前提醒我到价的那只到了没」。缓存 5 分钟（条件变得比教训快）。
+_WATCHES_CACHE = {"ts": 0.0, "text": ""}
+_WATCHES_TTL = 300
+
+
+def _watches_block(deps: dict | None = None) -> str:
+    """列出当前还在监控中的价格条件。读库失败就当没有（不阻断对话）。
+
+    ⚠️ 与 _lessons_block 同一条纪律：**没有 deps 就不注入** ——
+    绝不为了读监控去 import app（会连库建表 + 起守护线程）。
+    """
+    if not deps or not deps.get("get_conn"):
+        return ""
+    now = time.time()
+    with _state_lock:
+        if now - float(_WATCHES_CACHE.get("ts") or 0) < _WATCHES_TTL:
+            return str(_WATCHES_CACHE.get("text") or "")
+    text = ""
+    conn = None
+    try:
+        import price_watch
+        conn = deps["get_conn"]()
+        rows = price_watch.list_watches(conn, status="active", limit=20)
+        lines = []
+        for r in rows:
+            code = price_watch.normalize_code(r.get("code"))
+            lines.append("· %s（%s）：%s" % (r.get("name") or code, code,
+                                           price_watch.condition_text(r)))
+        if lines:
+            text = ("当前正在监控中的价格条件（到价会微信提醒他，**别重复挂**）：\n"
+                    + "\n".join(lines))
+    except Exception as exc:  # noqa: BLE001
+        print(f"[wx-chat] 价格监控读取失败: {type(exc).__name__}: {exc}", flush=True)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+    with _state_lock:
+        _WATCHES_CACHE["ts"] = now
+        _WATCHES_CACHE["text"] = text
+    return text
+
+
 
 
 def _agent_call(text: str, session_id: str, conf: dict,
@@ -702,8 +770,12 @@ def _agent_call(text: str, session_id: str, conf: dict,
         return None
     # 已采纳的教训放在最前面：这是他本人的历史判断，权重高于泛泛而谈。
     lessons = _lessons_block(deps)
-    if lessons:
-        text = lessons + "\n\n" + text
+    # 已在盯的价格条件（2026-12-24）：让 agent 知道哪些条件已经挂着，
+    # 免得重复挂，也能回答「之前提醒我到价的那只到了没」。
+    watches = _watches_block(deps)
+    pre = "\n\n".join([x for x in (lessons, watches) if x])
+    if pre:
+        text = pre + "\n\n" + text
     eff_sid, payload = _session_rotate(text, session_id, conf)
     for attempt in (1, 2):
         sid = eff_sid if attempt == 1 else f"{eff_sid}-r2"
