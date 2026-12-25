@@ -5,6 +5,68 @@
 ---
 
 
+### 🔔 价格监控 price_watch：问「跌到 X 能买吗」→ 挂成真会执行的定时任务（2026-12-26）
+
+**机制**：微信提问 → agent 调 `mcp_trading_price_watch_add` → 落 `sa_price_watch` →
+守护线程每 `interval_minutes` 扫一轮 → 命中推微信（**只提醒，绝不下单**）。
+模块 `stock-advisor/price_watch.py`（**不 import app**，可离线测），端点 `/api/price-watch`
+（POST/GET/DELETE + POST /check），MCP 三个工具（add/list/cancel），
+配置段 `price_watch`（默认 enabled / 5 分钟 / 30 天 / 最多 30 条 / 快照最长 15 分钟）。
+
+**三条红线**：
+1. **拿不到新鲜行情就不判定**：`quote_is_fresh` 先看「是不是今天」，再看「是不是超过 15 分钟」。
+   ⇒ **收盘后 / 周末，守护线程必然跳过**（快照是上一交易日的）。这不是 bug，是设计。
+2. **幂等命中必须回报库里那一条**：不能按本次请求回报条件/目标价。原来去重键只按 (code, condition)，
+   用户说「改成 1300」被静默吞掉，接口却回 1300 ⇒ 机器人承诺「到 1300 提醒你」而库里挂的是 1400
+   —— **假承诺比不挂更坏**。已修：去重键 = 代码 + 条件 + **目标价**；命中时按库里的行回报，
+   并说明「已经挂着（#id，价格 ≤ X）」。
+3. **replica 不判价**：replica 的通知被抑制而库是共享的，它会把命中置 triggered 却没人收到。
+
+**agent 话术**：「带价格条件」**包括疑问句**（「跌到 12.5 能买吗」）。只给陈述句语料时，
+模型会把疑问句当咨询、只说「我可以帮你盯着」→ 条件丢在这一轮里。规则里写死「不许反问要不要我帮你盯着」；
+工具返回 already_existed=true 时要照实说「之前就挂着」。
+
+### 📦 101 发版路线修正：ghcr 拉不动，实际走「101 本地构建」（2026-12-26）
+
+**实测（别再重复踩）**：
+
+| 通路 | 101 实测 |
+|---|---|
+| ghcr.io manifest | 可达（2.4s） |
+| ghcr blob（pkg-containers.githubusercontent.com） | **3.6KB/s** ⇒ 2.5GB 镜像要拉几天 |
+| raw.githubusercontent.com | curl 直接挂死 |
+| pypi.org | 超时（必须 CN 源） |
+| 宿主 curl mirrors.cloud.tencent.com | **38MB/s**（解析到加速 IP `169.254.0.3`） |
+| **容器内** curl 同一镜像站 | 14MB/s（解析到公网 IP） |
+
+**⇒ docker build 必须带 `--add-host`**：`--add-host mirrors.cloud.tencent.com:169.254.0.3`。
+不带 → build 容器走公网 IP → pip 只有 **50KB/s**（nanobot 128 包要 1~3 小时，撞 build timeout）；
+带上 → **57MB/s**（128 包 70 秒）。宿主的加速 IP 容器 DNS 拿不到，必须显式塞进去。
+
+**nanobot 安装前必须设 `NANOBOT_SKIP_WEBUI_BUILD=1`**（已改进仓库 Dockerfile.prod）：
+nanobot 的 hatch 钩子要下 Bun 跑 WebUI 打包，构建机连不上 GitHub Releases → 60s 读超时 →
+第 8/13 步直接失败。生产口径本来就没有 WebUI 产物（现网 venv 里没有 `webui/dist`，
+运行时也一直带 SKIP=1），跳过与生产一致，还让构建不依赖外网。
+
+**101 本地发版三件套**：
+1. **上下文**：`git archive <sha> stock-advisor` + `git -C nanobot archive <sub-sha>` → tar.gz → scp（**2.29MB/s**）。
+   ⚠️ Windows 上 `git archive` 按 `core.autocrlf=true` 产出 **CRLF** 文件 ⇒ **LF 的补丁打不上**，
+   `patch` 匹配失败但脚本继续往下跑 ⇒ **镜像里是旧代码且不报错**。
+   正解：`git -c core.autocrlf=false archive ...`；打完用 `git hash-object` 对齐仓库 blob 哈希再构建。
+2. **Dockerfile**：用仓库的 `Dockerfile.prod` 生成 `.cn` 变体（pip 源 + apt 源换腾讯云），**别改仓库里那个**。
+3. **部署**：官方 `scripts/deploy_101.sh` 的本地版 —— `docker image prune -a -f` **必须改成
+   `docker image prune -f`**（否则会把刚构建好、还没被容器引用的本地镜像一起删掉）；
+   磁盘预检按「拉取」算 2600MB，本地镜像已落盘 ⇒ 用 `REQUIRED_MB=400` 覆盖。
+
+**磁盘**：101 只有 40G，构建上下文 199MB + 打包 162MB + 每镜像 2.5GB，连发 3 版就 99%。
+发版前删旧备份容器 + 旧镜像（用户已授权），构建完删上下文。
+
+**微信出站会话（容器重启后必踩）**：`ilink` 报 `sendmessage ret=-2 errmsg=prepare failed` 时，
+**notifystart 救不回来**（服务端要求绑定后至少一次交互）—— **必须让用户在微信里给 bot 发一条任意消息**。
+系统日志里那句「出站会话已断（prepare failed）…需要你在微信里给 bot 发一条任意消息」就是结论，
+不是代码 bug。同理**全站出站通知**（公众号提醒等）会一起失效，不只是价格监控。
+
+
 ### 🏗️ GitHub Actions 流水线构建生产镜像（2026-12-20，用户「你可以改造github，增加流水线构建镜像」）
 
 **背景**：101 的发版方式是「服务器上本地构建 overlay 镜像」—— 镜像链已到 **125 层**（Docker 硬上限），
