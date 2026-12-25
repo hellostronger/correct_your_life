@@ -34,6 +34,14 @@ RUN python3 -m venv /opt/nanobot-venv
 COPY stock-advisor/requirements.nanobot.txt /tmp/requirements.nanobot.txt
 RUN /opt/nanobot-venv/bin/pip install --no-cache-dir -r /tmp/requirements.nanobot.txt
 # nanobot 本体来自 submodule（hellostong/nanobot），按生产口径从源码目录装
+#
+# NANOBOT_SKIP_WEBUI_BUILD=1 必须**在装 nanobot 之前**设好（2026-12-25 实测）：
+# nanobot 的 hatch 构建钩子会试着下 Bun 跑 WebUI 打包；构建机连不上 GitHub
+# Releases 就 60 秒读超时直接失败（101 上真踩过：第 8/13 步挂掉）。
+# 而生产口径**本来就没有** WebUI 产物 —— 现网 venv 里的 nanobot 包里没有
+# webui/dist，运行时也一直带着 SKIP_WEBUI_BUILD=1，所以构建期跳过与生产一致，
+# 还让镜像构建不依赖外网下载。
+ENV NANOBOT_SKIP_WEBUI_BUILD=1
 COPY nanobot/ /opt/nanobot/
 RUN /opt/nanobot-venv/bin/pip install --no-cache-dir /opt/nanobot \
  && rm -rf /opt/nanobot/.git
