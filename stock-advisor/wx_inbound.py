@@ -262,6 +262,15 @@ def poll_once(deps: dict, reply_fn=None) -> dict:
             continue
         if ctx:
             record_inbound_context(user_id, ctx)      # 缓存了，出站就能挂对对话
+            # 官方同款（runtime.py:1177 `_retry_deferred_messages`）：用户一说话，
+            # 服务端就重新给这个 bot 出站资格 —— 趁现在把之前发不出去的消息补发出去。
+            # 以前这里是**直接丢**，所以用户体感是「机器人老断、老丢消息」。
+            try:
+                import notifier
+                notifier.flush_wx_outbox(limit=10)
+            except Exception as exc:                  # noqa: BLE001
+                print(f"[wx-in] 补发延迟队列失败: {type(exc).__name__}: {exc}",
+                      flush=True)
         text = extract_text(msg)
         media = describe_media(msg)
         images = extract_images(msg)

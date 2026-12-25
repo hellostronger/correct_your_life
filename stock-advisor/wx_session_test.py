@@ -316,12 +316,44 @@ _orig_db = notifier._db_exec
 _orig_ctx = notifier._context_token_for
 _orig_ensure = notifier.ensure_session
 _orig_send = ilink_client.send_message
+_orig_get_config = ilink_client.get_config
+_orig_send_typing = ilink_client.send_typing
+_orig_enqueue = notifier._outbox_enqueue
 
 notifier.ilink_creds_ex = lambda: ({"bot_token": "t", "baseurl": "https://b",
                                     "ilink_user_id": "u1"}, "")
 notifier._db_exec = _fake_db_exec
 notifier._context_token_for = lambda uid: "ctx-1"
 heal_calls = []
+
+# 2026-12-26：出站前多了官方 prepare 序列（getconfig → sendtyping）。
+# 这里必须打桩，否则单测会真去连 https://b（挂 30s+ 才超时）。
+prepare_calls = {"getconfig": 0, "sendtyping": 0}
+
+
+def _fake_get_config(token, base, uid, context_token="", timeout=15):
+    prepare_calls["getconfig"] += 1
+    return {"ret": 0, "typing_ticket": "tt-1"}
+
+
+def _fake_send_typing(token, base, uid, typing_ticket, status=1, timeout=15):
+    prepare_calls["sendtyping"] += 1
+    return {"ret": 0}
+
+
+ilink_client.get_config = _fake_get_config
+ilink_client.send_typing = _fake_send_typing
+
+# 延迟队列：prepare failed 时消息**不能丢**，要进队列
+queued = []
+
+
+def _fake_enqueue(uid, title, content, event=""):
+    queued.append({"uid": uid, "title": title, "content": content, "event": event})
+    return {"ok": True, "id": 99, "already": False, "error": ""}
+
+
+notifier._outbox_enqueue = _fake_enqueue
 
 
 def _fake_ensure(creds=None):
@@ -372,6 +404,12 @@ ck(st["session_expired"] is True and st["expired_for_s"] >= 0,
 ck("微信里给 bot 发一条" in (out.get("hint") or ""),
    "hint 明确写出恢复办法（在微信里发一条消息）")
 ck(len(heal_calls) == 1, "本轮自愈一次")
+ck(prepare_calls["getconfig"] >= 1 and prepare_calls["sendtyping"] >= 1,
+   "发送前走过官方 prepare 序列（getconfig → sendtyping）")
+ck(len(queued) == 1 and queued[0]["title"] == "标题",
+   "prepare failed → 消息进延迟队列（**不丢**）")
+ck(out.get("results") and out["results"][0].get("queued") is True,
+   "返回体标出 queued（前端/日志能看出是排队不是丢失）")
 out2 = notifier._send_wx_impl("标题2", "内容2")
 ck(len(heal_calls) == 1, "限频窗口内第二条推送不再重复 notifystart")
 ck(notifier.wx_session_status()["prepare_failed_count"] == 2, "失败次数累计")
@@ -405,7 +443,14 @@ notifier.ilink_creds_ex = _orig_creds
 notifier._db_exec = _orig_db
 notifier._context_token_for = _orig_ctx
 notifier.ensure_session = _orig_ensure
+notifier._outbox_enqueue = _orig_enqueue
 ilink_client.send_message = _orig_send
+ilink_client.get_config = _orig_get_config
+ilink_client.send_typing = _orig_send_typing
+try:
+    notifier._typing_tickets.clear()
+except Exception:
+    pass
 _reset_session()
 
 

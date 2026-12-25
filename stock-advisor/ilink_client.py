@@ -156,6 +156,46 @@ def notify_stop(token: str, base_url: str, timeout: float = 15) -> dict:
                  {"base_info": _base_info()}, token=token, timeout=timeout)
 
 
+def get_config(token: str, base_url: str, ilink_user_id: str,
+                context_token: str = "", timeout: float = 15) -> dict:
+    """POST ilink/bot/getconfig —— **官方出站流程的第一步**。
+
+    官方插件（@tencent-weixin/openclaw-weixin）发消息前会调它，两个用途：
+      1. 取 **typing_ticket**（会话票据，TTL 24 小时）；
+      2. 拿**新鲜的 context_token**（旧的过期后服务端会重新下发一份）。
+    我们以前只有 notifystart + sendmessage，跳过了这一步 —— 服务端认为
+    「没有可用的会话上下文」，于是 ret=-2 prepare failed。
+
+    实测（2026-12-26）：带旧 context_token 调它 ret=0 且能拿到 typing_ticket，
+    但**不一定**回传新 context_token（上下文彻底过期时就不回）。
+    """
+    return _post(base_url, "ilink/bot/getconfig",
+                 {"ilink_user_id": ilink_user_id,
+                  "context_token": context_token or None,
+                  "base_info": _base_info()},
+                 token=token, timeout=timeout)
+
+
+def send_typing(token: str, base_url: str, ilink_user_id: str,
+                typing_ticket: str, status: int = 1, timeout: float = 15) -> dict:
+    """POST ilink/bot/sendtyping —— **官方出站流程的第二步（会话「准备」信号）**。
+
+    status=1 = 正在输入，2 = 停止输入。官方发消息前先 sendtyping，发送过程中
+    每 5 秒再发一次（_typing_keepalive_loop）保持会话热度。
+
+    ⚠️ 端点是 `ilink/bot/sendtyping`，**不是** `ilink/bot/msg/sendtyping`（多了
+    msg/ 会变成一条被忽略的路径，返回 ret=0 但什么也没做 —— 踩过这个坑）。
+    """
+    if not typing_ticket:
+        return {"ret": 0, "errmsg": "no typing_ticket"}
+    return _post(base_url, "ilink/bot/sendtyping",
+                 {"ilink_user_id": ilink_user_id,
+                  "typing_ticket": typing_ticket,
+                  "status": int(status),
+                  "base_info": _base_info()},
+                 token=token, timeout=timeout)
+
+
 def send_message(token: str, base_url: str, to_user_id: str, text: str,
                  context_token: str = "", client_id: str = "") -> dict:
     """发文本消息：message_type=2(BOT)、message_state=2(FINISH)、item type=1(TEXT)。

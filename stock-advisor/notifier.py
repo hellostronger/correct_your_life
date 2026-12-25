@@ -620,7 +620,148 @@ def _wx_log(title: str, out: dict) -> None:
                       "需要你在微信里给 bot 发一条任意消息才能恢复推送。", flush=True)
 
 
-def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
+# ---------------- 出站前的「准备」动作（2026-12-26，对齐官方插件） ----------------
+# 官方（@tencent-weixin/openclaw-weixin）发消息前是两步准备：
+#   getconfig（取 typing_ticket / 让服务端重发 context_token）→ sendtyping（会话准备信号）
+#   → 才 sendmessage。我们以前只有 notifystart + sendmessage，服务端认为「这个 bot
+#   没有可用的会话上下文」→ ret=-2 prepare failed。
+# ⚠️ sendtyping 端点是 ilink/bot/sendtyping（不是 ilink/bot/msg/sendtyping）。
+_TYPING_TICKET_TTL_S = 1800        # typing_ticket 缓存 30 分钟（官方缓存 24 小时）
+_typing_tickets: dict[str, tuple[str, float]] = {}
+
+
+def _typing_ticket_for(creds: dict, uid: str, ctx: str) -> str:
+    """取 typing_ticket（带缓存）。getconfig 失败返回空串（不阻断发送）。"""
+    now = time.time()
+    hit = _typing_tickets.get(uid)
+    if hit and hit[0] and now - hit[1] < _TYPING_TICKET_TTL_S:
+        return hit[0]
+    try:
+        resp = ilink_client.get_config(creds.get("bot_token") or "",
+                                       creds.get("baseurl") or ilink_client.BASE_URL,
+                                       uid, ctx)
+    except Exception as exc:                      # noqa: BLE001
+        print(f"[wx] getconfig 失败: {type(exc).__name__}: {exc}", flush=True)
+        return ""
+    ticket = str(resp.get("typing_ticket") or "")
+    if ticket:
+        _typing_tickets[uid] = (ticket, now)
+    new_ctx = str(resp.get("context_token") or "")
+    if new_ctx and new_ctx != ctx:
+        # 服务端重新下发了 context_token → 存回去（比旧的有效）
+        try:
+            _db_exec("UPDATE sa_wx_users SET context_token = %s "
+                     "WHERE ilink_user_id = %s", (new_ctx, uid))
+        except Exception:
+            pass
+    return ticket
+
+
+def _wx_prepare(creds: dict, uid: str, ctx: str) -> None:
+    """官方出站流程：getconfig → sendtyping。失败不阻断发送（只是少一步准备）。"""
+    ticket = _typing_ticket_for(creds, uid, ctx)
+    if not ticket:
+        return
+    try:
+        ilink_client.send_typing(creds.get("bot_token") or "",
+                                 creds.get("baseurl") or ilink_client.BASE_URL,
+                                 uid, ticket, 1)
+    except Exception as exc:                      # noqa: BLE001
+        print(f"[wx] sendtyping 失败: {type(exc).__name__}: {exc}", flush=True)
+
+
+def _send_wx_once(creds: dict, uid: str, text: str, ctx: str) -> tuple[bool, str]:
+    """单发一次：prepare → sendmessage。返回 (ok, err)。
+
+    与 _send_wx_impl 分开：延迟队列补发要用它，且**不能再触发入队**（否则死循环）。
+    """
+    _wx_prepare(creds, uid, ctx)
+    try:
+        ilink_client.send_message(
+            creds.get("bot_token") or "",
+            creds.get("baseurl") or ilink_client.BASE_URL,
+            uid, text, context_token=ctx)
+        return True, ""
+    except Exception as exc:                      # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _outbox_enqueue(uid: str, title: str, content: str, event: str = "") -> dict:
+    """发不出去的消息**排进延迟队列**（官方同款：等用户下次说话时补发）。
+
+    以前这里是直接丢 —— 日志里能看见「📰 公众号新文章」推送失败就没了，
+    用户体感就是「机器人老断、老丢消息」。
+    """
+    try:
+        import wx_outbox
+        # 走 _db_exec（而不是直接 from app import get_conn）：
+        # 单测可以打桩，不必 import app（闸门纪律：单测不许 import app）
+        res = wx_outbox.enqueue(_db_exec, uid=uid, title=title,
+                                content=content, event=event)
+        if res.get("ok"):
+            print("[wx] 已排入延迟队列（等会话恢复后补发）: #%s 「%s」"
+                  % (res.get("id"), str(title or "")[:40]), flush=True)
+        return res
+    except Exception as exc:                      # noqa: BLE001
+        print(f"[wx] 入队失败: {type(exc).__name__}: {exc}", flush=True)
+        return {"ok": False, "error": str(exc)}
+
+
+def flush_wx_outbox(limit: int = 20, exec_sql=None) -> dict:
+    """补发延迟队列里的消息。
+
+    官方是在「收到用户入站消息」时补发（那时的 context_token 刚刷新，最容易成功）；
+    我们另外每 5 分钟也扫一次（万一用户没说话、但服务端那边恢复了）。
+
+    `exec_sql` 默认走 notifier._db_exec（形如 (sql, params, fetch)），
+    **不直接拿 conn** —— 这样单测可以打桩，不必 import app（闸门纪律）。
+    """
+    try:
+        import wx_outbox
+    except Exception as exc:                      # noqa: BLE001
+        return {"ok": False, "error": str(exc)}
+    db = exec_sql or _db_exec
+    creds, _cerr = ilink_creds_ex()
+    if not creds.get("bot_token"):
+        return {"ok": False, "error": "尚未登录微信"}
+    sent = failed = expired = 0
+    try:
+        expired = wx_outbox.expire_due(db)
+        rows = wx_outbox.pending(db, limit=limit)
+        for row in rows:
+            if wx_outbox.is_expired(row):
+                continue
+            uid = row.get("uid") or ""
+            text = str(row.get("title") or "")
+            if row.get("content"):
+                text = text + "\n\n" + str(row.get("content"))
+            # **补发必须标原定时间**：晚到的「🔔 价格到了」不带时间戳，
+            # 用户会以为刚刚才触发 —— 那时价格早就不是那个价了（可能已错过买点）。
+            prefix = wx_outbox.delivery_prefix(row)
+            if prefix:
+                text = prefix + text
+            ok, err = _send_wx_once(creds, uid, text, _context_token_for(uid))
+            try:
+                if ok:
+                    wx_outbox.mark_sent(db, row.get("id"))
+                else:
+                    wx_outbox.mark_failed(db, row.get("id"), err)
+            except Exception:
+                pass
+            if ok:
+                sent += 1
+            else:
+                failed += 1
+    except Exception as exc:                      # noqa: BLE001
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if sent or failed or expired:
+        print("[wx] 延迟队列补发: 成功 %d / 仍失败 %d / 过期 %d" % (sent, failed, expired),
+              flush=True)
+    return {"ok": True, "sent": sent, "failed": failed, "expired": expired}
+
+
+def _send_wx_impl(title: str, content: str, conf: dict | None = None,
+                  event: str = "") -> dict:
     """send_wx 的实现体：只算结果，**不打任何日志**（日志统一在 send_wx 出口）。"""
     creds, cerr = ilink_creds_ex()
     if not creds.get("bot_token"):
@@ -653,20 +794,17 @@ def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
     results, ok_any = [], False
     for uid in recips:
         err = ""
+        ctx = _context_token_for(uid)
         for attempt in (1, 2):
-            try:
-                ilink_client.send_message(
-                    creds["bot_token"], creds.get("baseurl") or ilink_client.BASE_URL,
-                    uid, text, context_token=_context_token_for(uid))
+            ok, err = _send_wx_once(creds, uid, text, ctx)
+            if ok:
                 err = ""
                 break
-            except Exception as exc:                  # noqa: BLE001
-                err = f"{type(exc).__name__}: {exc}"
-                # 第一次失败且是「没活跃会话」→ 补一次 notifystart 再试一次。
-                # 限频：两次自愈间隔 < _WX_HEAL_MIN_INTERVAL_S 时不重试。
-                if attempt == 1 and "prepare failed" in err and _wx_try_heal(creds):
-                    continue
-                break
+            # 第一次失败且是「没活跃会话」→ 补一次 notifystart 再试一次。
+            # 限频：两次自愈间隔 < _WX_HEAL_MIN_INTERVAL_S 时不重试。
+            if attempt == 1 and "prepare failed" in err and _wx_try_heal(creds):
+                continue
+            break
         if not err:
             results.append({"uid": uid, "ok": True})
             ok_any = True
@@ -674,6 +812,12 @@ def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
         else:
             if "prepare failed" in err:
                 _wx_note_prepare_failed()
+                # **别丢**：排进延迟队列，等用户下次说话（服务端恢复出站资格）后补发
+                q = _outbox_enqueue(uid, title, content, event)
+                if q.get("ok"):
+                    results.append({"uid": uid, "ok": False, "error": err,
+                                    "queued": True, "outbox_id": q.get("id")})
+                    continue
             results.append({"uid": uid, "ok": False, "error": err})
     out = {"ok": ok_any, "channel": "wx", "results": results}
     if not ok_any:
@@ -683,16 +827,17 @@ def _send_wx_impl(title: str, content: str, conf: dict | None = None) -> dict:
         # 「这个 bot 客户端没有活跃会话」—— 绝大多数情况是没调 notifystart
         # （服务重启后没人重新声明在线），而不是消息内容有问题。
         if "prepare failed" in first:
-            out["hint"] = ("iLink 返回 prepare failed：该 bot 当前没有活跃会话（已自动补一次 "
-                           "notifystart）。服务端要求绑定后有交互才能出站 —— "
-                           "在微信里给 bot 发一条任意消息即可恢复推送。")
+            out["hint"] = ("iLink 返回 prepare failed：服务端收回了这个 bot 的出站资格"
+                           "（用户太久没在微信里说话）。消息**没有丢**，已排入延迟队列 —— "
+                           "你在微信里给 bot 发一条任意消息，系统会自动补发。")
         elif fallback:
             out["hint"] = ("收件人是绑定者兜底（没收到过入站消息）。"
                            "在微信里给 bot 发一条后会记下 context_token，更稳。")
     return out
 
 
-def send_wx(title: str, content: str, conf: dict | None = None) -> dict:
+def send_wx(title: str, content: str, conf: dict | None = None,
+           event: str = "") -> dict:
     """推送到已绑定的微信（iLink Bot）。content 纯文本（微信不支持 Markdown 渲染）。
 
     收件人优先级：
@@ -708,7 +853,7 @@ def send_wx(title: str, content: str, conf: dict | None = None) -> dict:
     日志：实现体 `_send_wx_impl` 不打日志，这里经 `_wx_log` **恰好打一条**
     （成功/失败统一格式，F3）。
     """
-    out = _send_wx_impl(title, content, conf)
+    out = _send_wx_impl(title, content, conf, event)
     _wx_log(title, out)
     return out
 
@@ -840,7 +985,11 @@ def notify(title: str, content: str = "", conf: dict | None = None,
     for ch in enabled:
         fn = send_wx if ch == "wx" else send_email
         try:
-            results.append(fn(title, content or title, conf))
+            if ch == "wx":
+                # 带 event 下去：出站失败入延迟队列时，队列里能看出是哪类消息
+                results.append(fn(title, content or title, conf, event=event))
+            else:
+                results.append(fn(title, content or title, conf))
         except Exception as exc:
             results.append({"ok": False, "channel": ch,
                             "error": f"{type(exc).__name__}: {exc}"})

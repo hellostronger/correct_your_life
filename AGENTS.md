@@ -26,6 +26,43 @@
 模型会把疑问句当咨询、只说「我可以帮你盯着」→ 条件丢在这一轮里。规则里写死「不许反问要不要我帮你盯着」；
 工具返回 already_existed=true 时要照实说「之前就挂着」。
 
+### 📮 微信出站「老断、老丢消息」：根因 = 出站资格随会话上下文过期（2026-12-26）
+
+**用户原话**：「为什么经常会断？但是别人 openclaw 没有这种糟糕的用户体验」。
+
+#### 根因（实测证据链，不是猜测）
+
+| 事实 | 证据 |
+|---|---|
+| iLink 出站要**用户先说过话**才给资格 | 服务端给每个用户维护 context_token；用户发一条入站消息才生成/续期，闲久了被收回 → `sendmessage ret=-2 errmsg=prepare failed`（官方常量 ERRCODE_CONTEXT_RESTRICTED） |
+| 我们的 context_token 是 8.5 小时前的旧值 | `sa_wx_users.context_token` 长度 136，最后更新 = 用户最后一次说话（12-25 16:14 CST）；`get_updates_buf` 游标同一时刻 |
+| **不是** token 过期、不是轮询断了 | 入站长轮询是活的（poll_count 86→87/40s、last_error=null、getupdates 正常返空队列）、notifystart 也成功 ⇒ 服务端认得客户端却拒绝发 |
+| 官方插件出站是**三步** | getconfig → sendtyping → sendmessage；我们以前只有 notifystart + sendmessage |
+| **我们以前发不出去就直接丢** | 日志里「📰 公众号新文章」推送失败就没了 —— 这才是「老丢消息」的体感来源 |
+| 官方是「排队 + 用户下次说话时补发」 | `nanobot/channels/weixin/runtime.py:1177 _retry_deferred_messages`；openclaw 是对话式、上下文常热且有延迟队列 ⇒ 别人没这毛病 |
+
+**恢复办法只有一个**：让用户在微信里给 bot 发一条任意消息。**notifystart 救不回来**（服务端要求绑定后至少一次交互）。
+全站出站通知（公众号提醒、价格监控）会一起失效，不只是价格监控。
+
+#### 改动（2026-12-26）
+
+| 文件 | 改动 |
+|---|---|
+| `ilink_client.py` | 新增 `get_config()` / `send_typing()`。⚠️ sendtyping 端点是 `ilink/bot/sendtyping`，**不是** `ilink/bot/msg/sendtyping`（后者返回 ret=0 但什么也没做） |
+| `wx_outbox.py`（新） | `sa_wx_outbox` 延迟队列：DDL / 去重键 / MAX_PENDING=50 / TTL=12h / `delivery_prefix()`。**不 import app**，DB 走 `exec_sql(sql, params, fetch)`（= `notifier._db_exec` 签名）⇒ 单测可打桩、不连生产库 |
+| `notifier.py` | `_wx_prepare()`（getconfig→sendtyping）、`_send_wx_once()`（单发不触发入队）、`_outbox_enqueue()`、`flush_wx_outbox()`；prepare-failed 时**入队不丢弃**（返回 `queued: True, outbox_id`） |
+| `wx_inbound.py` | 收到入站消息、缓存 context_token 后立刻 `flush_wx_outbox(limit=10)`（官方同款） |
+| `app.py` | 建表并入 `wx_outbox.DDL`；新增 `_wx_outbox_loop`（5 分钟巡检）+ `GET /api/wx-outbox` + `POST /api/wx-outbox/flush` |
+
+#### 三条纪律
+
+1. **补发必须带「原定时间」**（用户 2026-12-26 明确要求）：晚于 2 分钟才算补发，前缀「【补发 · 原定 MM-DD HH:MM】」。
+   不带时间戳的迟到价格提醒比不提醒更害人 —— 用户会以为刚刚才触发，那时价格早不是那个价。
+2. **naive/aware 时间不能直接相减**：库里 `created_at` 是 TIMESTAMPTZ（aware），调用方常传 naive 的 `datetime.now()`
+   ⇒ TypeError 被 except 吞掉 ⇒ **前缀静默消失**、`is_expired` 永远返回 False（过期消息被反复补发）。
+   统一走 `wx_outbox._aware()`。
+3. **改 `mcp/trading_mcp.py` / `wx_chat.py` 必须重启容器**（MCP server 是 nanobot 拉的子进程）。
+
 ### 📦 101 发版路线修正：ghcr 拉不动，实际走「101 本地构建」（2026-12-26）
 
 **实测（别再重复踩）**：

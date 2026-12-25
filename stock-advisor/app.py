@@ -116,6 +116,7 @@ import web_chat
 import wx_chat
 import wx_commands
 import wx_inbound
+import wx_outbox
 import x_monitor
 import model_watch
 
@@ -794,6 +795,11 @@ def init_db():
         ddl += price_watch.DDL
     except Exception as exc:
         print(f"[init_db] 价格监控 DDL 跳过: {exc}", flush=True)
+    # 微信延迟出站队列（2026-12-26）：出站被服务端收回时先排队，不丢消息。
+    try:
+        ddl += wx_outbox.DDL
+    except Exception as exc:
+        print(f"[init_db] 微信延迟队列 DDL 跳过: {exc}", flush=True)
     # 财报排期落库（2026-12-14 用户裁决「应该落数据库，不要只是缓存」）：
     # sa_earnings_events(每条排期) + sa_earnings_map(板块映射) +
     # sa_earnings_state(单行元信息)；earnings_sync.py 自带 DDL（幂等）。
@@ -4705,6 +4711,58 @@ def cancel_price_watch(watch_id: int):
 def check_price_watches_now():
     """立刻跑一轮检查（不等守护线程；也供排查用）。"""
     return _price_watch_round()
+
+
+# ---------------- 微信延迟出站队列（2026-12-26） ----------------
+# 出站被服务端收回时消息不丢，进 sa_wx_outbox 等用户下次说话后补发。
+# 这两个端点是**只读 + 手动触发**，用来查「到底哪些消息卡住了」。
+
+def _wx_outbox_exec(sql, params=(), fetch=None):
+    """wx_outbox 的 exec_sql 适配器（与 notifier._db_exec 同签名）。"""
+    with get_conn() as conn, conn.cursor() as cur:
+        cur.execute(sql, params)
+        if fetch == "one":
+            return cur.fetchone()
+        if fetch == "all":
+            return cur.fetchall()
+        conn.commit()
+    return None
+
+
+@app.get("/api/wx-outbox")
+def list_wx_outbox(limit: int = 50):
+    """列延迟队列里待补发的消息（连同「原定时间」，一眼看出卡了多久）。"""
+    rows = wx_outbox.pending(_wx_outbox_exec, limit=limit)
+    now = datetime.now()
+    out = []
+    for r in rows:
+        created = r.get("created_at")
+        age_min = None
+        try:
+            age_min = int((now - created).total_seconds() // 60) if created else None
+        except Exception:
+            age_min = None
+        out.append({
+            "id": r.get("id"),
+            "uid": r.get("uid"),
+            "title": r.get("title"),
+            "content": r.get("content"),
+            "event": r.get("event"),
+            "attempts": r.get("attempts"),
+            "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
+            "age_min": age_min,
+            "expires_at": r.get("expires_at").isoformat()
+            if hasattr(r.get("expires_at"), "isoformat") else r.get("expires_at"),
+            "delivery_prefix": wx_outbox.delivery_prefix(r, now=now),
+        })
+    return {"ok": True, "count": len(out), "items": out}
+
+
+@app.post("/api/wx-outbox/flush")
+def flush_wx_outbox_now(limit: int = 20):
+    """立刻补发一轮（不等守护线程；也供排查用）。"""
+    import notifier
+    return notifier.flush_wx_outbox(limit=limit)
 
 
 def _price_watch_round(conf: dict | None = None) -> dict:
@@ -16608,8 +16666,25 @@ _start_daemon(_inst_loop, "sa_inst")
 # 表现就是「微信机器人自动断开 / 消息时有时无」，而且 replica 还会自己回一遍
 # 造成重复回复（replica 只抑制了 notifier，wx_inbound.send_text 是直连 iLink 的）。
 # replica 的网页与 API 仍全部可用，只是不碰微信通道。
+def _wx_outbox_loop():
+    """延迟出站队列补发线程（2026-12-26）。
+
+    官方插件是在「用户发来消息」时补发（那时的 context_token 刚刷新，最容易成功）；
+    这里再补一个 5 分钟一轮的巡检 —— 万一用户没说话、但服务端那边恢复了出站资格，
+    队列里的消息也能自己走掉，不用等用户开口。
+    """
+    import notifier
+    while True:
+        try:
+            notifier.flush_wx_outbox(limit=20)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[wx-outbox] 补发异常: {type(exc).__name__}: {exc}", flush=True)
+        time.sleep(300)
+
+
 if not _IS_REPLICA:
     _start_daemon(wx_chat.run_forever, "sa_wx_inbound", args=(_wx_deps(),))
+    _start_daemon(_wx_outbox_loop, "sa_wx_outbox")
 else:
     print("[instance] replica：不启动微信入站长轮询（避免与 primary 抢 iLink 会话）",
           flush=True)
