@@ -59,6 +59,7 @@ BAND_FLOOR = 0.3            # 筹码峰带宽：密度掉到峰值 30% 以下即
 
 GRID_MAX_POINTS = 1500       # 输出给前端的完整价格网格点上限（画图 + 区间查询共用）
 PRESSURE_STEPS = (1, 3, 5, 10, 20)   # 现价上方的抛压阶梯（百分比）
+CORE_COVER = 0.6          # 有效成本中枢覆盖多少比例的筹码
 MIN_FLOAT_SAMPLES = 30       # 反推流通股本所需的最少有效样本
 
 
@@ -298,6 +299,44 @@ def pressure_between(grid: list, low: float, high: float) -> dict:
             "cum_low": round(cum_lo, 4), "cum_high": round(cum_hi)}
 
 
+def _narrowest_core(levels: np.ndarray, chips: np.ndarray,
+                    cover: float = CORE_COVER) -> dict | None:
+    """最窄的**连续**价格带，覆盖 ≥ cover 比例的筹码（"有效成本中枢"）。
+
+    为什么不能拿 90% 分位区间当成本区间（用户 2026-12-26 当面指出：
+    「90% 成本区间 5.75~9.19 这个不是说了等于白说」）：
+    分位区间是**从两端按分位切**的，长区间票上会被稀疏的"灰烬筹码"
+    （低换手日残留、摊得很薄的那部分）把两端拉出去，报出来又宽又没信息量。
+    真正有指导意义的是「筹码实际堆在哪一段」—— 密集区 + 支撑压力位。
+    这里给的是**连续**区间：覆盖 cover 比例筹码的最窄价格段。
+    """
+    n = int(levels.size)
+    if n == 0:
+        return None
+    cum = np.cumsum(chips)
+    best = None
+    j = 0
+    for i in range(n):
+        if j < i:
+            j = i
+        base = float(cum[i - 1]) if i > 0 else 0.0
+        while j < n and (float(cum[j]) - base) < cover:
+            j += 1
+        if j >= n:
+            break
+        width = float(levels[j]) - float(levels[i])
+        if best is None or width < best[0]:
+            best = (width, float(levels[i]), float(levels[j]),
+                    float(cum[j]) - base)
+    if best is None:
+        return None
+    width, lo, hi, mass = best
+    return {"low": round(lo, 4), "high": round(hi, 4),
+            "width": round(width, 4),
+            "width_pct": round(width / lo * 100.0, 2) if lo > 0 else None,
+            "cover_pct": round(mass * 100.0, 2)}
+
+
 def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
                               max_levels: int = MAX_LEVELS,
                               curve_points: int = CURVE_POINTS,
@@ -439,6 +478,61 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
     support = below[0] if below else None
     resistance = above[0] if above else None
 
+    # ---- 可执行口径（2026-12-26 用户当面指出「90% 成本区间等于白说」）----
+    # 宽分位区间降级为参考；真正给结论的是：有效成本中枢 + 密集区分档 + 一句话形态。
+    core = _narrowest_core(levels, chips, CORE_COVER)
+    profit_zones = []      # 现价下方的密集区 = 获利盘堆积处
+    trapped_zones = []     # 现价上方的密集区 = 套牢盘 / 抛压处
+    cross_zones = []       # 现价正落在里面的密集区 = 成本重心
+    for b in band_rows:
+        row = {"low": round(b["low"], 4), "high": round(b["high"], 4),
+               "peak": round(b["peak"], 4), "pct": round(b["pct"], 2)}
+        if b["high"] < cur_price:
+            profit_zones.append(row)
+        elif b["low"] > cur_price:
+            trapped_zones.append(row)
+        else:
+            cross_zones.append(row)
+    # 最近的支撑/压力 = 离现价最近的那一片（占比最大的那片不一定最近）
+    nearest_support = (max(profit_zones, key=lambda z: z["high"])
+                       if profit_zones else None)
+    nearest_resistance = (min(trapped_zones, key=lambda z: z["low"])
+                         if trapped_zones else None)
+    vs_avg = ((cur_price - avg_cost) / avg_cost * 100.0) if avg_cost else None
+    if profit_ratio >= 60:
+        side = "获利盘主导"
+    elif profit_ratio <= 25:
+        side = "套牢盘主导"
+    else:
+        side = "获利盘与套牢盘接近均衡"
+    if conc90 is None:
+        disp = "集中度未知"
+    elif conc90 < 0.15:
+        disp = "筹码高度集中"
+    elif conc90 < 0.30:
+        disp = "筹码中等集中"
+    else:
+        disp = "筹码偏分散"
+    _bits = ["现价 %.2f，获利盘 %.0f%%（%s）"
+             % (cur_price, profit_ratio, side)]
+    if vs_avg is not None:
+        _bits.append("平均成本 %.2f（现价偏离 %+.1f%%）"
+                     % (avg_cost, vs_avg))
+    if nearest_resistance:
+        _bits.append("上方第一压力区 %.2f~%.2f（%.0f%% 筹码）"
+                     % (nearest_resistance["low"], nearest_resistance["high"],
+                        nearest_resistance["pct"]))
+    if nearest_support:
+        _bits.append("下方最近支撑区 %.2f~%.2f（%.0f%%）"
+                     % (nearest_support["low"], nearest_support["high"],
+                        nearest_support["pct"]))
+    if cross_zones:
+        _bits.append("现价处在 %.2f~%.2f 这片成本重心里（%.0f%%）"
+                     % (cross_zones[0]["low"], cross_zones[0]["high"],
+                        cross_zones[0]["pct"]))
+    _bits.append(disp)
+    shape = "；".join(_bits)
+
     # ---- 完整网格 / 套牢盘 / 抛压阶梯（用户问「某价位区间压着多少」） ----
     grid = build_grid(levels, chips)
     float_shares, float_note = infer_free_float(clean)
@@ -485,6 +579,9 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
         "avg_cost": round(avg_cost, 4),
         "cost_90": [round(p05, 4), round(p95, 4)],
         "cost_70": [round(p15, 4), round(p85, 4)],
+        # 有效成本中枢：覆盖 60% 筹码的**最窄连续**区间（比宽分位区间有用）
+        "cost_core": core,
+        "price_vs_avg_pct": (round(vs_avg, 2) if vs_avg is not None else None),
         "concentration_90": round(conc90, 4) if conc90 is not None else None,
         "concentration_70": round(conc70, 4) if conc70 is not None else None,
         "peaks": [{"price": round(b["peak"], 4), "pct": round(b["pct"], 2)}
@@ -494,6 +591,12 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
                   for b in band_rows],
         "chip_support": support,
         "chip_resistance": resistance,
+        "nearest_support": nearest_support,
+        "nearest_resistance": nearest_resistance,
+        "profit_zones": profit_zones,
+        "trapped_zones": trapped_zones,
+        "cross_zones": cross_zones,
+        "shape": shape,
         "grid": grid,
         "free_float": (round(float_shares, 0) if float_shares else None),
         "overhead": overhead_row,
@@ -511,6 +614,8 @@ def compute_chip_distribution(bars: list, *, code: str = "", name: str = "",
             "前复权口径：分红送权会把历史成本整体平移，与不复权口径不同",
             "三角分布是模型假设，密集区是概率密度不是真实持仓成本",
             "换手率来自腾讯/东财日 K f61，非交易所逐笔成交还原",
+            "cost_90/cost_70 是**分位**口径，长区间票上会被稀疏尾部拉宽"
+            "（参考意义有限）；有指导意义的是 cost_core 与 profit_zones/trapped_zones",
         ],
         "warnings": warnings,
     }

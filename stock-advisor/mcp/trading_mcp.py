@@ -298,8 +298,17 @@ def chip_distribution(code: str, days: int = 250) -> str:
     """筹码分布 / 成本分布（只读）：这只票的筹码价格分布区间。
 
     code=A股6位(600519) 或 港股4-5位(02513)；days=回溯交易日数，默认 250（约1年）。
-    返回：现价、获利比例(%)、平均成本、90%/70% 成本区间、筹码峰(价位+占比)、
-    主要密集区、筹码支撑位/压力位、数据区间与口径说明。
+    **回答时按这个顺序给结论**（前 6 项有指导意义，后面的宽区间只是参考）：
+    1) shape            一句话结论（获利盘主导/套牢盘主导、平均成本与现价偏离、
+                        上方第一压力区、下方最近支撑区、筹码集中度）
+    2) profit_ratio     获利比例(%)
+    3) avg_cost / price_vs_avg_pct   平均成本与现价偏离（负=多数人亏着）
+    4) cost_core        **有效成本中枢**：覆盖 60% 筹码的**最窄连续**价格段
+    5) trapped_zones / profit_zones   现价上方的套牢密集区 / 下方的获利密集区（带占比）
+    6) nearest_resistance / nearest_support   上方第一压力 / 下方最近支撑
+    ⚠ cost_90 / cost_70 是**分位**口径，长区间票上会被稀疏尾部拉宽到没有指导意义
+    （用户 2026-12-26 原话：「90% 成本区间 5.75~9.19 这个不是说了等于白说」）——
+    **不要拿它们当主要结论**；要区间就用 cost_core 与密集区分档。
     回答「XX 的筹码分布怎么样 / 获利比例多少 / 成本区间在哪 / 套牢盘在哪」
     这类问题时**先调这个工具拿真实数字**，不许凭印象答。
     要问「某个价位区间压着多少筹码 / 涨到 X 会有多少卖盘」→ 用 chip_pressure。
@@ -331,8 +340,8 @@ def chip_distribution(code: str, days: int = 250) -> str:
                           % (exc, ("（后端：%s）" % detail) if detail else "")},
                           ensure_ascii=False)
     if isinstance(data, dict):
-        # curve 是给前端画分布图用的（120 点），别塞进模型上下文
-        data = {k: v for k, v in data.items() if k != "curve"}
+        # curve/grid 是给前端画分布图用的（grid 上千点），别塞进模型上下文
+        data = {k: v for k, v in data.items() if k not in ("curve", "grid")}
     return _cap(data)
 
 

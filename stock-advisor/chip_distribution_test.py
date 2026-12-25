@@ -202,6 +202,72 @@ def test_two_price_regime():
        "压力位在现价之上")
 
 
+def _seq_bars(segments, tr=0.005, tail_tr=0.02, tail_n=20):
+    """造一段日期递增的日 K：segments = [(天数, 价位), ...]，末尾再补 tail_n 天横盘。"""
+    bars = []
+    d = 0
+    for cnt, base in segments:
+        for k in range(cnt):
+            d += 1
+            bars.append({"date": "2026-%02d-%02d" % ((d // 28) % 12 + 1, d % 28 + 1),
+                         "high": base + 0.4, "low": base - 0.4, "close": base,
+                         "turnover": tr})
+    base = segments[-1][1]
+    for k in range(tail_n):
+        d += 1
+        bars.append({"date": "2026-%02d-%02d" % ((d // 28) % 12 + 1, d % 28 + 1),
+                     "high": base + 0.4, "low": base - 0.4, "close": base,
+                     "turnover": tail_tr})
+    return bars
+
+
+# ---------------- 可执行口径：有效成本中枢 / 密集区分档 / 形态（2026-12-26） ----------------
+
+def test_actionable_view():
+    """用户原话：「90% 成本区间 5.75~9.19 这个不是说了等于白说」。
+
+    ⇒ 宽分位区间降级；新增 cost_core（最窄连续区间）+ 密集区分档 + 一句话形态。
+    """
+    # 长历史（低换手 → 老筹码摊成灰）+ 最近一段（筹码真堆在这里）
+    bars = _seq_bars([(300, 20.0), (200, 15.0)], tr=0.003, tail_tr=0.02, tail_n=30)
+    out = cd.compute_chip_distribution(bars)
+    ck(out.get("ok") is True, "长区间样本也算得出来")
+    core = out.get("cost_core") or {}
+    ck(core.get("cover_pct", 0) >= 59.0,
+       "有效成本中枢确实覆盖 ≥60%% 筹码（%.1f%%）" % core.get("cover_pct", 0))
+    w90 = out["cost_90"][1] - out["cost_90"][0]
+    wcore = core.get("high", 0) - core.get("low", 0)
+    ck(wcore <= w90 + 1e-6,
+       "有效成本中枢恒不宽于 90%% 分位区间（%.3f ≤ %.3f）" % (wcore, w90))
+    ck(wcore < w90 * 0.6,
+       "长区间票上中枢明显窄于分位区间（%.3f < %.3f）" % (wcore, w90))
+
+    ck(out.get("price_vs_avg_pct") is not None, "给出现价相对平均成本的偏离")
+    ck(bool(out.get("shape")), "给出一句话形态结论")
+    ck("获利盘" in out["shape"] and "平均成本" in out["shape"],
+       "形态结论里点明获利盘与平均成本")
+    zs = out.get("profit_zones") or []
+    ts = out.get("trapped_zones") or []
+    ck(all(z["high"] < out["price"] for z in zs), "获利密集区都在现价下方")
+    ck(all(z["low"] > out["price"] for z in ts), "套牢密集区都在现价上方")
+    ns = out.get("nearest_support")
+    nr = out.get("nearest_resistance")
+    ck(ns is None or ns["high"] < out["price"], "最近支撑在现价下方")
+    ck(nr is None or nr["low"] > out["price"], "最近压力在现价上方")
+    if zs:
+        ck(ns is not None and abs(ns["high"] - max(z["high"] for z in zs)) < 1e-6,
+           "最近支撑 = 离现价最近的那片获利密集区")
+
+    up = mk_bars(n=120, start=10.0, tr=0.02)
+    up[-1]["close"] = up[-1]["high"] = up[-1]["low"] = 15.0
+    o2 = cd.compute_chip_distribution(up)
+    ck(o2["price_vs_avg_pct"] > 0, "现价高于平均成本 → 偏离为正")
+    dn = mk_bars(n=120, start=10.0, tr=0.02)
+    dn[-1]["close"] = dn[-1]["high"] = dn[-1]["low"] = 5.0
+    o3 = cd.compute_chip_distribution(dn)
+    ck(o3["price_vs_avg_pct"] < 0, "现价低于平均成本 → 偏离为负（多数人亏着）")
+
+
 def test_source_contract():
     """模块不得依赖 app / 数据库 / 网络：源码级断言。"""
     src = (Path(__file__).resolve().parent / "chip_distribution.py").read_text(
@@ -303,6 +369,7 @@ def test_no_float_no_absolute():
 def main():
     print("== chip_distribution 离线测试 ==")
     for fn in (test_grid, test_tri, test_compute_basic, test_profit_ratio_monotone,
+               test_actionable_view,
                test_full_turnover, test_zero_turnover, test_refuse_paths,
                test_bad_data, test_cap_and_extremes, test_two_price_regime,
                test_infer_free_float, test_build_grid, test_pressure_between,
