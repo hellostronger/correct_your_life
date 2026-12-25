@@ -114,7 +114,8 @@ ck(OB.dedupe_key("u1", "t1", "c") != OB.dedupe_key("u1", "t2", "c"),
 # ---------------- 2. 入队 ----------------
 print("2. 入队")
 db = FakeDB()
-now = datetime(2026, 12, 26, 9, 0)
+# 时刻一律带时区（与生产一致：入队/标记都存绝对时刻）
+now = datetime(2026, 12, 26, 9, 0, tzinfo=timezone(timedelta(hours=8)))
 r = OB.enqueue(db.exec, uid="u1", title="📰 公众号新文章",
                content="正文", event="mp_article", now=now)
 ck(r["ok"] and r["id"], "入队成功并拿到 id")
@@ -129,6 +130,16 @@ ck(r3["ok"] and not r3["already"] and r3["id"] != r["id"],
    "不同内容 → 独立一条")
 bad = OB.enqueue(db.exec, uid="", title="x")
 ck(not bad["ok"], "空收件人 → 报错")
+
+# 🔴 入队时刻必须带时区（绝对时刻，AGENTS.md 红线）：
+# naive 的本地墙钟被 PG 按会话时区（生产 Etc/UTC）解读 ⇒ 存成**未来 8 小时**
+# ⇒ age 算成负数 ⇒ 补发前缀永不显示、过期也永不触发（2026-12-26 生产实测抓到）。
+db_tz = FakeDB()
+r_tz = OB.enqueue(db_tz.exec, uid="u2", title="tz", content="c")
+row_tz = db_tz.store["rows"][0]
+ck(row_tz["created_at"].tzinfo is not None,
+   "入队时刻必须带时区（naive → PG 按 UTC 解读 → 存成未来 8 小时）")
+ck(row_tz["expires_at"].tzinfo is not None, "过期时刻也必须带时区")
 
 # ---------------- 3. 待发列表与补发标记 ----------------
 print("3. 待发列表与补发标记")
@@ -208,6 +219,21 @@ ck(mixed.startswith("【补发 · 原定 "),
 ck(OB.delivery_prefix({"created_at": datetime(2026, 12, 25, 6, 30)},
                       now=datetime(2026, 12, 26, 15, 0)).startswith("【补发"),
    "naive created_at + naive now → 也能算出来")
+
+# 🔴 生产真实往返：PG 回读 created_at（UTC aware） + 调用方 now（naive 本地墙钟）。
+# 这一条正是 2026-12-26 生产实测踩到的：入库时传了 naive ⇒ 存成未来 8 小时
+# ⇒ age = -28751s（负）⇒ 前缀永不显示。这里用**正确的绝对时刻**模拟一遍。
+stored = datetime(2026, 12, 25, 17, 13, 53, tzinfo=timezone.utc)
+local_now = (stored.astimezone() + timedelta(minutes=5)).replace(tzinfo=None)
+late_ok = OB.delivery_prefix({"created_at": stored}, now=local_now)
+ck(late_ok.startswith("【补发 · 原定 "),
+   "生产往返：PG 回读的 UTC 时刻 + naive 本地 now → 5 分钟后能算出补发前缀")
+ck(stored.astimezone().strftime("%m-%d %H:%M") in late_ok,
+   "前缀里的原定时刻 = 入队时刻的本地显示")
+fresh_ok = OB.delivery_prefix(
+    {"created_at": stored},
+    now=(stored.astimezone() + timedelta(seconds=30)).replace(tzinfo=None))
+ck(fresh_ok == "", "生产往返：不到 2 分钟 → 不算补发（无前缀）")
 
 # ---------------- 7. 接线静态断言（防「半补丁部署」） ----------------
 print("7. 接线静态断言")

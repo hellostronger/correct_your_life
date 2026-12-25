@@ -204,7 +204,10 @@ def enqueue(exec_sql, uid: str, title: str = "", content: str = "", event: str =
     uid = normalize_uid(uid)
     if not uid:
         return {"ok": False, "id": None, "already": False, "error": "收件人为空"}
-    now = now or datetime.now()
+    # ⚠️ 必须传**带时区**的时刻（绝对时刻，AGENTS.md 红线「时间列按绝对时刻存取」）：
+    # naive 的本地墙钟被 PG 按会话时区（生产是 Etc/UTC）解读 ⇒ 存成未来 8 小时
+    # ⇒ age 算成负数 ⇒ 补发前缀永不显示、过期也永不触发（2026-12-26 生产实测抓到）。
+    now = now or datetime.now(_local_tz())
     title = str(title or "").strip()[:MAX_TITLE]
     content = str(content or "").strip()[:MAX_CONTENT]
     try:
@@ -246,7 +249,7 @@ def mark_sent(exec_sql, outbox_id: int, now=None) -> bool:
     返回 False = 这条已经不在 pending 状态（重复标记 / 已被裁掉），
     调用方据此知道「这一条其实没被处理」。
     """
-    now = now or datetime.now()
+    now = now or datetime.now(_local_tz())
     try:
         rows = exec_sql(_SQL_MARK_SENT, (now, int(outbox_id)), "all") or []
         return len(rows) > 0
@@ -266,7 +269,7 @@ def mark_failed(exec_sql, outbox_id: int, error: str = "") -> bool:
 
 def expire_due(exec_sql, now=None) -> int:
     """把过期的待发消息置为 expired，返回条数。"""
-    now = now or datetime.now()
+    now = now or datetime.now(_local_tz())
     try:
         rows = exec_sql(_SQL_EXPIRE, (now,), "all") or []
         return len(rows)

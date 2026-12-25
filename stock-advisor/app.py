@@ -4733,10 +4733,12 @@ def _wx_outbox_exec(sql, params=(), fetch=None):
 def list_wx_outbox(limit: int = 50):
     """列延迟队列里待补发的消息（连同「原定时间」，一眼看出卡了多久）。"""
     rows = wx_outbox.pending(_wx_outbox_exec, limit=limit)
-    now = datetime.now()
+    # ⚠️ 必须用**带时区**的时刻比较：库里的 created_at 是 aware（TIMESTAMPTZ），
+    # 直接减 naive 的 datetime.now() 会 TypeError → age 永远是 null（2026-12-26 实测）。
+    now = datetime.now(wx_outbox._local_tz())
     out = []
     for r in rows:
-        created = r.get("created_at")
+        created = wx_outbox._aware(r.get("created_at"))
         age_min = None
         try:
             age_min = int((now - created).total_seconds() // 60) if created else None

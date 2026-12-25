@@ -54,14 +54,30 @@
 | `wx_inbound.py` | 收到入站消息、缓存 context_token 后立刻 `flush_wx_outbox(limit=10)`（官方同款） |
 | `app.py` | 建表并入 `wx_outbox.DDL`；新增 `_wx_outbox_loop`（5 分钟巡检）+ `GET /api/wx-outbox` + `POST /api/wx-outbox/flush` |
 
-#### 三条纪律
+#### 四条纪律
 
 1. **补发必须带「原定时间」**（用户 2026-12-26 明确要求）：晚于 2 分钟才算补发，前缀「【补发 · 原定 MM-DD HH:MM】」。
    不带时间戳的迟到价格提醒比不提醒更害人 —— 用户会以为刚刚才触发，那时价格早不是那个价。
 2. **naive/aware 时间不能直接相减**：库里 `created_at` 是 TIMESTAMPTZ（aware），调用方常传 naive 的 `datetime.now()`
    ⇒ TypeError 被 except 吞掉 ⇒ **前缀静默消失**、`is_expired` 永远返回 False（过期消息被反复补发）。
    统一走 `wx_outbox._aware()`。
-3. **改 `mcp/trading_mcp.py` / `wx_chat.py` 必须重启容器**（MCP server 是 nanobot 拉的子进程）。
+3. 🔴 **写时间列必须传带时区的绝对时刻**（AGENTS.md 红线「时间列按绝对时刻存取」）：
+   入队那版传的是 naive 的 `datetime.now()`（本地墙钟）⇒ PG 按**会话时区**解读
+   （101 的 PG 是 `Etc/UTC`）⇒ `created_at` 存成了**未来 8 小时** ⇒
+   `now() - created_at = -28751s`（负）⇒ 补发前缀永不显示、过期也永不触发。
+   **纯逻辑单测抓不到**（假 DB 原样存传入值）⇒ 只能靠真库往返验。
+   已修：`wx_outbox.enqueue/mark_sent/expire_due` 统一用 `datetime.now(_local_tz())`。
+4. **改 `mcp/trading_mcp.py` / `wx_chat.py` 必须重启容器**（MCP server 是 nanobot 拉的子进程）。
+
+#### 本地构建上下文的层级坑（2026-12-26 踩了）
+
+`git -C nanobot archive <sha>` 归档的是 **nanobot 仓库根**（含 pyproject.toml），
+必须解到 `<ctx>/nanobot/`，**不能**解到 `<ctx>/` —— 解错的后果：
+① `COPY nanobot/ /opt/nanobot/` 只拷到 Python 包 ⇒ `pip install /opt/nanobot` 报
+「not installable」；② nanobot 仓库根的 `.dockerignore`（128 字节）**覆盖**了 stock 的
+（704 字节，含 `stock-advisor/config.yaml` 与 `**/.env`）⇒ 构建上下文规则被换掉。
+正解：`tar -xf _nano.tar -C <ctx>/nanobot`，并在构建前核验
+「根 .dockerignore 字节数 = stock 的那份」+「nanobot/pyproject.toml 存在」。
 
 ### 📦 101 发版路线修正：ghcr 拉不动，实际走「101 本地构建」（2026-12-26）
 
