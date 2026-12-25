@@ -55,6 +55,18 @@
 只 COPY 三个文件；**同时提交到 origin/main** —— 对方的发版流程已改成
 「`git archive` 从仓库构建」（AGENTS.md 2026-12-26 的 101 本地构建路线），
 所以推送后对方下一版会自动带上这次修复，不会被覆盖。
+**⚠️ 本轮踩的坑（我自己的操作失误，已修）**：叠层重建容器时我照抄的是**旧版**
+`/tmp/recreate_1024.sh`（12-14 的），而对方 12-25 之后的 `docker run` 已经多了两个挂载：
+`-v /opt/stock-advisor-data/config.yaml:/opt/stock-advisor/config.yaml`（**生产配置**，
+里面有 `sector.data_service_url` ⇒ 缺它所有行情类端点 502）
+与 `-v /opt/stock-advisor-data/nanobot-config.json:/home/svc/.nanobot/config.json`
+（**MCP 注册**，缺它微信 bot 一个工具都调不到）。
+结果：新容器 healthy，但 `/api/chip-distribution` 直接 502「未配置行情服务地址」。
+**两条纪律**：① 重建生产容器前先读对方**当前**的部署脚本（`/tmp/deploy_101_local.sh`）抄参数，
+不要照抄记忆里的旧脚本 —— 对方的参数会随版本加挂载；
+② 重建后必须**冒烟老端点**（`/api/health`、`/api/watchlist`、`/api/quotes`、`/api/t/status`）
++ 新端点，少一个挂载容器照样 healthy，**healthy ≠ 服务完整**。
+
 
 ### 🧠 项目记忆层 jq-memory：记忆走工具，不再只靠 AGENTS.md（2026-12-26）
 
