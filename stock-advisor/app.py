@@ -4620,14 +4620,37 @@ def create_price_watch(body: PriceWatchIn):
                                     ref_price=price, expires_at=expires_at)
     if not res.get("ok"):
         raise HTTPException(400, res.get("error") or "挂监控失败")
-    row = {"code": code, "name": name, "condition": cond, "target": target,
-           "ref_price": price, "note": body.note}
+    # 幂等命中时，回报的必须是**库里那一条**（条件/目标价），不能按本次请求回报。
+    # 2026-12-25 实测踩到：去重键漏了目标价，用户说「改成 1300」被静默吞掉，
+    # 接口却按请求回 1300 → 机器人承诺「到 1300 提醒你」，而库里挂的还是 1400。
+    # 假承诺比不挂更坏 —— 用户会一直等一个永远不会来的提醒。
+    stored = None
+    if res.get("already"):
+        with get_conn() as conn:
+            stored = price_watch.get_watch(conn, res.get("id"))
+    if stored:
+        row = dict(stored)
+        code = str(row.get("code") or code)
+        name = str(row.get("name") or name)
+        cond = str(row.get("condition") or cond)
+        target = float(row.get("target") or 0)
+    else:
+        row = {"code": code, "name": name, "condition": cond, "target": target,
+               "ref_price": price, "note": body.note}
     out = {"ok": True, "id": res.get("id"), "already": res.get("already", False),
            "notice": res.get("notice") or "", "code": code, "name": name,
            "condition": cond, "target": target,
            "condition_text": price_watch.condition_text(row),
            "current_price": price or None,
            "expires_at": expires_at.isoformat(timespec="seconds")}
+    if stored:
+        out["stored"] = True
+        out["requested_target"] = float(body.target or 0)
+        exp_stored = stored.get("expires_at")
+        if isinstance(exp_stored, datetime):
+            out["expires_at"] = exp_stored.isoformat(timespec="seconds")
+        out["notice"] = ("已经挂着同样的监控了（#%s，%s），没有重复创建"
+                          % (res.get("id"), out["condition_text"]))
     if price > 0 and not res.get("already") and not _IS_REPLICA:
         fresh, _why = price_watch.quote_is_fresh(
             quote, now=datetime.now(),

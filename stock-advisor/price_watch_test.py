@@ -51,8 +51,10 @@ class FakeCursor:
             self._rows = [row]
             self.rowcount = 1
         elif "PW:select_by_key" in sql:
+            # 去重键 = 代码 + 条件 + **目标价**（2026-12-25 修：原来漏了目标价）
             self._rows = [r for r in rows
                           if r["code"] == p[0] and r["condition"] == p[1]
+                          and abs(float(r["target"]) - float(p[2])) < 1e-6
                           and r["status"] == "active"]
         elif "PW:select_one" in sql:
             self._rows = [r for r in rows if r["id"] == p[0]]
@@ -244,6 +246,11 @@ ck(PW.dedupe_key("600519", "lte", 12.5) == PW.dedupe_key("sh600519", "lte", 12.5
    "同票同条件同目标 = 同一个键（带不带市场前缀都一样）")
 ck(PW.dedupe_key("600519", "lte", 12.5) != PW.dedupe_key("600519", "gte", 12.5),
    "条件不同 = 不同的键")
+ck(PW.dedupe_key("600519", "lte", 12.5) != PW.dedupe_key("600519", "lte", 13.0),
+   "目标价不同 = 不同的键")
+# 静态闸门：去重 SQL 必须真的把目标价算进键里（helper 与 SQL 曾经各走各的）
+ck("AND target = %s" in PW._SQL_SELECT_BY_KEY,
+   "去重 SQL 的键里必须含目标价（同条件不同目标价要能各挂一条）")
 
 # ---------------- 8. DB 助手（假连接） ----------------
 print("8. DB 助手")
@@ -262,6 +269,17 @@ ck(res2["ok"] and res2["already"] and "没有重复创建" in res2["notice"],
 res3 = PW.add_watch(conn, code="600519", condition="gte", target=30,
                     ref_price=12.8, expires_at=exp)
 ck(res3["ok"] and not res3["already"], "不同条件 → 独立一条")
+# 2026-12-25 补的洞：同票同条件但**目标价不同**，原来是静默吞掉的
+# （接口还按请求回报 → 机器人承诺「到 1300 提醒你」，库里挂的还是 1400）
+res4 = PW.add_watch(conn, code="600519", condition="lte", target=13.0,
+                    ref_price=12.8, expires_at=exp)
+ck(res4["ok"] and not res4["already"],
+   "同票同条件但目标价不同 → 独立一条（不能被静默吞掉）")
+ck(res4["id"] != res["id"], "不同目标价 → 是两条不同的监控")
+res5 = PW.add_watch(conn, code="600519", condition="lte", target=13.0,
+                    ref_price=12.8, expires_at=exp)
+ck(res5["ok"] and res5["already"] and res5["id"] == res4["id"],
+   "同票同条件同目标价 → 仍然幂等（不重复创建）")
 bad = PW.add_watch(conn, code="600519", condition="lte", target=0)
 ck(not bad["ok"] and bad["error"], "非法条件 → 如实报错")
 noprice = PW.add_watch(conn, code="600519", condition="pct_drop", target=5,
@@ -272,7 +290,7 @@ empty = PW.add_watch(conn, code="  ", condition="lte", target=1)
 ck(not empty["ok"], "空代码 → 报错")
 
 rows = PW.list_watches(conn, status="active")
-ck(len(rows) == 2, "active 列表 2 条（重复的那条没多出来）")
+ck(len(rows) == 3, "active 列表 3 条（重复的那条没多出来，不同目标价那条在）")
 got = PW.get_watch(conn, res["id"])
 ck(got.get("code") == "600519" and got.get("note") == "等回调到 12.5",
    "按 id 取回，理由原样存")
@@ -285,7 +303,7 @@ row = PW.get_watch(conn, res["id"])
 ck(row["status"] == "triggered", "命中后状态 = triggered")
 ck(float(row["trigger_price"]) == 12.3, "记下触发价")
 after = PW.list_watches(conn, status="active")
-ck(len(after) == 1, "命中后不再 active")
+ck(len(after) == 2, "命中后不再 active（其余 active 不受影响）")
 
 canc = PW.cancel_watch(conn, res3["id"])
 ck(canc["ok"], "取消成功")

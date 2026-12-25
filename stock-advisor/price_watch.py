@@ -400,10 +400,14 @@ WHERE id = %s
 
 _SQL_SELECT_BY_KEY = """
 -- PW:select_by_key
+-- 去重键 = **代码 + 条件 + 目标价**（三样都要一样才算重复）。
+-- 2026-12-25 修：原来只按 code+condition 去重，于是「等 1400」之后又说「改成 1300」
+-- 会被静默吞掉，接口还按**请求**回报 1300 → 机器人跟用户承诺「到 1300 提醒你」，
+-- 而库里挂的还是 1400 —— 假承诺，比不挂更坏。
 SELECT id, code, name, condition, target, ref_price, note, source, status,
        created_at, expires_at
 FROM sa_price_watch
-WHERE code = %s AND condition = %s AND status = 'active'
+WHERE code = %s AND condition = %s AND target = %s AND status = 'active'
 ORDER BY created_at
 """
 
@@ -479,7 +483,7 @@ def add_watch(conn, code: str, condition: str = "lte", target: float = 0.0,
     now = now or datetime.now()
     try:
         with conn.cursor() as cur:
-            cur.execute(_SQL_SELECT_BY_KEY, (code, cond))
+            cur.execute(_SQL_SELECT_BY_KEY, (code, cond, tgt))
             dup = cur.fetchone()
             if dup:
                 return {"ok": True, "id": _row_value(dup, "id", 0),
