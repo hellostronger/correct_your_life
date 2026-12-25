@@ -103,3 +103,9 @@ stock-advisor/_risk_*.png
 _monkey_preview.png
 monkey_counting_money.svg
 darwin_nuwa_skill_intro.md
+
+# 2026-12-26：jq-memory 项目记忆层（memory/）
+# 真令牌与本地库不入库 —— 模板见 memory/auth.example.yaml，策略 memory/policy.yaml 入库
+memory/auth.yaml
+memory/data/
+memory/logs/

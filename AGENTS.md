@@ -4,6 +4,35 @@
 
 ---
 
+### 🧠 项目记忆层 jq-memory：记忆走工具，不再只靠 AGENTS.md（2026-12-26）
+
+**机制**：MCP 工具 `memory_recall` / `memory_remember` / `memory_forget` / `memory_history` /
+`memory_whoami`（注册在 MCode profile；stdio 启动器 `memory/jq-memory-mcp.mjs`）。
+这 5 个工具只是本地 REST 网关（`http://127.0.0.1:8787`）的薄封装 —— **网关不在，工具全挂**，
+启动器会幂等把它拉起来。项目配置全在 `memory/`，详见 `memory/README.md`。
+
+**三条红线**：
+1. **主体不进参数**：身份只由令牌决定。请求体与 MCP 入参里出现 `user_id` / `tenant_id` /
+   `owner` 一律拒收（422）。**不要试图在参数里"指定"别人的作用域 —— 没有这个选项。**
+2. **能读什么由服务端收敛**：客户端传的 scope 只是请求，与可读集合取交集，交集空即拒。
+   agent 读不到 `user:strong` 的个人层，也读不到 secret —— 这不是 bug，是设计。
+3. **写共享层默认生效，但高风险类型仍待批**：本项目策略给了 agent `publish`，所以普通条目
+   直接进共享层；但 `kind=decision` / `procedure` 即使有 publish 也强制落 pending 等人批。
+   **工具回「已写入」≠「已进共享层」，看 `status` 字段。**
+
+**用记忆的规矩**：
+- 开工前 `memory_recall` 一次（query 用模块/项目关键词，默认 top_k 16 / budget_tokens 2500）。
+  **记忆与 AGENTS.md 冲突时以 AGENTS.md 为准** —— 记忆是补充，不是替代。
+- 只记**跨会话还成立**的事实：模块红线、部署口径、用户偏好。
+  一次性排查过程不要写进去（那是日志，不是记忆）。
+- 同一条事实变了，带**同样的 subject + predicate** 再写，服务端自动顶替旧值、旧值留档可查。
+- `memory_history` 是**时点查询**：`as_of` 缺省 = 现在（只剩当前值），看旧值必须给历史时间点。
+- `memory_forget` 只删自己写的条目。
+
+**回归闸门**：`memory/smoke.mjs` 18 项（跨主体隔离、密级红线、顶替与留档、删除边界）+
+`memory/mcp_probe.mjs` 7 项（直连 MCP 协议调通 5 个工具）—— **两个都全绿才算接入没坏**。
+改了 `memory/policy.yaml` 必须 `memory/start.ps1 restart` 再跑（策略是启动时读的）。
+
 
 ### 🔔 价格监控 price_watch：问「跌到 X 能买吗」→ 挂成真会执行的定时任务（2026-12-26）
 
