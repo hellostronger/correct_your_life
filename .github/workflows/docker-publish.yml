@@ -13,6 +13,10 @@ on:
         description: 用「变更包 -> 101 本地叠层构建」部署到 101 生产（跨境只传几百 KB，当前唯一可行）
         type: boolean
         default: true
+      base_sha:
+        description: 变更范围的基准 commit（留空则用 101 上的 deployed_sha，再留空则用 HEAD~1）
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -92,8 +96,11 @@ jobs:
         run: |
           set -euo pipefail
           SSH="ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=20 root@101.43.25.101"
-          BASE=$(ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=20 root@101.43.25.101 \
-                 'cat /opt/stock-advisor-data/deployed_sha 2>/dev/null || echo ""')
+          BASE="${{ inputs.base_sha }}"
+          if [ -z "$BASE" ]; then
+            BASE=$(ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=20 root@101.43.25.101 \
+                   'cat /opt/stock-advisor-data/deployed_sha 2>/dev/null || echo "")'
+          fi
           if [ -z "$BASE" ]; then
             BASE=$(git rev-parse HEAD~1)
             echo "  (现网没有 deployed_sha，退回上一个 commit $BASE)"
@@ -108,6 +115,13 @@ jobs:
           if [ ! -s /tmp/code_files.txt ]; then echo "  没有代码变更，无需部署"; exit 0; fi
           git archive --format=tar.gz -o /tmp/delta.tar.gz HEAD -- $(tr '\n' ' ' < /tmp/code_files.txt)
           sha256sum /tmp/delta.tar.gz | awk '{print $1}' > /tmp/delta.sha
+          DSZ=$(stat -c %s /tmp/delta.tar.gz)
+          echo "  delta 包大小: $DSZ 字节"
+          # 闸门：文件列表为空时 git archive 会打整棵树（170MB）⇒ 必须拦
+          if [ "$DSZ" -gt 5242880 ]; then
+            echo "!! delta 包 > 5MB（跨境 23KB/s 要 $(($DSZ/1024/23)) 秒）⇒ 中止，别把整棵树传过去"
+            exit 1
+          fi
           ls -la /tmp/delta.tar.gz
 
       - name: 传输变更包到 101（几百 KB）
