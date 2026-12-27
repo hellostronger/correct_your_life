@@ -198,7 +198,17 @@ ck(fresh == "", "刚入队不到 2 分钟 → 不加前缀（本来就不算补�
 late = OB.delivery_prefix({"created_at": base},
                            now=base + timedelta(minutes=9))
 ck(late.startswith("【补发 · 原定 "), "晚到 > 2 分钟 → 加「补发」前缀")
-ck("12-26 14:30" in late, "前缀里带**原定**时刻（不是发送时刻）")
+# ⚠️ 这里**不能写死** "12-26 14:30"：补发前缀按**本机时区**渲染
+# （wx_outbox.delivery_prefix 用 created.astimezone().strftime）。
+# 生产服务器是 +08:00，但 **GitHub CI runner 是 UTC** ⇒ 同一时刻在 CI 上
+# 显示成 06:30，写死就必然红 —— 2026-12-27 main 上连续 5 个提交 CI 全红，
+# 根因就是这一条（测试环境依赖，不是代码 bug）。
+# 正确写法：期望值也用**同一个时区**算出来。这样既与时区无关，
+# 又仍然钉住「显示的是原定时刻、不是发送时刻」—— 若代码错用 now，
+# 两者会差 9 分钟，断言照样会红。
+expect_stamp = base.astimezone().strftime("%m-%d %H:%M")
+ck(expect_stamp in late,
+   "前缀里带**原定**时刻（不是发送时刻，按本地时区显示）")
 ck(late.endswith("\n"), "前缀单独一行")
 ck(OB.delivery_prefix({}, now=base) == "", "没有 created_at → 不加前缀")
 ck(OB.delivery_prefix({"created_at": base},
