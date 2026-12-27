@@ -1,0 +1,7 @@
+# shell 脚本必须以 LF 落盘 —— CRLF 会让 bash 报「bad interpreter」直接跑不起来。
+# 背景：发版走 `git archive` 从仓库构建（AGENTS.md 2026-12-26 的 101 路线），
+# 归档结果一旦是 CRLF，scripts/*.sh 在 101 上全部失效。
+# core.autocrlf=true 只影响 Windows 工作区，仓库里存的本来就是 LF；
+# 这条属性把「checkout 与 archive 出来都是 LF」变成仓库级保证。
+*.sh text eol=lf
+*.py text eol=lf

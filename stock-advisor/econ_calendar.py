@@ -57,6 +57,8 @@ def ensure_tables(conn):
     with conn.cursor() as cur:
         for stmt in [s.strip() for s in EVENT_TABLE_DDL.split(";") if s.strip()]:
             cur.execute(stmt)
+        for stmt in [s.strip() for s in IMPACTS_DDL.split(";") if s.strip()]:
+            cur.execute(stmt)
 
 
 # ---------------- 日期规则工具 ----------------
@@ -283,17 +285,119 @@ def yearly_events(year: int, *, llm_conf: dict | None = None) -> list[dict]:
 
 # ---------------- 手动事件（FOMC/CPI 等非规则日期） ----------------
 
+# 事件影响面表（2026-12-27 加）：一条事件对哪些标的利好/利空 + 依据 + 期限。
+#
+# 为什么必须结构化、不能继续塞进 note 字符串：
+# - 原来只能写「池内利空:智谱/联想…;利多:科创50…」这样的一段文字。人能看懂，
+#   但**查不了、聚合不了、推不了** —— 要回答「智谱受哪些事件影响」只能去解析文本。
+# - `sa_news.sentiment` 是**新闻级单值**：同一条新闻对 A 股半导体利空、对国产替代
+#   中期利多，一个字段表达不了两个方向。
+# 方向：pos / neg / neutral。期限：short 短期 / mid 中期 / both 双向。
+IMPACTS_DDL = """
+CREATE TABLE IF NOT EXISTS sa_event_impacts (
+    id          BIGSERIAL PRIMARY KEY,
+    event_key   VARCHAR(64)  NOT NULL,
+    event_date  DATE,
+    code        VARCHAR(16)  NOT NULL,
+    name        VARCHAR(64)  NOT NULL DEFAULT '',
+    direction   VARCHAR(8)   NOT NULL,
+    horizon     VARCHAR(8)   NOT NULL DEFAULT 'short',
+    reason      TEXT         NOT NULL DEFAULT '',
+    source      VARCHAR(16)  NOT NULL DEFAULT 'manual',
+    updated_at  TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    UNIQUE (event_key, code)
+);
+CREATE INDEX IF NOT EXISTS idx_sa_event_impacts_code ON sa_event_impacts (code);
+CREATE INDEX IF NOT EXISTS idx_sa_event_impacts_event ON sa_event_impacts (event_key);
+"""
+
+# 影响面的展示顺序：**利空优先**（与 news_fetcher 的情绪口径一致），中性居中，利好最后。
+_IMPACT_ORDER = ("neg", "neutral", "pos")
+
+
+def _iso(v):
+    """date / datetime → ISO 串。
+
+    ⚠️ **`date.isoformat()` 不接受 `timespec` 参数**（只有 `datetime.datetime` 接受）。
+    写成 `v.isoformat(timespec="seconds")` 在纯 `date` 上直接抛
+    `TypeError: date.isoformat() takes no keyword arguments` ——
+    2026-12-27 生产 `/api/event-impacts` 500 的根因就是这个。
+    用 `hasattr(v, "hour")` 区分 datetime 与 date（date 没有 hour）。
+    """
+    if v is None:
+        return None
+    if hasattr(v, "hour"):                      # datetime
+        return v.isoformat(timespec="seconds")
+    if hasattr(v, "isoformat"):                 # date
+        return v.isoformat()
+    return str(v)
+
+
+def _impacts_by_event(cur, keys) -> dict:
+    """事件键 → 影响面列表。表不存在 / 查询失败一律返回空，不让整个日历挂掉。"""
+    keys = [k for k in (keys or []) if k]
+    if not keys:
+        return {}
+    try:
+        cur.execute(
+            "SELECT event_key, code, name, direction, horizon, reason "
+            "FROM sa_event_impacts WHERE event_key = ANY(%s) ORDER BY code",
+            (keys,))
+    except Exception as exc:
+        print("[calendar] 影响面读取失败（忽略）: %s" % str(exc)[:140], flush=True)
+        return {}
+    out = {}
+    for r in cur.fetchall():
+        out.setdefault(r["event_key"], []).append({
+            "code": r["code"], "name": r["name"], "direction": r["direction"],
+            "horizon": r["horizon"], "reason": r["reason"]})
+    for v in out.values():
+        v.sort(key=lambda x: (_IMPACT_ORDER.index(x["direction"])
+                              if x["direction"] in _IMPACT_ORDER else 9, x["code"]))
+    return out
+
+
 def load_manual(conn, from_iso: str) -> list[dict]:
-    """库里的手动事件（from_iso 起）。"""
+    """库里的手动事件（from_iso 起），并挂上该事件的影响面。
+
+    market / level / event_key 从库里读（2026-12-27 加列）。原来手动事件的
+    market/level 是**写死的 'cn'/'mid'** —— 一条美国法案会被归成「中国市场 / 中等级」，
+    盘前提醒也永远只按中等级对待（不会提前 3 天预告）。
+    老库没有这三列时按旧行为回退，不让既有部署挂掉。
+    """
     import psycopg2.extras
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-        cur.execute("SELECT id, event_date, time_hint, title, note "
-                    "FROM sa_calendar_events WHERE event_date >= %s "
-                    "ORDER BY event_date, id", (from_iso,))
-        return [{"id": r["id"], "date": r["event_date"].isoformat(),
-                 "code": "manual", "title": r["title"], "time": r["time_hint"],
-                 "market": "cn", "level": "mid", "note": r["note"],
-                 "source": "manual"} for r in cur.fetchall()]
+        try:
+            cur.execute("SELECT id, event_date, time_hint, title, note, "
+                        "coalesce(event_key,'') AS event_key, "
+                        "coalesce(market,'cn') AS market, "
+                        "coalesce(level,'mid') AS level "
+                        "FROM sa_calendar_events WHERE event_date >= %s "
+                        "ORDER BY event_date, id", (from_iso,))
+            rows = cur.fetchall()
+        except Exception as exc:
+            print("[calendar] 旧库无 event_key/market/level 列，按旧行为回退: %s"
+                  % str(exc)[:140], flush=True)
+            cur.execute("SELECT id, event_date, time_hint, title, note "
+                        "FROM sa_calendar_events WHERE event_date >= %s "
+                        "ORDER BY event_date, id", (from_iso,))
+            return [{"id": r["id"], "date": r["event_date"].isoformat(),
+                     "code": "manual", "title": r["title"], "time": r["time_hint"],
+                     "market": "cn", "level": "mid", "note": r["note"],
+                     "source": "manual", "event_key": "", "impacts": []}
+                    for r in cur.fetchall()]
+        impacts = _impacts_by_event(cur, [r.get("event_key") for r in rows])
+        out = []
+        for r in rows:
+            ek = r.get("event_key") or ""
+            out.append({"id": r["id"], "date": r["event_date"].isoformat(),
+                        "code": "manual", "title": r["title"], "time": r["time_hint"],
+                        "market": r.get("market") or "cn",
+                        "level": r.get("level") or "mid",
+                        "note": r["note"], "source": "manual",
+                        "event_key": ek,
+                        "impacts": impacts.get(ek, [])})
+        return out
 
 
 # ---------------- CPI 排期自动同步（百度经济日历，2026-10-17 加） ----------------

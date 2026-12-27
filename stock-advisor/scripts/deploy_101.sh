@@ -99,6 +99,23 @@ if [ ! -f "$NANOBOT_CFG" ]; then
 fi
 echo "  agent 配置: $NANOBOT_CFG"
 
+# ---- 记忆层（jq-memory）：可选组件，装了就保证在位 ----
+# 记忆层挂了只影响机器人那 5 个记忆工具（mcp/memory_mcp.py 报错），
+# 机器人其它功能照常 —— 所以它**不挡发版**，但装了就要保证网关与 MCP 注册都在位。
+# 单独成脚本（scripts/memory_101.sh）是为了记忆层能独立修，不必重发整个应用。
+MEM_DIR=/opt/stock-advisor-data/jq-memory
+MEM_SCRIPT="$(dirname "$0")/memory_101.sh"
+if [ -f "$MEM_DIR/auth.yaml" ] && [ -f "$MEM_DIR/policy.yaml" ]; then
+  echo "=== 记忆层：部署/校验 jq-memory 网关 ==="
+  if [ -f "$MEM_SCRIPT" ]; then
+    bash "$MEM_SCRIPT" deploy "${MEM_CTX:-}" || echo "  (记忆层部署失败；不挡发版，机器人会少 5 个记忆工具)"
+  else
+    echo "  (没找到 $MEM_SCRIPT，跳过；把仓库 scripts/memory_101.sh 一起上传即可)"
+  fi
+else
+  echo "=== 记忆层：未安装（缺 $MEM_DIR/{policy,auth}.yaml），本次跳过 ==="
+fi
+
 echo "=== 停旧容器并改名保留 ==="
 docker stop $NAME
 docker rename $NAME $BAK
@@ -157,6 +174,13 @@ docker exec $NAME sh -c 'for p in /opt/stock-advisor/mcp/trading_mcp.py /opt/sto
 echo -n "  nanobot 8900 响应码: "
 docker exec $NAME sh -c 'curl -sS -o /dev/null -w "%{http_code}" -m 5 http://127.0.0.1:8900/' || echo "无响应"
 echo ""
+
+echo "=== 记忆层自检（网关 + nanobot 注册 + 容器可达）==="
+if [ -f "$MEM_SCRIPT" ]; then
+  bash "$MEM_SCRIPT" verify || echo "  (记忆层自检没过；机器人会少 5 个记忆工具，不影响其它功能)"
+else
+  echo "  -- 没找到 $MEM_SCRIPT，跳过"
+fi
 
 echo "=== 镜像 ==="
 docker images --format '{{.Repository}}:{{.Tag}} {{.Size}}' | grep stock-advisor

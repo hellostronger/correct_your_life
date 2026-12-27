@@ -7889,9 +7889,7 @@ def event_impacts_list(code: str = "", event_key: str = ""):
         rows = [dict(r) for r in cur.fetchall()]
     for r in rows:
         for k in ("event_date", "updated_at"):
-            v = r.get(k)
-            if v is not None and hasattr(v, "isoformat"):
-                r[k] = v.isoformat(timespec="seconds")
+            r[k] = econ_calendar._iso(r.get(k))
     return {"ok": True, "count": len(rows), "items": rows}
 
 
