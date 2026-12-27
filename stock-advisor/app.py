@@ -4891,6 +4891,9 @@ def _reentry_watch_conf() -> dict:
         "min_loss_cny": float(c.get("min_loss_cny") or reentry_watch.DEFAULT_MIN_LOSS_CNY),
         "max_quote_age_min": max(0, int(c.get("max_quote_age_min") or 15)),
         "auto_create": bool(c.get("auto_create", True)),
+        # 命中后冷却天数（机会会来也会走，不能一次消耗）
+        "cooldown_days": max(0, int(c.get("cooldown_days")
+                                   or reentry_watch.DEFAULT_COOLDOWN_DAYS)),
     }
 
 
@@ -5069,8 +5072,11 @@ def _reentry_on_clear(code: str) -> dict | None:
     chip = _reentry_chip(code, price=0.0, as_of=clear_date)
     target, lo, hi, src, chip_why = reentry_watch.derive_target(chip)
     if target <= 0:
-        print(f"[reentry] {code} 算不出接回位，不建监控: {chip_why}", flush=True)
-        return {"created": False, "why": chip_why}
+        # ⚠️ 算不出接回位**也要建监控**（2026-12-27 改口径）：触发条件是
+        #    「系统机会判断 + 止跌确认」，不依赖价格；算不出价只是少一条参考。
+        #    老语义在这里直接丢掉一条监控 —— 那正是漏报的来源。
+        print(f"[reentry] {code} 算不出接回位（不影响监控，仅少一条参考）: "
+              f"{chip_why}", flush=True)
     with get_conn() as conn:
         if code in reentry_watch.active_codes(conn):
             return {"created": False, "why": "该票已有接回监控"}
@@ -5078,7 +5084,7 @@ def _reentry_on_clear(code: str) -> dict | None:
             conn, code=code, target=target, target_low=lo, target_high=hi,
             target_src=src, loss_cny=round(cny, 2), clear_price=clear_px,
             clear_date=clear_date, name=_stock_names([code]).get(code, code),
-            note="止损清仓后自动立的接回监控（清仓亏损 %.0f 元，接回位按清仓当天筹码算）"
+            note="止损清仓，亏 %.0f 元（触发：系统判「可考虑新建仓」+ 止跌确认）"
                  % (-cny), source="auto",
             expires_at=reentry_watch.default_expires_at(days=conf["expire_days"]))
     if not res.get("ok"):
@@ -5125,9 +5131,9 @@ def _reentry_auto_create(conf: dict) -> dict:
         chip = _reentry_chip(code, price=0.0, as_of=clear_date)
         target, lo, hi, src, why = reentry_watch.derive_target(chip)
         if target <= 0:
-            stats["skipped"] += 1
-            stats["items"].append({"code": code, "ok": False, "why": why})
-            continue
+            # 算不出接回位**照样建**（2026-12-27 改口径）：触发看系统判断，
+            # 不看价格；少一条参考信息不该让这条监控消失。
+            print(f"[reentry] {code} 算不出接回位（不影响监控）: {why}", flush=True)
         price = 0.0
         try:
             q = (fetch_quotes([code]) or {}).get(code) or {}
@@ -5139,7 +5145,7 @@ def _reentry_auto_create(conf: dict) -> dict:
                 conn, code=code, target=target, target_low=lo, target_high=hi,
                 target_src=src, loss_cny=item["loss_cny"], clear_price=clear_px,
                 clear_date=clear_date, name=item["name"],
-                note="止损清仓后自动立的接回监控（清仓亏损 %.0f 元，接回位按清仓当天筹码算）"
+                note="止损清仓，亏 %.0f 元（触发：系统判「可考虑新建仓」+ 止跌确认）"
                      % (-item["loss_cny"]),
                 source="auto",
                 expires_at=reentry_watch.default_expires_at(days=conf["expire_days"]))
@@ -5153,14 +5159,88 @@ def _reentry_auto_create(conf: dict) -> dict:
     return stats
 
 
+def _reentry_picker_verdicts(codes: list) -> dict:
+    """接回监控这几只票，跑一遍**实盘那套「这只票能不能买」的判断**。
+
+    复用 `stock_picker`（**不新造一把尺子**）：真实胜率回测 + R1/R2 风控闸门
+    + 市场温度择时 ⇒ 三档结论 buy / watch / avoid。只有它给 buy 才算
+    「系统认为有机会」。
+
+    🔴 打分池**必须限定**成接回监控的这几只：全池 121 只实测会把单 worker
+    行情服务打出 30~40s read timeout（一轮 >10 分钟），定时任务扛不住。
+    """
+    cl = [str(c) for c in dict.fromkeys(codes or []) if c]
+    if not cl:
+        return {}
+    conf = stock_picker.conf_of(_picker_conf())
+    # build_result 只返回 top_n ⇒ 必须把 top_n 提到票数，否则会被截断
+    conf["top_n"] = max(len(cl), int(conf.get("top_n") or 0))
+    try:
+        deps = _picker_deps(conf, run_backtest=False, codes=cl)
+        ctx = stock_picker.collect(deps, conf)
+        res = stock_picker.build_result(ctx, conf)
+    except Exception as exc:                    # noqa: BLE001
+        print("[reentry] 实盘选股判定失败: %s: %s"
+              % (type(exc).__name__, str(exc)[:150]), flush=True)
+        return {}
+    out: dict = {}
+    for it in (res.get("candidates") or []):
+        code = reentry_watch.normalize_code(it.get("code"))
+        if not code:
+            continue
+        out[code] = {
+            "action": str(it.get("action") or ""),
+            "action_text": str(it.get("action_text") or ""),
+            "total": it.get("total"),
+            "confidence": it.get("confidence"),
+            "components": it.get("components") or {},
+            "reasons": it.get("reasons") or [],
+            "gates": it.get("gates") or [],
+        }
+    return out
+
+
+def _reentry_verdict_why(v: dict, action: str) -> str:
+    """把 picker 的结论压成一句人话，落库用（回答「为什么没提醒」）。"""
+    parts = ["系统判断：%s" % reentry_watch.ACTION_LABEL.get(action, action)]
+    if v.get("total") is not None:
+        try:
+            parts.append("评分 %.1f" % float(v.get("total")))
+        except (TypeError, ValueError):
+            pass
+    for r in (v.get("reasons") or [])[:3]:
+        parts.append(str(r)[:120])
+    return "；".join(parts)
+
+
+def _reentry_zone(code: str, price: float = 0.0) -> dict:
+    """命中那一刻现算「当前筹码支撑区」（只作文案参考，不参与判定）。
+
+    为什么在**命中时**才算而不是清仓时算一次：接回位是清仓那天冻结的，
+    现在的支撑区早就变了 —— 给用户看的是**当下**能作参考的位置。
+    """
+    try:
+        chip = _reentry_chip(code, price=price, as_of="")
+    except Exception as exc:                    # noqa: BLE001
+        print("[reentry] %s 支撑区计算失败: %s" % (code, exc), flush=True)
+        return {}
+    return reentry_watch.derive_zone(chip)
+
+
 def _reentry_notify(row: dict, price: float, change_pct=None, now=None,
-                    stab_why: str = "") -> dict:
-    """命中 → 推一条微信提醒（event=price_watch，复用同一条通道）。"""
+                    stab_why: str = "", verdict: dict | None = None,
+                    zone: dict | None = None) -> dict:
+    """命中 → 推一条微信提醒（event=price_watch，复用同一条通道）。
+
+    🔴 标题口径随 2026-12-27 改口径一起换掉：不再说「跌到位可接回」
+    （那是价格闸的说法），改成「**系统判断可以接回**」。
+    """
     now = now or datetime.now()
     code = reentry_watch.normalize_code(row.get("code"))
-    title = "🔔 跌到位可接回：%s（%s）" % (row.get("name") or code, code)
+    title = "🔔 系统判断可以接回：%s（%s）" % (row.get("name") or code, code)
     msg = reentry_watch.build_message(row, price=price, change_pct=change_pct,
-                                      now=now, stab_why=stab_why)
+                                      now=now, stab_why=stab_why,
+                                      verdict=verdict, zone=zone)
     try:
         return notifier.notify(title, msg, event="price_watch")
     except Exception as exc:  # noqa: BLE001
@@ -5183,13 +5263,21 @@ def _reentry_stabilizing(code: str) -> tuple[bool, str]:
 
 
 def _reentry_watch_round(conf: dict | None = None) -> dict:
-    """跑一轮接回监控：取活跃监控 → 拉行情 → 到价+止跌 → 推微信。"""
+    """跑一轮接回监控。
+
+    🔴 口径（2026-12-27 用户改）：触发 = **系统机会判断（实盘 stock_picker
+    判「可考虑新建仓」）+ 分时止跌确认**。接回位**不再**是价格门槛，
+    只在文案里当参考（现价相对你割的时候贵/便宜多少、当前支撑区在哪）。
+
+    顺序（每一步都省调用）：新鲜行情闸 → 系统判定（批量，一次）→
+    只有 buy 才拉分时做止跌确认 → 冷却 → 推微信 + 落库。
+    """
     conf = conf or _reentry_watch_conf()
     now = datetime.now()
     if _IS_REPLICA:
         return {"checked": 0, "triggered": [], "expired": 0,
                 "skipped": "replica 只读实例不判价"}
-    out = {"checked": 0, "triggered": [], "expired": 0}
+    out = {"checked": 0, "triggered": [], "expired": 0, "verdicts": {}}
     with get_conn() as conn:
         out["expired"] = reentry_watch.expire_due(conn, now=now)
         rows = reentry_watch.due_watches(conn, now=now)
@@ -5203,17 +5291,18 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
     except Exception as exc:  # noqa: BLE001
         print(f"[reentry] 行情拉取失败: {exc}", flush=True)
         quotes = {}
-    skipped_st = 0
-    waiting = 0
+    # ── 第一步：系统机会判断（实盘那把尺子；打分池限定为接回这几只） ──
+    verdicts = _reentry_picker_verdicts(codes)
     stale = 0
+    skipped_st = 0
+    not_buy = 0
+    not_stab = 0
+    no_verdict = 0
+    no_quote = 0
+    cooldown = 0
     for row in rows:
         code = reentry_watch.normalize_code(row.get("code"))
         q = (quotes or {}).get(code) or {}
-        fresh, _why = price_watch.quote_is_fresh(
-            q, now=now, max_age_minutes=conf["max_quote_age_min"])
-        if not fresh:
-            stale += 1
-            continue
         # 🔴 ST/退市风险票**不推接回提醒** —— 用户 2026-12-27 给的例外：
         #    「除非它变 ST 要退市」。这种票没有「跌到位就能接回」的前提，
         #    推提醒等于劝他在退市风险股上抄底。
@@ -5225,35 +5314,87 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
             price = float(q.get("price") or 0)
         except (TypeError, ValueError):
             price = 0.0
-        if price <= 0:
-            continue
-        # 先过便宜的价位闸 —— 没到接回位的，不去拉分时（省网络调用）
-        reached, _rwhy = reentry_watch.price_reached(row, price)
-        if not reached:
-            waiting += 1
+        # ── 判定结果**每轮都落库**，不管后面判不判 ──
+        #    「为什么没提醒我」的答案就在这几列里；不落库就只能说「没触发」。
+        v = verdicts.get(code) or {}
+        action = str(v.get("action") or "")
+        if not action:
+            # 判定不可用 → 本轮不判（误报比漏报更坏），但把「为什么没结论」记下来
+            no_verdict += 1
             with get_conn() as conn:
-                reentry_watch.touch_check(conn, row.get("id"), price, now=now)
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), "", None, None,
+                    "系统判断不可用（实盘选股本轮没给出结论）", price or None, now=now)
+            continue
+        out["verdicts"][code] = action
+        if price <= 0:
+            # 🔴 行情取不到（源挂了/超时）→ 本轮不判，但**必须计数**。
+            #    老写法在这里静默 continue —— 用户问「为什么没提醒」时，
+            #    日志里一条线索都没有（AGENTS.md：静默的守护线程没法自证）。
+            no_quote += 1
+            with get_conn() as conn:
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                    "系统判断：%s，但行情取不到（%s）"
+                    % (reentry_watch.ACTION_LABEL.get(action, action),
+                       q.get("error") or "无报价"), None, now=now)
+            continue
+        fresh, why_fresh = price_watch.quote_is_fresh(
+            q, now=now, max_age_minutes=conf["max_quote_age_min"])
+        if not fresh:
+            stale += 1
+            with get_conn() as conn:
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                    "系统判断：%s，但行情不能用：%s"
+                    % (reentry_watch.ACTION_LABEL.get(action, action), why_fresh),
+                    price, now=now)
+            continue
+        # ── 第二步：不是 buy 就不必再拉分时（省网络调用） ──
+        if action != reentry_watch.ACTION_BUY:
+            not_buy += 1
+            with get_conn() as conn:
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                    _reentry_verdict_why(v, action), price, now=now)
             continue
         stab_ok, stab_why = _reentry_stabilizing(code)
-        hit, detail = reentry_watch.eval_reentry(row, price, stab_ok, stab_why)
+        hit, detail = reentry_watch.eval_opportunity(row, action, stab_ok, stab_why)
         if not hit:
+            not_stab += 1
             with get_conn() as conn:
-                reentry_watch.touch_check(conn, row.get("id"), price, now=now)
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                    detail, price, now=now)
+            continue
+        # ── 第三步：冷却（机会会来也会走，不一次消耗） ──
+        cd, cd_why = reentry_watch.in_cooldown(row, now=now)
+        if cd:
+            cooldown += 1
+            with get_conn() as conn:
+                reentry_watch.record_verdict(
+                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                    "命中但冷却中：%s" % cd_why, price, now=now)
             continue
         with get_conn() as conn:
-            changed = reentry_watch.mark_triggered(conn, row.get("id"), price, now=now)
+            changed = reentry_watch.mark_alerted(conn, row.get("id"), price, now=now)
         if not changed:
             continue
-        _reentry_notify(row, price, q.get("change_pct"), now=now, stab_why=stab_why)
+        zone = _reentry_zone(code, price)
+        _reentry_notify(row, price, q.get("change_pct"), now=now, stab_why=stab_why,
+                        verdict=v, zone=zone)
         out["triggered"].append({"id": row.get("id"), "code": code, "price": price,
                                   "detail": detail})
     # 心跳：让「系统在盯着」这件事**可见**。
     # 2026-12-27 用户问「为什么没提醒我」—— 静默的守护线程没法自证，
-    # 一行心跳就能在日志里看到「N 条在盯、几条还没到、命中几条」。
-    print("[reentry] 轮询 %d 条：已判 %d（未到接回位 %d），行情旧跳过 %d，"
-          "ST跳过 %d，命中 %d"
-          % (out["checked"], waiting + len(out["triggered"]), waiting, stale,
-             skipped_st, len(out["triggered"])), flush=True)
+    # 一行心跳就能在日志里看到「N 条在盯、系统判了几只、命中几条」。
+    print("[reentry] 轮询 %d 条：系统判定 %d（可买 %d，观望/不买 %d，"
+          "可买但未止跌 %d），行情取不到 %d，行情旧跳过 %d，ST跳过 %d，"
+          "无结论 %d，冷却 %d，命中 %d"
+          % (out["checked"], len(out["verdicts"]),
+             sum(1 for a in out["verdicts"].values() if a == "buy"),
+             not_buy, not_stab, no_quote, stale, skipped_st, no_verdict, cooldown,
+             len(out["triggered"])), flush=True)
     return out
 
 
@@ -12887,14 +13028,27 @@ def _picker_universe(cur) -> list[dict]:
     return out
 
 
-def _picker_deps(conf: dict, run_backtest: bool = True) -> dict:
+def _picker_deps(conf: dict, run_backtest: bool = True, codes=None) -> dict:
     """给 stock_picker 注入依赖。**全部只读**。
 
     契约见 stock_picker.collect() 的注释 —— 离线测试用假实现替换同一批键。
+
+    🔴 ~codes~ = **限定打分池**（2026-12-27）。接回监控链路只跑它自己那几只票：
+       全池 121 只的实测后果是单 worker 行情服务被打出 30~40s read timeout、
+       一轮扫描 >10 分钟 —— 定时任务里绝不能这么跑。
     """
     qcache: dict = {}
 
     def _watchlist():
+        if codes:
+            cl = [str(c) for c in codes if c]
+            try:
+                names = _stock_names(cl)
+            except Exception as exc:            # noqa: BLE001
+                print("[picker] 名称读取失败: %s" % str(exc)[:120])
+                names = {}
+            return [{"code": c, "name": names.get(c, c), "source": "reentry"}
+                    for c in cl]
         with get_conn() as conn, conn.cursor() as cur:
             return _picker_universe(cur)
 

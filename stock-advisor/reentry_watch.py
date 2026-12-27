@@ -23,12 +23,16 @@
 ## 三条红线
 
 1. 🔴 **不硬编码价格**（用户 2026-12-27 当面裁决：「不用限制死价格……
-   根据系统现有的诊断」）。接回位来自**系统现有诊断**：
-   筹码分布的下方支撑区（`nearest_support`）→ 密集区下沿；
-   拿不到筹码就退回成本中枢 `cost_core`，再拿不到就**不建监控**（不猜）。
-2. 🔴 **到价 ≠ 提醒，必须叠加分时止跌确认**（用户同一轮裁决）。
-   复用 `t_trading.stabilizing()` 的口径 —— 与做 T 引擎「下行方向必须先
-   确认止跌才接回」完全一致，**不发明第二套**。只在下跌途中接回 = 越接越低。
+   根据系统现有的诊断」）。接回位来自**系统现有诊断**：筹码分布的下方支撑区
+   （`nearest_support`）→ 密集区下沿；拿不到筹码就退回成本中枢 `cost_core`。
+2. 🔴 **触发看「系统机会判断」，不是看价格**（用户 2026-12-27 第二次改口径：
+   「接回位为什么是这样定的？应该是我们系统判断有机会就可以上的把？」
+   「实盘不是有判断一个票是否可以买入的吗？」）。
+   ⇒ 复用**实盘那把尺子**（`stock_picker`：真实胜率回测 + R1/R2 风控闸门 +
+   市场温度择时），它判「可考虑新建仓」才进第二道闸；再叠加**分时止跌确认**
+   （`t_trading.stabilizing()`，与做 T 引擎同口径，**不发明第二套**）。
+   旧口径（价格闸）最大的毛病是**静态冻结**：接回位是清仓那天算一次就不动了，
+   00100 现价 258.8 / 接回位 116 ⇒ 要跌 55% 才响，等于这条监控事实上永不响。
 3. 🔴 **只提醒、不下单**（与 price_watch 同一条纪律）。
    提醒文案必须写明「这是提醒，不是下单指令」。
 
@@ -36,22 +40,26 @@
 
 用户明确否掉了固定系数（「不用限制死价格」）。固定系数的问题很实在：
 清仓价 117 现价 258，×0.9 得 105 —— 那是 11-26 的地板价附近，
-等到它等于「白等一轮牛熊」。而系统**本来就有**两套能指到具体价位的诊断：
+等到它等于「白等一轮牛熊」。而系统**本来就有**能指到具体价位的诊断：
 
 - 筹码分布 `nearest_support`（离现价最近的下方支撑片）—— 2026-12-26
   刚做完口径重构，正是为了「能指到具体价位」；
 - 有效成本中枢 `cost_core`（覆盖 60% 筹码的最窄连续段）。
 
-接回位 = 支撑区下沿（拿不到则成本中枢下沿）。跌到那儿 = 系统认为的
-「跌到位」，再叠加止跌确认 = 「可以接回」。
+接回位仍然算、仍然存库，但**降级为参考信息**（现价相对你割的时候贵/便宜
+多少、当前筹码支撑区在哪）；**不再当触发门槛**。
 
-## 口径（用户 2026-12-27 裁决）
+## 口径（用户 2026-12-27 裁决，当天又改了一次）
 
-- **谁进监控**：已清仓（净持仓 = 0）且**已实现亏损 ≥ 2 万**（人民币口径，
-  港股按汇率折算）的票。用户原话：「只要一个股票亏损超过 1w 以上的，
-  就应该监控后续接回时机」；2026-12-27 当天定的 5 万，**当晚改成 2 万**
-  （可随时在配置页 `reentry_watch.min_loss_cny` 调）。
-- **什么时候提醒**：现价 ≤ 接回位 **且** 分时止跌确认成立。
+- **谁进监控**：已清仓且**已实现亏损 ≥ 2 万**（人民币口径，港股按汇率折算）
+  的票。用户原话：「只要一个股票亏损超过 1w 以上的，就应该监控后续接回时机」；
+  2026-12-27 当天定的 5 万，**当晚改成 2 万**（配置页 `reentry_watch.min_loss_cny`
+  随时可调，改完立即生效、不用重启）。
+- **什么时候提醒**：**系统机会判断 = 「可考虑新建仓」** 且 **分时止跌确认成立**
+  —— 两道闸缺一不可。判定结果每轮**落库**（verdict_action/score/conf/why），
+  这样用户问「为什么没提醒」时答得出来。
+- **命中之后**：**不一次消耗**。保持 active + 冷却（默认 3 天），
+  因为**机会会来也会走**（这正是「错过一次就再也没人管」的根因）。
 - **推给谁**：微信（沿用 `price_watch` 事件通道）。
 
 本模块**不 import app**（app 一 import 就连库建表 + 起守护线程）；
@@ -88,11 +96,27 @@ CREATE TABLE IF NOT EXISTS sa_reentry_watch (
     last_checked_at TIMESTAMPTZ,
     last_price      NUMERIC(12,4),
     trigger_price   NUMERIC(12,4),
-    updated_at      TIMESTAMPTZ
+    updated_at      TIMESTAMPTZ,
+    verdict_action  VARCHAR(16) NOT NULL DEFAULT '',   -- 系统机会判断结论: buy|watch|avoid
+    verdict_score   NUMERIC(8,2),                      -- 实盘选股打分（stock_picker）
+    verdict_conf    NUMERIC(6,3),                      -- 置信度（缺失分项占比）
+    verdict_why     TEXT NOT NULL DEFAULT '',           -- 判定原因/闸门说明
+    last_triggered_at TIMESTAMPTZ,                     -- 上次提醒时间（冷却用）
+    cooldown_days   INT NOT NULL DEFAULT 3             -- 冷却天数（机会会来也会走）
 );
 CREATE INDEX IF NOT EXISTS idx_reentry_watch_status ON sa_reentry_watch (status, expires_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_reentry_watch_code_active
     ON sa_reentry_watch (code) WHERE status = 'active';
+
+-- 🔴 2026-12-27 改口径：接回位不再是**触发门槛**，触发条件换成
+-- 「系统机会判断（实盘选股 stock_picker 的结论）+ 分时止跌确认」。
+-- ⇒ 必须把每轮的判定结果**落库**，否则用户问「为什么没提醒」时答不出来。
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_action VARCHAR(16) NOT NULL DEFAULT '';
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_score NUMERIC(8,2);
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_conf NUMERIC(6,3);
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_why TEXT NOT NULL DEFAULT '';
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS last_triggered_at TIMESTAMPTZ;
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS cooldown_days INT NOT NULL DEFAULT 3;
 """
 
 MAX_NOTE_CHARS = 500
@@ -432,48 +456,106 @@ def derive_target(chip: dict | None) -> tuple[float, float, float, str, str]:
             "筹码诊断里既无下方支撑片也无有效成本中枢，算不出接回位，不建监控")
 
 
-# ---------------- 核心：判定（到价 + 止跌，两道闸） ----------------
+def derive_zone(chip: dict | None) -> dict:
+    """从筹码诊断取「**当前**下方支撑区」（命中那一刻现算，只作文案参考）。
 
-def price_reached(row: dict, price) -> tuple[bool, str]:
-    """第一道闸：现价到没到接回位。
-
-    **单独拎出来**是因为它不花钱，而止跌确认要拉分时（网络调用）。
-    守护线程每轮对每条监控都判一次 —— 先用这个便宜的闸筛掉
-    「还差 30% 才到」的那些，省下无谓的分时请求。
+    为什么在命中时才算：接回位是清仓那天冻结的，现在能作参考的位置早变了。
+    返回 {"low", "high", "pct"}；拿不到就返回空 dict（**不影响判定**）。
     """
-    row = row or {}
-    p = _f(price)
-    if p <= 0:
-        return False, "拿不到现价，本轮不判定"
-    target = _f(row.get("target"))
-    if target <= 0:
-        return False, "没有接回位，本轮不判定"
-    if p > target:
-        return False, "现价 %.4g 未到接回位 %.4g（还差 %.1f%%）" % (
-            p, target, (p / target - 1.0) * 100.0)
-    return True, "现价 %.4g ≤ 接回位 %.4g" % (p, target)
+    if not isinstance(chip, dict) or not chip.get("ok"):
+        return {}
+    sup = chip.get("nearest_support")
+    if isinstance(sup, dict) and _f(sup.get("low")) > 0:
+        lo = _f(sup.get("low"))
+        hi = _f(sup.get("high")) or lo
+        pct = sup.get("pct")
+        return {"low": round(lo, 4), "high": round(hi, 4),
+                "pct": round(_f(pct), 2) if pct is not None else None}
+    return {}
 
 
-def eval_reentry(row: dict, price, stab_ok: bool = False,
-                 stab_why: str = "", now=None) -> tuple[bool, str]:
+# ---------------- 核心：判定（系统机会判断 + 止跌，两道闸） ----------------
+# 🔴 2026-12-27 用户当面改口径：「接回位为什么是这样定的？应该是我们系统判断
+#    有机会就可以上的把？」「实盘不是有判断一个票是否可以买入的吗？」
+# ⇒ **接回位降级为参考信息**（现价相对你割的时候贵/便宜多少、当前筹码支撑区
+#    在哪），真正的触发门槛换成**实盘那套「这只票能不能买」的判断**
+#    （`stock_picker`）：
+#      1. 系统判断 = 「可考虑新建仓」（buy）；
+#      2. 且分时止跌确认成立（不接下跌途中的下跌）。
+#
+# 为什么复用而不自己发明：实盘那套已经在跑真实胜率回测、复用 R1/R2 风控闸门
+# 与市场温度择时。**接回就是新建仓**，用同一把尺子才不会两套口径互相打架。
+#
+# 旧口径（接回位 = 清仓当天筹码支撑区下沿）的问题，2026-12-27 实测：
+#   ① **静态冻结** —— 清仓日算一次就不动，00100 现价 258.8 / 接回位 116 ⇒
+#      要跌 55% 才响，等于这条监控事实上永远不会响；
+#   ② **没接系统的机会判断** —— 方向、趋势、风控闸门全没接。
+
+ACTION_BUY = "buy"
+ACTION_LABEL = {
+    "buy": "可考虑新建仓",
+    "watch": "观望，等信号更明确",
+    "avoid": "不建议买",
+}
+# 命中后冷却天数（机会会来也会走，不能一次消耗）
+DEFAULT_COOLDOWN_DAYS = 3
+# 实盘选股的五个分项（文案里用中文名，别把英文 key 甩给微信）
+COMP_LABELS = {
+    "evidence": "证据", "policy": "政策", "sector": "板块",
+    "fundamental": "基本面", "technical": "技术",
+}
+
+
+def eval_opportunity(row: dict, action: str, stab_ok: bool = False,
+                     stab_why: str = "") -> tuple[bool, str]:
     """判定现在该不该提醒接回。返回 (是否命中, 说明)。
 
     **两道闸**（缺一不可）：
-      1. 现价 ≤ 接回位（跌到位了）；
-      2. 分时止跌确认成立（不是下跌途中的下跌）。
+      1. **系统机会判断** = 实盘选股给的是「可考虑新建仓」（buy）；
+      2. **分时止跌确认**成立（不是下跌途中的下跌）。
 
-    拿不到现价 → 不判定（不拿旧价硬判，误报比漏报更坏）。
+    拿不到判定 → 不提醒（误报比漏报更坏）。
     """
     row = row or {}
-    p = _f(price)
-    target = _f(row.get("target"))
-    reached, _why = price_reached(row, price)
-    if not reached:
-        return False, _why
+    act = str(action or "").strip().lower()
+    status = str(row.get("status") or "active").strip().lower()
+    if status != "active":
+        return False, "监控状态是 %s，不再判定" % status
+    if not act:
+        return False, "系统判断不可用（实盘选股没给出结论），本轮不判"
+    if act != ACTION_BUY:
+        return False, "系统判断：%s（不是「可考虑新建仓」）" % (
+            ACTION_LABEL.get(act, act))
     if not stab_ok:
-        return False, "已到接回位 %.4g，但未确认止跌：%s" % (target, stab_why or "未判定")
-    return True, "现价 %.4g ≤ 接回位 %.4g，且已确认止跌（%s）" % (
-        p, target, stab_why or "止跌确认")
+        return False, "系统判断可以买，但未确认止跌：%s" % (stab_why or "未判定")
+    return True, "系统判断可以买（可考虑新建仓），且已确认止跌（%s）" % (
+        stab_why or "止跌确认")
+
+
+def in_cooldown(row: dict, now=None) -> tuple[bool, str]:
+    """冷却：命中过之后 cooldown_days 天内不重复提醒。
+
+    为什么不是「命中一次就作废」：**机会会来也会走** —— 一只票在 11 月被判过一次
+    「可以买」，12 月跌到更好的位置又是一次机会。一次消耗会让监控变成
+    「只响一次」，那正是用户抱怨的「错过就再也没人管」。
+    """
+    row = row or {}
+    now = _local_naive(now or datetime.now())
+    last = row.get("last_triggered_at")
+    if not last:
+        return False, ""
+    if isinstance(last, str):
+        last = parse_time(last)
+        if last is None:
+            return False, ""
+    last = _local_naive(last)
+    if last is None:
+        return False, ""
+    days = int(row.get("cooldown_days") or DEFAULT_COOLDOWN_DAYS)
+    left = days - (now - last).days
+    if left > 0:
+        return True, "%.0f 天内已提醒过（冷却中，还剩 %d 天）" % (days, left)
+    return False, ""
 
 
 # ---------------- 文案 ----------------
@@ -485,63 +567,103 @@ def describe_watch(row: dict, price=None) -> str:
     name = str(row.get("name") or "").strip()
     p = _f(price)
     seg = "现价 %.4g" % p if p > 0 else "现价 —"
+    act = str(row.get("verdict_action") or "").strip().lower()
+    vseg = ("系统判断：%s" % ACTION_LABEL.get(act, act)) if act else "系统判断：未判"
     tgt = _f(row.get("target"))
-    tseg = "接回位 %.4g" % tgt if tgt > 0 else "接回位 —"
-    return "%s（%s）%s %s [%s]" % (name or code, code, tseg, seg,
-                                  str(row.get("status") or "active"))
+    parts = [seg, vseg] + (["接回参考 %.4g" % tgt] if tgt > 0 else [])
+    return "%s（%s）%s [%s]" % (name or code, code, " ".join(parts),
+                               str(row.get("status") or "active"))
 
 
 def build_message(row: dict, price=None, change_pct=None, now=None,
-                  stab_why: str = "") -> str:
+                  stab_why: str = "", verdict: dict | None = None,
+                  zone: dict | None = None) -> str:
     """命中时推给微信的文案。
 
     微信不渲染 markdown，且长回复会被服务端丢弃 —— 所以：短行、无标题符号、
     不用表格。文案末尾必须写清「这是提醒，不是下单指令」。
+
+    🔴 口径（2026-12-27 用户改口径）：标题说「**系统判断可以接回**」，
+    不再说「跌到位了」—— 触发的是**系统机会判断**，不是价格。
+    接回位/成本中枢降级成参考信息（现价相对你割的时候贵/便宜多少）。
     """
     row = row or {}
     now = now or datetime.now()
+    verdict = verdict or {}
+    zone = zone or {}
     name = str(row.get("name") or "").strip()
     code = normalize_code(row.get("code"))
-    tgt = _f(row.get("target"))
-    lo = _f(row.get("target_low")) or tgt
-    hi = _f(row.get("target_high")) or tgt
     p = _f(price)
-    # 现价已经低于接回区下沿 = 已经跌穿了。这时说「跌到位了」是错的
-    # （它早就跌过去了），该说的是「已在接回位下方，等止跌」。
-    below = bool(p > 0 and lo > 0 and p <= lo)
-    lines = ["🔔 已跌到接回位下方，止跌后可接回" if below
-              else "🔔 跌到位了，可以考虑接回", ""]
-    lines.append("· 标的：%s（%s）" % (name or code, code))
-    if hi > lo:
-        lines.append("· 接回区：%.4g~%.4g（触发位 %.4g）" % (lo, hi, tgt))
-    elif tgt > 0:
-        lines.append("· 接回位：%.4g" % tgt)
+    lines = ["🔔 系统判断可以接回：%s（%s）" % (name or code, code), ""]
     if p > 0:
-        seg = "· 现价：%.4g" % p
+        seg = "· 现价 %.4g" % p
         if change_pct is not None:
             try:
                 seg += "（%+.2f%%）" % float(change_pct)
             except (TypeError, ValueError):
                 pass
         lines.append(seg)
-    src = str(row.get("target_src") or "").strip()
-    if src:
-        src_label = {"chip_support": "筹码支撑区", "cost_core": "有效成本中枢"}.get(src, src)
-        lines.append("· 依据：%s（系统筹码诊断）" % src_label)
-    loss = _f(row.get("loss_cny"))
-    if loss < 0:
-        lines.append("· 清仓时已实现亏损：%.0f 元" % (-loss))
+    act = str(verdict.get("action") or row.get("verdict_action") or "").strip().lower()
+    if act:
+        line = "· 系统判断：%s" % ACTION_LABEL.get(act, act)
+        sc = verdict.get("total")
+        if sc is None:
+            sc = row.get("verdict_score")
+        cf = verdict.get("confidence")
+        if cf is None:
+            cf = row.get("verdict_conf")
+        if sc is not None and _f(sc) > 0:
+            line += "（评分 %.1f" % _f(sc)
+            if cf is not None:
+                try:
+                    line += "，置信度 %.2f" % float(cf)
+                except (TypeError, ValueError):
+                    pass
+            line += "）"
+        lines.append(line)
+    comps = verdict.get("components") or {}
+    if isinstance(comps, dict) and comps:
+        parts = []
+        for key, label in COMP_LABELS.items():
+            v = comps.get(key)
+            if isinstance(v, dict):
+                sv = v.get("score")
+                if sv is None:
+                    parts.append("%s缺数据" % label)
+                else:
+                    parts.append("%s %.0f" % (label, _f(sv)))
+        if parts:
+            lines.append("· 分项：" + " / ".join(parts))
+    if stab_why:
+        lines.append("· 止跌确认：%s" % stab_why)
+    if zone and _f(zone.get("low")) > 0:
+        zl = _f(zone.get("low"))
+        zh = _f(zone.get("high")) or zl
+        z = "· 当前支撑区 %.4g～%.4g" % (zl, zh)
+        if zone.get("pct") is not None:
+            try:
+                z += "（%.0f%% 筹码）" % float(zone.get("pct"))
+            except (TypeError, ValueError):
+                pass
+        lines.append(z)
     cp = _f(row.get("clear_price"))
     cd = str(row.get("clear_date") or "").strip()
     if cp > 0:
-        lines.append("· 清仓价：%.4g%s" % (cp, ("（%s）" % cd[:10]) if cd else ""))
-        # 现价相对清仓价的偏离 —— 没有它，用户看到「跌到位」也不知道
-        # 接回来是比卖时更便宜还是更贵（00100 清仓 117、现价 258 就是差 121%）。
+        line = "· 你清仓价 %.4g" % cp
+        if cd:
+            line += "（%s）" % cd[:10]
+        lines.append(line)
         if p > 0:
-            lines.append("· 现价较清仓价 %+.1f%%（接回后能否更便宜，看这一条）"
-                         % ((p / cp - 1.0) * 100.0))
-    if stab_why:
-        lines.append("· 止跌确认：%s" % stab_why)
+            lines.append("· 现价较清仓价 %+.1f%%" % ((p / cp - 1.0) * 100.0))
+    loss = _f(row.get("loss_cny"))
+    if loss < 0:
+        lines.append("· 清仓时已实现亏损 %.0f 元" % (-loss))
+    tgt = _f(row.get("target"))
+    if tgt > 0:
+        src = str(row.get("target_src") or "").strip()
+        src_label = {"chip_support": "筹码支撑区",
+                     "cost_core": "有效成本中枢"}.get(src, src or "系统诊断")
+        lines.append("· 清仓时成本中枢 %.4g（%s，仅作参考）" % (tgt, src_label))
     note = str(row.get("note") or "").strip()
     if note:
         lines.append("· 当时的理由：%s" % note.replace("\n", " "))
@@ -566,7 +688,9 @@ _SQL_SELECT_ONE = """
 -- RW:select_one
 SELECT id, code, name, target, target_low, target_high, target_src, loss_cny,
        clear_price, clear_date, note, source, status, created_at, expires_at,
-       triggered_at, last_checked_at, last_price, trigger_price
+       triggered_at, last_checked_at, last_price, trigger_price,
+       verdict_action, verdict_score, verdict_conf, verdict_why,
+       last_triggered_at, cooldown_days
 FROM sa_reentry_watch
 WHERE id = %s
 """
@@ -575,7 +699,9 @@ _SQL_SELECT_BY_CODE = """
 -- RW:select_by_code
 SELECT id, code, name, target, target_low, target_high, target_src, loss_cny,
        clear_price, clear_date, note, source, status, created_at, expires_at,
-       triggered_at, last_checked_at, last_price, trigger_price
+       triggered_at, last_checked_at, last_price, trigger_price,
+       verdict_action, verdict_score, verdict_conf, verdict_why,
+       last_triggered_at, cooldown_days
 FROM sa_reentry_watch
 WHERE code = %s AND status = 'active'
 ORDER BY created_at DESC
@@ -586,7 +712,9 @@ _SQL_SELECT_LIST = """
 -- RW:select_list
 SELECT id, code, name, target, target_low, target_high, target_src, loss_cny,
        clear_price, clear_date, note, source, status, created_at, expires_at,
-       triggered_at, last_checked_at, last_price, trigger_price
+       triggered_at, last_checked_at, last_price, trigger_price,
+       verdict_action, verdict_score, verdict_conf, verdict_why,
+       last_triggered_at, cooldown_days
 FROM sa_reentry_watch
 WHERE (%s = '' OR status = %s)
 ORDER BY created_at DESC
@@ -600,11 +728,19 @@ SET status = 'cancelled', updated_at = now()
 WHERE id = %s AND status = 'active'
 """
 
-_SQL_TRIGGER = """
--- RW:trigger
+_SQL_RECORD_VERDICT = """
+-- RW:record_verdict
 UPDATE sa_reentry_watch
-SET status = 'triggered', triggered_at = %s, trigger_price = %s,
-    last_price = %s, last_checked_at = %s
+SET verdict_action = %s, verdict_score = %s, verdict_conf = %s, verdict_why = %s,
+    last_checked_at = %s, last_price = %s, updated_at = %s
+WHERE id = %s
+"""
+
+_SQL_ALERTED = """
+-- RW:alerted
+UPDATE sa_reentry_watch
+SET last_triggered_at = %s, trigger_price = %s, last_price = %s,
+    last_checked_at = %s, updated_at = %s
 WHERE id = %s AND status = 'active'
 """
 
@@ -636,7 +772,9 @@ def _row_to_dict(row) -> dict:
     cols = ("id", "code", "name", "target", "target_low", "target_high",
             "target_src", "loss_cny", "clear_price", "clear_date", "note",
             "source", "status", "created_at", "expires_at", "triggered_at",
-            "last_checked_at", "last_price", "trigger_price")
+            "last_checked_at", "last_price", "trigger_price",
+            "verdict_action", "verdict_score", "verdict_conf", "verdict_why",
+            "last_triggered_at", "cooldown_days")
     return {c: (row[i] if i < len(row) else None) for i, c in enumerate(cols)}
 
 
@@ -648,15 +786,17 @@ def add_watch(conn, code: str, target: float, *, target_low: float = 0.0,
     """挂一条接回监控。返回 {"ok", "id", "notice", "error", "already"}。
 
     幂等：同一只票已有 **active** 监控时不重复创建（唯一索引也兜底）。
-    **接回位为 0 时拒绝创建** —— 算不出价格就不建，绝不拿猜的价位硬判。
+    **接回位为 0 也允许创建** —— 2026-12-27 改口径后，接回位只是参考信息，
+    触发看「系统机会判断 + 止跌确认」；算不出价格不该让监控直接消失。
     """
     code = normalize_code(code)
     if not code:
         return {"ok": False, "id": None, "notice": "", "error": "股票代码不能为空"}
     tgt = _f(target)
-    if tgt <= 0:
-        return {"ok": False, "id": None, "notice": "",
-                "error": "接回位为 0，算不出价格，不建监控"}
+    # ⚠️ target=0 **不再拒绝建监控**（2026-12-27 改口径后）：
+    #    触发条件已经是「系统机会判断 + 止跌确认」，**不依赖价格**；
+    #    算不出接回位只是少一条参考信息，不是「没法监控」。
+    #    老语义（target=0 就不建）会直接丢掉一条监控 —— 那正是漏报的来源。
     now = now or datetime.now()
     try:
         with conn.cursor() as cur:
@@ -729,13 +869,42 @@ def cancel_watch(conn, watch_id: int) -> dict:
         return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
 
 
-def mark_triggered(conn, watch_id: int, price, now=None) -> bool:
-    """标记命中（只从 active 迁移，重复调用不会二次生效）。"""
+def record_verdict(conn, watch_id: int, action: str, score=None,
+                   confidence=None, why: str = "", price=None, now=None) -> bool:
+    """把本轮「系统机会判断」的结论**落库**。
+
+    🔴 为什么必须落库：用户问「为什么没提醒我」时，答案就是这几列 ——
+    verdict_action / verdict_score / verdict_conf / verdict_why。
+    没有它就只能说「没触发」，答不出原因（这正是这次事故的教训）。
+
+    命中与否都写 —— 记的是「这一轮系统怎么看」，不是「有没有推消息」。
+    """
     now = now or datetime.now()
     try:
         with conn.cursor() as cur:
-            cur.execute(_SQL_TRIGGER, (_aware(now), _f(price), _f(price),
-                                        _aware(now), int(watch_id)))
+            cur.execute(_SQL_RECORD_VERDICT, (
+                str(action or "")[:16],
+                _f(score) if score is not None else None,
+                float(confidence) if confidence is not None else None,
+                str(why or "")[:1000],
+                _aware(now), _f(price) or None, _aware(now), int(watch_id)))
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def mark_alerted(conn, watch_id: int, price, now=None) -> bool:
+    """记一次「已提醒」。**保持 status='active'**（不再一次消耗）。
+
+    为什么不是「命中即置 triggered」：**机会会来也会走** —— 一只票在 11 月被
+    判过一次「可以买」，12 月跌到更好的位置又是一次机会。旧语义让监控变成
+    「只响一次」，那正是用户抱怨的「错过就再也没人管」。
+    """
+    now = now or datetime.now()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(_SQL_ALERTED, (_aware(now), _f(price), _f(price),
+                                       _aware(now), _aware(now), int(watch_id)))
             return bool(cur.rowcount or 0)
     except Exception:  # noqa: BLE001
         return False

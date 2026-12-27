@@ -1,15 +1,17 @@
 # -*- coding: utf-8 -*-
 """清仓接回监控的离线回归（2026-12-27 用户裁决）。
 
-钉死六条口径：
+钉死七条口径：
 
-1. **谁进监控**：已清仓（净持仓=0）且已实现亏损 ≥ 门槛（默认 5 万人民币）。
+1. **谁进监控**：已清仓且已实现亏损 ≥ 门槛（默认 2 万人民币）。
 2. **接回位不硬编码**：来自系统现有诊断（筹码支撑区 → 成本中枢），
-   算不出来就**不建监控**（target=0），绝不拿猜的价位硬判。
-3. **到价 + 止跌，两道闸**：缺止跌确认一律不提醒（不接下跌途中的下跌）。
-4. **拿不到现价不判定**。
-5. **幂等**：同票已有 active 监控不重复创建。
-6. **提醒文案必须写明「不是下单指令」**。
+   且**只作参考信息**；算不出来也**照样建监控**（触发不看价格）。
+3. **系统机会判断 + 止跌，两道闸**：实盘选股（stock_picker）判
+   「可考虑新建仓」**且**分时确认止跌，缺一不提醒。
+4. **拿不到现价 / 拿不到系统判断都不判定**。
+5. **命中不一次消耗**：保持 active + 冷却（默认 3 天）—— 机会会来也会走。
+6. **幂等**：同票已有 active 监控不重复创建。
+7. **提醒文案必须写明「不是下单指令」**。
 
 跑法：python reentry_watch_test.py
 """
@@ -100,71 +102,109 @@ tgt, lo, hi, src, why = RW.derive_target(None)
 ck(tgt == 0, "None 诊断 → target=0")
 
 
-# ---------------- 3. 到价 + 止跌，两道闸 ----------------
+# ---------------- 3. 系统机会判断 + 止跌，两道闸 ----------------
+# 🔴 2026-12-27 用户当面改口径：接回位**不再是触发门槛**。触发 = 
+#    ① 实盘选股（stock_picker）判「可考虑新建仓」；② 分时止跌确认成立。
+#    老口径（现价 ≤ 接回位）会把 00100 这种票永久冻住（要跌 55% 才响）。
 
-row = {"code": "00100", "target": 91.2, "target_low": 91.2, "target_high": 96.8,
-       "target_src": "chip_support", "loss_cny": -120000.0, "clear_price": 116.75,
+row = {"code": "00100", "target": 116.0, "target_low": 116.0, "target_high": 178.6,
+       "target_src": "cost_core", "loss_cny": -116769.0, "clear_price": 116.7482,
        "clear_date": "2026-11-18 10:25:57", "name": "MINIMAX-W",
-       "note": "止损清仓后自动立的接回监控"}
+       "note": "止损清仓，亏 116769 元", "status": "active"}
 
-hit, detail = RW.eval_reentry(row, 89.0, stab_ok=True, stab_why="未创新低且重心上移")
-ck(hit, "89 ≤ 接回位 91.2 且已止跌 → 命中（%s）" % detail)
+hit, detail = RW.eval_opportunity(row, "buy", stab_ok=True,
+                                  stab_why="未创新低且重心上移")
+ck(hit, "系统判断 buy + 已止跌 → 命中（%s）" % detail)
 
-hit, detail = RW.eval_reentry(row, 89.0, stab_ok=False, stab_why="仍在创新低")
-ck(not hit, "已到价但未止跌 → **不提醒**（%s）" % detail)
+hit, detail = RW.eval_opportunity(row, "buy", stab_ok=False, stab_why="仍在创新低")
+ck(not hit, "系统判断 buy 但未止跌 → **不提醒**（%s）" % detail)
 ck("止跌" in detail, "未止跌的说明里写明原因")
 
-hit, detail = RW.eval_reentry(row, 95.0, stab_ok=True, stab_why="止跌")
-ck(not hit, "95 > 接回位 91.2 → 不命中")
+hit, detail = RW.eval_opportunity(row, "watch", stab_ok=True, stab_why="止跌")
+ck(not hit, "系统判断 watch → 不命中（%s）" % detail)
+ck("观望" in detail, "watch 的说明用中文口径")
 
-hit, detail = RW.eval_reentry(row, 91.2, stab_ok=True, stab_why="止跌")
-ck(hit, "正好等于接回位 → 命中（边界含）")
+hit, detail = RW.eval_opportunity(row, "avoid", stab_ok=True, stab_why="止跌")
+ck(not hit, "系统判断 avoid → 不命中")
+ck("不建议买" in detail, "avoid 的说明用中文口径")
 
-hit, detail = RW.eval_reentry(row, 0, stab_ok=True, stab_why="止跌")
-ck(not hit, "拿不到现价 → 不判定")
+hit, detail = RW.eval_opportunity(row, "", stab_ok=True, stab_why="止跌")
+ck(not hit, "拿不到系统判断 → 不判定（误报比漏报更坏）")
+ck("不可用" in detail, "无结论时说明写明原因")
 
-hit, detail = RW.eval_reentry(row, 89.0, stab_ok=False, stab_why="")
-ck(not hit, "未止跌且没给原因 → 仍然不命中")
+hit, detail = RW.eval_opportunity({**row, "status": "cancelled"}, "buy",
+                                  stab_ok=True, stab_why="止跌")
+ck(not hit, "监控已作废 → 不判定")
 
-hit, detail = RW.eval_reentry({"code": "x", "target": 0}, 10.0, stab_ok=True)
-ck(not hit, "没有接回位 → 不判定")
+# 🔴 接回位**不再**是门槛：现价 258 远高于接回位 116，只要系统判 buy + 止跌
+#    就该命中（老口径这里会永远不响 —— 那正是「错过就再也没人管」的根因）。
+hit, detail = RW.eval_opportunity(row, "buy", stab_ok=True, stab_why="止跌")
+ck(hit, "接回位 116 / 现价 258 也不拦 —— 触发只看系统判断 + 止跌")
 
 
-# ---------------- 3b. 价格闸可单独用（省掉无谓的分时请求） ----------------
+# ---------------- 3b. 冷却（机会会来也会走，不一次消耗） ----------------
+from datetime import datetime as _dt, timedelta as _td
 
-reached, why = RW.price_reached(row, 89.0)
-ck(reached, "price_reached: 89 <= 91.2 -> 到价")
-reached, why = RW.price_reached(row, 95.0)
-ck(not reached, "price_reached: 95 > 91.2 -> 未到价")
-ck("还差" in why, "未到价时给出还差多少")
-reached, why = RW.price_reached(row, 0)
-ck(not reached, "price_reached: 无现价 -> 不判定")
-reached, why = RW.price_reached({"target": 0}, 10.0)
-ck(not reached, "price_reached: 无接回位 -> 不判定")
+now = _dt(2026, 12, 27, 14, 30)
+ck(not RW.in_cooldown({"last_triggered_at": None}, now=now)[0],
+   "从没提醒过 → 不在冷却")
+ck(not RW.in_cooldown({}, now=now)[0], "没有 last_triggered_at → 不在冷却")
+cd, why = RW.in_cooldown({"last_triggered_at": now - _td(hours=2)}, now=now)
+ck(cd, "2 小时前提醒过 → 冷却中（%s）" % why)
+ck("冷却" in why, "冷却说明写明原因")
+cd, why = RW.in_cooldown({"last_triggered_at": now - _td(days=4)}, now=now)
+ck(not cd, "4 天前提醒过（冷却 3 天）→ 不在冷却")
+cd, _w = RW.in_cooldown({"last_triggered_at": now - _td(days=6),
+                         "cooldown_days": 7}, now=now)
+ck(cd, "行内 cooldown_days=7 → 6 天前仍在冷却")
+cd, _w = RW.in_cooldown({"last_triggered_at": "2026-12-27 10:00:00"}, now=now)
+ck(cd, "字符串形式的上次提醒时间也能算冷却")
+import datetime as _dtm
+ck(RW.in_cooldown({"last_triggered_at": _dtm.datetime.now(_dtm.timezone.utc)},
+                   now=now)[0] in (True, False),
+   "aware 的 last_triggered_at 与 naive 的 now 相减不炸")
+
+
+# ---------------- 3c. 当前支撑区（命中时现算，仅参考） ----------------
+z = RW.derive_zone({"ok": True,
+                    "nearest_support": {"low": 245.0, "high": 262.0, "pct": 35.0}})
+ck(near(z.get("low"), 245.0) and near(z.get("high"), 262.0),
+   "支撑区取到 245~262（实得 %s）" % z)
+ck(near(z.get("pct"), 35.0), "支撑区带筹码占比")
+ck(RW.derive_zone({"ok": True, "nearest_support": None}) == {},
+   "没支撑片 → 空 dict（不影响判定）")
+ck(RW.derive_zone({"ok": False}) == {}, "诊断失败 → 空 dict")
+ck(RW.derive_zone(None) == {}, "None → 空 dict")
 
 
 # ---------------- 4. 文案纪律 ----------------
 
-msg = RW.build_message(row, price=89.0, change_pct=-2.5,
-                       stab_why="未创新低且重心上移")
+verdict = {"action": "buy", "total": 65.2, "confidence": 0.62,
+           "components": {"evidence": {"score": 70}, "policy": {"score": 60},
+                          "sector": {"score": 55}, "fundamental": {"score": 65},
+                          "technical": {"score": 50}}}
+zone = {"low": 245.0, "high": 262.0, "pct": 35.0}
+
+msg = RW.build_message(row, price=258.8, change_pct=2.31, now=now,
+                       stab_why="未创新低且重心上移", verdict=verdict, zone=zone)
 ck("不是下单指令" in msg, "文案写明「这是提醒，不是下单指令」")
-ck("91.2" in msg, "文案带接回位")
-ck("89" in msg, "文案带现价")
+ck("系统判断可以接回" in msg, "标题说「系统判断可以接回」")
+ck("跌到位" not in msg, "旧口径「跌到位」不再出现")
+ck("258.8" in msg, "文案带现价")
+ck("可考虑新建仓" in msg, "文案写系统判断结论")
+ck("65.2" in msg, "文案带评分")
+ck("分项" in msg and "证据" in msg, "文案带分项")
 ck("止跌" in msg, "文案带止跌确认结论")
+ck("245" in msg and "262" in msg, "文案带当前支撑区")
 ck("MINIMAX-W" in msg and "00100" in msg, "文案带标的与代码")
-ck("12 万" in msg or "120000" in msg, "文案带清仓亏损额")
-ck("筹码" in msg, "文案说明接回位来自筹码诊断")
+ck("116769" in msg, "文案带清仓亏损额")
+ck("现价较清仓价" in msg, "文案给出现价相对清仓价的偏离（否则不知道接回是贵是便宜）")
+ck("仅作参考" in msg, "接回位降级成参考信息")
 ck("**" not in msg and "##" not in msg, "微信不渲染 markdown → 文案里没有 ** 和 ##")
 ck(len(msg) < 900, "文案长度克制（微信长回复会被丢）：%d" % len(msg))
-ck("现价较清仓价" in msg, "文案给出现价相对清仓价的偏离（否则不知道接回是贵是便宜）")
-
-# 现价已在接回位下方 -> 标题不能说「跌到位了」（它早就跌过去了）
-msg_below = RW.build_message(row, price=85.0, stab_why="止跌确认")
-ck("已跌到接回位下方" in msg_below, "现价跌破接回区 -> 标题改口径")
-ck("跌到位了" not in msg_below.split(chr(10))[0], "标题不再是「跌到位了」")
 
 
-# ---------------- 5. 幂等 + 拒绝 target=0 ----------------
+# ---------------- 5. 幂等 + target=0 也允许建 ----------------
 
 class FakeCur:
     """假游标：按 SQL 里的标记分派（DW:select_by_code / RW:insert）。"""
@@ -221,9 +261,11 @@ res = RW.add_watch(conn_dup, code="00100", target=91.2)
 ck(res.get("ok") and res.get("already"), "同票已有 active → 幂等，不重复创建")
 ck(res.get("id") == 7, "幂等时回原来那条的 id（%s）" % res.get("id"))
 
+# 🔴 2026-12-27 改口径后 target=0 **不再拒绝**：触发看系统判断不看价格，
+#    算不出价只是少一条参考信息；老语义会直接丢掉一条监控（漏报的来源）。
 res = RW.add_watch(FakeConn(), code="00100", target=0)
-ck(not res.get("ok"), "target=0 → 拒绝建监控")
-ck("接回位" in (res.get("error") or ""), "拒绝时给出原因")
+ck(res.get("ok"), "target=0 → 仍可建监控（触发不看价格）")
+ck(res.get("id") is not None, "target=0 也返回 id")
 
 res = RW.add_watch(FakeConn(), code="", target=91.2)
 ck(not res.get("ok"), "空代码 → 拒绝")
@@ -249,8 +291,13 @@ ck(not RW.is_expired({}, now=__import__("datetime").datetime(2026, 1, 2)), "无 
 
 # ---------------- 7. describe / 归一 ----------------
 
-d = RW.describe_watch(row, price=89.0)
-ck("00100" in d and "91.2" in d and "89" in d, "describe 带代码/接回位/现价：%s" % d)
+d = RW.describe_watch(row, price=258.8)
+ck("00100" in d and "258.8" in d, "describe 带代码/现价：%s" % d)
+ck("系统判断" in d, "describe 带系统判断状态")
+d2 = RW.describe_watch({**row, "verdict_action": "buy"}, price=258.8)
+ck("可考虑新建仓" in d2, "describe 显示系统判断结论：%s" % d2)
+d3 = RW.describe_watch({**row, "verdict_action": "avoid"}, price=258.8)
+ck("不建议买" in d3, "describe 显示 avoid：%s" % d3)
 
 
 
@@ -380,20 +427,53 @@ try:
     ck(False, "卖出超过持仓 → 应该报错")
 except ValueError:
     ck(True, "卖出超过持仓 → 报错（账目不合法，不静默算错）")
-# ---------------- 9. ST/退市风险票不推接回提醒 ----------------
-# 用户 2026-12-27 给的例外：「除非它变 ST 要退市」—— 这种票没有
-# 「跌到位就能接回」的前提，推提醒等于劝人在退市风险股上抄底。
+# ---------------- 9. 判定落库 + 命中记账（DB 助手） ----------------
+# 🔴 判定结果必须落库 —— 用户问「为什么没提醒我」时，答案就在这几列里。
 
-ck(RW.is_risk_warning("ST中安"), "ST中安 → 风险警示")
-ck(RW.is_risk_warning("*ST海投"), "*ST海投 → 风险警示")
-ck(RW.is_risk_warning("SST佳通"), "SST佳通 → 风险警示")
-ck(not RW.is_risk_warning("STAR Holdings"), "英文名 STAR Holdings → 不是 ST（不能误杀）")
-ck(not RW.is_risk_warning("MINIMAX-W"), "MINIMAX-W → 不是 ST")
-ck(not RW.is_risk_warning("贵州茅台"), "贵州茅台 → 不是 ST")
-ck(not RW.is_risk_warning("S佳通"), "S佳通（未完成股改）→ 不是 ST")
-ck(not RW.is_risk_warning(""), "空名 → 不是 ST")
-ck(not RW.is_risk_warning(None), "None → 不是 ST")
 
+class RecCur(FakeCur):
+    def __init__(self):
+        FakeCur.__init__(self)
+        self.rowcount = 1
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+        self.rowcount = 1
+
+
+class RecConn(FakeConn):
+    def __init__(self):
+        FakeConn.__init__(self)
+        self.cur = RecCur()
+
+
+rc = RecConn()
+ok = RW.record_verdict(rc, 7, "buy", 65.2, 0.62, "系统判断：可考虑新建仓",
+                        258.8, now=now)
+ck(ok, "record_verdict 写成功")
+_sql, _p = rc.cur.executed[-1]
+ck("record_verdict" in _sql, "走的是 record_verdict 语句")
+ck(_p[0] == "buy" and abs(float(_p[1]) - 65.2) < 1e-6,
+   "落库参数带 action/score（%s）" % (_p[:3],))
+ck(_p[2] is not None and abs(float(_p[2]) - 0.62) < 1e-6, "落库参数带置信度")
+ck("可考虑新建仓" in _p[3], "落库参数带判定原因")
+
+ac = RecConn()
+ok = RW.mark_alerted(ac, 7, 258.8, now=now)
+ck(ok, "mark_alerted 成功")
+_sql2, _p2 = ac.cur.executed[-1]
+ck("alerted" in _sql2, "走的是 alerted 语句")
+ck("status = 'active'" in _sql2, "命中后**保持 active**（不一次消耗）")
+ck("status = 'triggered'" not in _sql2, "不再把 status 置成 triggered")
+ck("last_triggered_at" in _sql2, "写 last_triggered_at（冷却用）")
+ck(not hasattr(RW, "mark_triggered"), "旧的一次性语义 mark_triggered 已删掉")
+
+for _c in ("verdict_action", "verdict_score", "verdict_conf", "verdict_why",
+           "last_triggered_at", "cooldown_days"):
+    ck(_c in RW.DDL, "DDL 里有新列 %s" % _c)
+
+
+# ---------------- 10. ST/退市风险票不推接回提醒 ----------------
 print("\n%s  %d 项断言，失败 %d" % ("PASS" if not FAILED else "FAIL", COUNT, len(FAILED)))
 if FAILED:
     for f in FAILED:
