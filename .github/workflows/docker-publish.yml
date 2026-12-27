@@ -99,7 +99,7 @@ jobs:
           BASE="${{ inputs.base_sha }}"
           if [ -z "$BASE" ]; then
             BASE=$(ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -o ConnectTimeout=20 root@101.43.25.101 \
-                   'cat /opt/stock-advisor-data/deployed_sha 2>/dev/null || echo "")'
+                   'cat /opt/stock-advisor-data/deployed_sha 2>/dev/null || echo ""')
           fi
           if [ -z "$BASE" ]; then
             BASE=$(git rev-parse HEAD~1)
