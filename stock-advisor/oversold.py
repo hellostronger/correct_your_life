@@ -122,6 +122,14 @@ DEFAULTS = {
 
     "max_stale_days": 7,
 
+    # 周期顶部否决阈值（%）：TTM 净利处于自身历史这个分位以上 ⇒ 判定为周期顶部。
+
+    # 周期股在景气顶部时 PE 最低（分母是刚涨上去的利润）⇒ 那不是错杀。
+
+    "cycle_peak_profit_pct": 85.0,
+
+
+
 }
 
 
@@ -744,13 +752,159 @@ def evaluate_valuation(multiples: dict, own_history: dict, peer_values: dict,
 
 
 
+
+
+def load_profit_series(conn, market: str, code: str, end_date: str = "") -> list:
+
+    """TTM 净利日序列（升序，[(日期, 净利)]）。
+
+    🔴 判据全部来自现有表，**不新增数据源、不另造尺子**：
+
+      A 股  = total_market_cap / pe_ttm（反推 TTM 净利）
+
+      港股 = eps_ttm * shares
+
+    为什么要它：周期股在景气**顶部**时 PE 最低（分母是刚涨上去的利润），
+
+    这时「估值便宜」根本不是错杀证据 ⇒ 必须先看利润在自身历史的位置。
+
+    """
+
+    is_hk = str(market).strip().lower() == "hk"
+
+    code = str(code or "").strip()
+
+    if not code:
+
+        return []
+
+    if is_hk:
+
+        sql = ("SELECT trade_date, eps_ttm, shares FROM sa_hk_valuation"
+
+               " WHERE code = %s AND eps_ttm > 0 AND shares > 0")
+
+    else:
+
+        sql = ("SELECT trade_date, total_market_cap, pe_ttm"
+
+               " FROM sa_stock_valuation"
+
+               " WHERE code = %s AND pe_ttm > 0 AND total_market_cap > 0")
+
+    args = [code]
+
+    if end_date:
+
+        sql += " AND trade_date <= %s"
+
+        args.append(str(end_date)[:10])
+
+    sql += " ORDER BY trade_date"
+
+    out = []
+
+    with conn.cursor() as cur:
+
+        cur.execute(sql, tuple(args))
+
+        for r in _rows(cur):
+
+            d = str(r[0])[:10]
+
+            if is_hk:
+
+                eps, sh = _f(r[1]), _f(r[2])
+
+                profit = (eps * sh) if (eps and sh) else None
+
+            else:
+
+                cap, pe = _f(r[1]), _f(r[2])
+
+                profit = (cap / pe) if (cap and pe) else None
+
+            if d and profit is not None and profit > 0:
+
+                out.append((d, profit))
+
+    return out
+
+def evaluate_cycle_peak(profit_series, conf=None) -> dict:
+
+    """周期顶部否决：TTM 净利处于自身历史高分位 ⇒ 低估值是分母撑的。
+
+    🔴 2026-12-28 用户拍板阈值 85%：盈利分位 ≥ 85% ⇒ 判定为周期顶部，
+
+       此时 D2（比同行惨）与 D3（估值便宜）**都不再算错杀证据**。
+
+    样本不够 ⇒ 判「判不了」且**不否决**（缺数据 ≠ 中性分）。
+
+    """
+
+    c = conf_of(conf)
+
+    out = {"ok": False, "data_ok": False, "why": "", "detail": {}}
+
+    d = out["detail"]
+
+    vals = []
+
+    for _dt, v in (profit_series or []):
+
+        f = _f(v)
+
+        if f is not None and f > 0:
+
+            vals.append(f)
+
+    need = int(c["min_val_history"])
+
+    thr = float(c["cycle_peak_profit_pct"])
+
+    d["n"] = len(vals)
+
+    d["threshold"] = thr
+
+    if len(vals) < need:
+
+        out["why"] = "盈利样本只有 %d 条（门槛 %d），判不了" % (len(vals), need)
+
+        return out
+
+    cur = vals[-1]
+
+    pct = percentile_rank(cur, vals)
+
+    d["profit_pct"] = pct
+
+    d["current"] = cur
+
+    out["data_ok"] = True
+
+    if pct is not None and pct >= thr:
+
+        out["ok"] = True
+
+        out["why"] = ("TTM 净利在自身历史 %.1f%% 分位（门槛 %.0f%%）⇒ 周期顶部，"
+
+                      "低估值是分母撑的，不算错杀证据" % (pct, thr))
+
+    else:
+
+        out["why"] = ("TTM 净利分位 %s（门槛 %.0f%%），不构成周期顶部"
+
+                      % ("%.1f%%" % pct if pct is not None else "取不到", thr))
+
+    return out
+
 # ---------------- 汇总 ----------------
 
 
 
 def evaluate(price, clear_price, closes, peer_returns, multiples,
 
-             own_history, peer_values, conf=None) -> dict:
+             own_history, peer_values, conf=None, cycle_peak=None) -> dict:
 
     """三维度汇总 → 超跌判定。
 
@@ -779,6 +933,26 @@ def evaluate(price, clear_price, closes, peer_returns, multiples,
     d3 = evaluate_valuation(multiples, own_history, peer_values, c)
 
     dims = {"self_drop": d1, "peer_relative": d2, "valuation": d3}
+
+    cycle = dict(cycle_peak or {})
+
+    if cycle.get("ok"):
+
+        # 🔴 周期顶部否决：低估值是分母撑的 ⇒ D2/D3 都不再算「错杀证据」
+
+        for _k in ("peer_relative", "valuation"):
+
+            _v = dims.get(_k) or {}
+
+            _v["ok"] = False
+
+            _v["vetoed"] = True
+
+            _v["why"] = ("周期顶部否决（%s）；%s"
+
+                         % (cycle.get("why") or "", _v.get("why") or "")).strip("；")
+
+
 
     score = 0
 
@@ -815,6 +989,10 @@ def evaluate(price, clear_price, closes, peer_returns, multiples,
         "why": "；".join(parts),
 
         "data_missing": missing,
+
+        "cycle_peak": cycle,
+
+
 
     }
 
@@ -1407,9 +1585,21 @@ def evaluate_code(conn, code: str, price=None, clear_price=None,
 
     # —— 判定 ——
 
+
+
+    # —— 周期顶部否决（2026-12-28 用户拍板阈值 85%）——
+
+    cycle = evaluate_cycle_peak(
+
+        load_profit_series(conn, mk, code, end_date=as_of), c)
+
     res = evaluate(price, clear_price, own, peer_returns, cur,
 
-                   own_hist, peer_vals, c)
+                   own_hist, peer_vals, c, cycle_peak=cycle)
+
+
+
+    res["cycle_peak"] = cycle
 
     res.update({k: out[k] for k in ("code", "market", "as_of",
 

@@ -4931,6 +4931,14 @@ def _reentry_watch_conf() -> dict:
             "val_pct_threshold": float(c.get("oversold_val_pct") or 30.0),
             "min_val_history": max(5, int(c.get("oversold_min_hist") or 30)),
             "max_stale_days": max(1, int(c.get("oversold_max_stale_days") or 7)),
+
+            # 周期顶部否决阈值（%）：TTM 净利高分位 ⇒ 低估值是分母撑的，
+
+            # D2/D3 不再算错杀证据（2026-12-28 用户拍板 85%）
+
+            "cycle_peak_profit_pct": float(c.get("oversold_cycle_peak_pct") or 85.0),
+
+
         },
         # 弱提醒档（系统判 watch/avoid，但超跌+政策环境+止跌都成立时也提示）
         "weak_alert": {
@@ -5356,6 +5364,18 @@ def _reentry_oversold_why(res: dict) -> str:
         why = str(d.get("why") or "")
         bits.append("%s%s%s" % (label, mark, ("（%s）" % why) if why else ""))
     extra = ""
+
+
+    cyc = res.get("cycle_peak") or {}
+
+    if cyc:
+
+        _mark = ("周期顶部否决" if cyc.get("ok") else
+
+                 ("周期顶部不成立" if cyc.get("data_ok") else "周期顶部判不了"))
+
+        bits.append("%s（%s）" % (_mark, cyc.get("why") or ""))
+
     if res.get("data_date") and res.get("as_of") and res["data_date"] != res["as_of"]:
         extra = "；数据截至 %s" % res["data_date"]
     return "%s（%d 分）%s" % ("超跌成立" if res.get("ok") else "超跌不成立",

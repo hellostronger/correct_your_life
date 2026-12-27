@@ -205,6 +205,72 @@ _msg2 = RW.build_message({"code": "00100", "name": "MINIMAX-W"},
 ck("系统判断可以接回" in _msg2, "主档文案：仍是系统判断可以接回")
 ck("系统不看好" not in _msg2, "主档文案：不该出现系统不看好")
 
+
+
+# ---------------- 8. 周期顶部否决（2026-12-28 用户拍板阈值 85%）----------------
+
+# 净利冲到自身历史最高 ⇒ 周期顶部
+
+_profit_top = [("2026-01-%02d" % (i + 1), 100.0 + i) for i in range(40)]
+
+_profit_top[-1] = ("2026-03-01", 1000.0)
+
+_cyc = OS.evaluate_cycle_peak(_profit_top)
+
+ck(_cyc["ok"], "周期顶部：净利在历史最高分位 ⇒ 判定为周期顶部")
+
+ck(_cyc["data_ok"], "周期顶部：样本够 ⇒ data_ok")
+
+# 净利回落到中低位 ⇒ 不构成周期顶部
+
+_profit_mid = [("2026-01-%02d" % (i + 1), 100.0 + i) for i in range(39)]
+
+_profit_mid.append(("2026-03-01", 105.0))
+
+_cyc2 = OS.evaluate_cycle_peak(_profit_mid)
+
+ck((not _cyc2["ok"]) and _cyc2["data_ok"], "周期顶部：净利不在高位 ⇒ 不否决")
+
+# 样本不足 ⇒ 判不了且不否决（缺数据 ≠ 中性分）
+
+_cyc3 = OS.evaluate_cycle_peak([("2026-01-01", 100.0), ("2026-01-02", 120.0)])
+
+ck((not _cyc3["ok"]) and (not _cyc3["data_ok"]),
+
+   "周期顶部：盈利样本不足 ⇒ 判不了（不否决）")
+
+# 否决生效：D1/D2/D3 原本都成立，但周期顶部 ⇒ 超跌不成立
+
+_res5 = OS.evaluate(93.95, 116.7482, _down,
+
+                    [-45.0, -20.0, -15.0, -12.0, -10.0, -8.0, 0.0, 3.0],
+
+                    {"pe": -6.3, "ps": 12.0}, _hist, {},
+
+                    cycle_peak=_cyc)
+
+ck(not _res5["ok"], "周期顶部否决：低估值是分母撑的 ⇒ 超跌不成立")
+
+ck(_res5["score"] == 40, "周期顶部否决：只剩 D1 的 40 分（实得 %s）" % _res5["score"])
+
+ck("周期顶部" in _res5["why"], "周期顶部否决：结论里要写明周期顶部")
+
+ck(bool(_res5.get("cycle_peak")), "周期顶部否决：结果要带 cycle_peak")
+
+# 不否决时维持原判定
+
+_res6 = OS.evaluate(93.95, 116.7482, _down,
+
+                    [-45.0, -20.0, -15.0, -12.0, -10.0, -8.0, 0.0, 3.0],
+
+                    {"pe": -6.3, "ps": 12.0}, _hist, {},
+
+                    cycle_peak=_cyc2)
+
+ck(_res6["ok"], "不在周期顶部 ⇒ 超跌照旧成立")
+
+ck(_res6["score"] == 100, "不在周期顶部 ⇒ 三维度全成立 100 分（实得 %s）" % _res6["score"])
+
 print("=" * 60)
 print("超跌判定测试：%d 项，失败 %d" % (COUNT, len(FAILED)))
 if FAILED:

@@ -51,6 +51,8 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import oversold  # noqa: E402  （纯逻辑模块，不 import app）
+sys.path.insert(0, str(BASE / "scripts"))
+import _traded  # noqa: E402  （买过的代码清单，纯逻辑）
 
 F10_URL = ("https://datacenter.eastmoney.com/securities/api/data/v1/get"
            "?reportName=RPT_HKF10_FN_MAININDICATOR&columns=ALL"
@@ -396,6 +398,9 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--limit", type=int, default=0, help="最多处理多少只（调试用）")
     ap.add_argument("--refresh", action="store_true", help="忽略本地 F10 缓存")
+    ap.add_argument("--all-traded", action="store_true",
+                    help="把**买过的**全部港股一并纳入（sa_trades side=buy）",
+                    dest="all_traded")
     args = ap.parse_args()
 
     import psycopg2
@@ -411,6 +416,9 @@ def main() -> int:
     ensure_table(conn)
     wanted = [c for c in str(args.codes or "").split(",") if c.strip()]
     codes = load_codes(conn, wanted)
+    if args.all_traded:
+        # 板块全量（D2 同行相对要用）+ 买过的港股（覆盖面跟着买入记录长）
+        codes = sorted(set(codes) | set(_traded.traded_codes(conn, "hk")))
     if args.limit:
         codes = codes[:args.limit]
     print("[hkval] 待算 %d 只港股" % len(codes), flush=True)

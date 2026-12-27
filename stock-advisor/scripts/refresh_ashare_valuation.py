@@ -45,6 +45,8 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 import oversold  # noqa: E402
+sys.path.insert(0, str(BASE / "scripts"))
+import _traded  # noqa: E402  （买过的代码清单，纯逻辑）
 
 EM_URL = ("https://datacenter-web.eastmoney.com/api/data/v1/get"
           "?reportName=RPT_VALUEANALYSIS_DET&columns=ALL"
@@ -191,6 +193,9 @@ def main() -> int:
     ap.add_argument("--delay", type=float, default=0.35)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--all-traded", action="store_true",
+                    help="把**买过的**全部 A 股一并纳入（sa_trades side=buy）",
+                    dest="all_traded")
     args = ap.parse_args()
 
     import psycopg2
@@ -204,6 +209,9 @@ def main() -> int:
     conn.autocommit = True
     wanted = [c for c in str(args.codes or "").split(",") if c.strip()]
     codes = target_codes(conn, wanted)
+    if args.all_traded:
+        # 覆盖面跟着买入记录自动长（2026-12-28 用户指令）
+        codes = sorted(set(codes) | set(_traded.traded_codes(conn, "a")))
     if args.limit:
         codes = codes[:args.limit]
     print("[ashare-val] 待刷新 %d 只" % len(codes), flush=True)
