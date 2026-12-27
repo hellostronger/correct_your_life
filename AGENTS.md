@@ -4,6 +4,51 @@
 
 ---
 
+### 🚨 生产事故：init_db 是模块级执行 ⇒ 一条 DDL 等不到锁 = 整个服务下线
+（2026-12-27 晚部署 1.0.74 时查出；**元凶是本项目自己的估值刷新脚本**）
+
+**现象**：101 上 `stock-advisor` 容器反复 `unhealthy`，宿主 18686 拒连，
+容器内 `curl 127.0.0.1:8686` → connection refused，但**进程全都还在**
+（pid 1 = entrypoint / pid 7 = uvicorn / pid 8 = nanobot），日志里只有 nanobot 的输出，
+**没有** uvicorn 的 "Started server process / Uvicorn running"。
+
+**排查路径（可复用，三步定位）**：
+1. `docker exec stock-advisor cat /proc/7/status` → `Threads: 1`（一个 worker 都没起）
+   + `wchan = do_poll` ⇒ 主线程卡在一个网络 poll；
+2. **faulthandler 直接抓 import 卡点**（最有效，不用 ptrace / 不用装工具）：
+   `docker exec stock-advisor python3 -c "import faulthandler; faulthandler.dump_traceback_later(50, exit=True); import app"`
+   → 打印 `File "/opt/stock-advisor/app.py", line 918 in init_db` ← 一行定位到函数和行号；
+3. `pg_stat_activity` + `pg_blocking_pids()` 找阻塞链 ⇒ 6 个 `idle in transaction`
+   的会话持着 `sa_reentry_watch` 的锁，把 `ALTER TABLE ... ADD COLUMN` 堵死。
+
+**真凶（本项目自己写的脚本）**：`scripts/refresh_ashare_valuation.py` /
+`scripts/fetch_hk_valuation.py` 用**裸 psycopg2 连接**读库（`target_codes` 读
+`sa_reentry_watch`、`last_dates` 读 `sa_stock_valuation`），**读完不 commit** 就进入
+几十秒~几分钟的**网络抓数** ⇒ 连接一直 `idle in transaction` **持着锁**；
+进程一被杀 / 网络被掐，PG 侧会话挂到 TCP 超时为止 ⇒ 正好挡住 `init_db` 的 ALTER。
+
+🔴 **铁律 ①：任何「读库 + 抓网络」的脚本，读阶段必须 `autocommit = True`
++ 读完立刻 `close()`，抓数阶段完全不连库，写库再开新连接。**
+（已改：`fetch_hk_valuation.py` / `refresh_ashare_valuation.py`）
+
+🔴 **铁律 ②：`init_db` 是模块级执行的 ⇒ DDL 等锁 = 端口起不来 = 服务下线。**
+所以每条 DDL 前必须 `SET lock_timeout TO '20s'`，等不到就**跳过这一条**
+（DDL 幂等，下次启动补建）。**丢一条 DDL 是安全的，端口起不来不安全。**
+（已改：`app.py` 主 DDL 循环 / `_alter_column_widths` / `_init_analysis_learn_tables`，
+并新增 `except psycopg2.errors.LockNotAvailable` 跳过而不是炸掉 import）
+
+**2026-12-28 生产验证**：探针进程 import app 时真的撞上等锁超时，日志打出
+`[init_db] 等锁超时，跳过该条 DDL: ALTER TABLE sa_news ADD COLUMN ...`
+⇒ **保险在生产上确实生效**（没有它，这次又是整服务下线）。
+
+⚠️ 附带发现：app 自己有 2 个长事务（新闻采集 SELECT / `UPDATE sa_mp_articles`），
+它们持 AccessShareLock 会挡 ALTER —— 这类**正常业务写**就足以让 init_db 卡死，
+所以铁律 ② 不是「防脚本」而是**通用保险**。
+
+**部署纪律补一条**：重建容器前先清 `idle in transaction`：
+`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='dify' AND state='idle in transaction';`
+
+
 ### 🟨 超跌判定改口径：不能只按清仓价，还要看同行 + 自身估值
 （2026-12-27，用户当面说「超跌不能只按我清仓价格，还得看他的同行，以及他自身的估值」）
 
