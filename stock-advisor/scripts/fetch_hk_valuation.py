@@ -124,16 +124,35 @@ def _add_days(datestr: str, days: int) -> str:
 CACHE_DIR = pathlib.Path(os.environ.get('HKVAL_CACHE') or
                         (BASE / 'data' / 'f10_cache'))
 
+# 缓存有效期（天）。
+# 为什么必须有 TTL（2026-12-28 踩到）：缓存原来**没有过期时间**，
+# 只要文件存在就一直用 => 一旦建好，新披露的报告期（新的 EPS/BPS/营收）
+# **永远进不来** => 估值序列被冻结在第一次抓取那天的基本面。
+# 而 cron 每天跑 = 每天用同一份陈旧数据，等于没跑。
+# 口径：基本面一个季度才变一次，7 天重抓一次足够；平时命中缓存很快。
+CACHE_TTL_DAYS = int(os.environ.get('HKVAL_CACHE_TTL_DAYS') or 7)
+
+
+def _cache_fresh(cpath) -> bool:
+    """缓存是否仍新鲜（文件 mtime 距今不超过 TTL 天）。读不了就当不新鲜。"""
+    try:
+        age_days = (time.time() - cpath.stat().st_mtime) / 86400.0
+    except OSError:
+        return False
+    return age_days <= CACHE_TTL_DAYS
+
 
 def fetch_f10(code: str, timeout: int = 25, use_cache: bool = True) -> list:
     """取港股 F10 主要指标（全部报告期）。失败返回 []。
 
     缓存：基本面每个报告期才变一次，没必要每次重跑都抓 109 次
     （实测一轮 2~3 分钟，调试时反复等不起）。缓存默认开，--refresh 关。
+    缓存**有 TTL**（默认 7 天，过期自动重抓）：否则新财报永远进不来，
+    估值序列会被冻结在第一次抓取那天的基本面。
     """
     code = str(code).strip()
     cpath = CACHE_DIR / ('%s.json' % code)
-    if use_cache and cpath.exists():
+    if use_cache and cpath.exists() and _cache_fresh(cpath):
         try:
             return json.loads(cpath.read_text(encoding='utf-8'))
         except Exception:  # noqa: BLE001
