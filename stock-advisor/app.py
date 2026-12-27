@@ -770,6 +770,14 @@ def init_db():
         ddl += _tt_mod.DDL
     except Exception as exc:
         print(f"[init_db] 做T判断日志 DDL 跳过: {exc}", flush=True)
+    # 事件影响面（2026-12-27 加）：一条事件对哪些标的利好/利空 + 依据 + 期限。
+    # 原来方向只能写进 note 字符串，查不了也聚合不了；sa_news.sentiment 是新闻级
+    # 单值，表达不了「同一条新闻对不同标的两个方向」。
+    try:
+        import econ_calendar as _ec_mod
+        ddl += _ec_mod.IMPACTS_DDL
+    except Exception as exc:
+        print(f"[init_db] 事件影响面 DDL 跳过: {exc}", flush=True)
     # 网页对话留档（2026-11-08 用户裁决：与微信侧只共用 agent 与数据，
     # session 以 `web:` 前缀隔离；历史表只服务页面回看）：
     # sa_chat_messages，web_chat.py 自带 DDL（幂等）。
@@ -1551,11 +1559,15 @@ def volume_status():
 class StockIn(BaseModel):
     code: str
     note: str = ""
-    keywords: str = Field(default="", max_length=255,
+    # 上限 255 → 2000（2026-12-27 改）：DB 列本来就是 text（不限），
+    # 但 API 层卡 255 会让「每股政策词表」越配越撞 422 改不进去 ——
+    # 实测最长一只已 132 字符（智谱：竞品词 + 出口管制词），再配两轮就爆。
+    # 上限只在这层放宽，DB 侧无需迁移。
+    keywords: str = Field(default="", max_length=2000,
                           description="中性搜索词，逗号分隔（如：Kimi,OpenAI）")
-    keywords_pos: str = Field(default="", max_length=255,
+    keywords_pos: str = Field(default="", max_length=2000,
                               description="利好搜索词，逗号分隔（如：中标,增持,回购）")
-    keywords_neg: str = Field(default="", max_length=255,
+    keywords_neg: str = Field(default="", max_length=2000,
                               description="利空搜索词，逗号分隔（如：解禁,减持,降价）")
 
 
@@ -5004,7 +5016,7 @@ def _is_hk_code(code: str) -> bool:
 
     踩过的坑（2026-12-27）：本函数原来写的是「5 位数字且首位不是 0/3」，
     于是 **00100（MiniMax）被判成 A 股** —— 它的港币亏损 -119974 HKD
-    被当成 -12 万人民币去比 5 万门槛，差着 0.85 的汇率，结论直接错。
+    被当成 -12 万人民币去比门槛（现为 2 万），差着 0.85 的汇率，结论直接错。
     口径统一走 `_market_of`：5 位 = 港股，6 位 = A 股。
     """
     return _market_of(str(code or "").strip()) == "hk"
@@ -7137,9 +7149,19 @@ import event_risk
 
 class CalendarEventIn(BaseModel):
     event_date: str = Field(description="日期 YYYY-MM-DD")
-    title: str = Field(min_length=1, max_length=128, description="事件名，如：美联储议息 FOMC")
+    title: str = Field(min_length=1, max_length=200, description="事件名，如：美联储议息 FOMC")
     time_hint: str = Field(default="", max_length=16, description="北京时间提示，如 02:00")
-    note: str = Field(default="", max_length=255)
+    # note 上限 255 → 2000（2026-12-27 改）：DB 列同步 ALTER 成 text。
+    # 255 的真实后果：一条法案要写「签署状态 + 150 天窗口 + 池内利好利空方向」，
+    # 实测已写到 208 字符，只剩 16% 余量。
+    note: str = Field(default="", max_length=2000)
+    # event_key / market / level（2026-12-27 加）：event_key 关联影响面表
+    # sa_event_impacts；market/level 修掉「手动事件一律 cn/mid」的硬编码
+    # （一条美国法案原来被归成中国市场、中等级，永远不会提前 3 天预告）。
+    event_key: str = Field(default="", max_length=64,
+                           description="事件键，关联影响面，如 S.6088")
+    market: str = Field(default="", max_length=8, description="cn / us，留空按 cn")
+    level: str = Field(default="", max_length=8, description="high / mid / low，留空按 mid")
 
 
 @app.get("/api/calendar")
@@ -7820,10 +7842,80 @@ def calendar_add_event(e: CalendarEventIn):
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", e.event_date.strip()):
         raise HTTPException(400, "日期格式应为 YYYY-MM-DD")
     with get_conn() as conn, conn.cursor() as cur:
+        try:
+            cur.execute(
+                "INSERT INTO sa_calendar_events "
+                "(event_date, time_hint, title, note, event_key, market, level) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (e.event_date, e.time_hint.strip(), e.title.strip(), e.note.strip(),
+                 e.event_key.strip(), e.market.strip() or "cn", e.level.strip() or "mid"))
+        except Exception as exc:
+            # 老库还没有 event_key/market/level 三列 —— 退回旧写入路径，别把接口搞挂。
+            if "event_key" not in str(exc):
+                raise
+            cur.execute(
+                "INSERT INTO sa_calendar_events (event_date, time_hint, title, note) "
+                "VALUES (%s,%s,%s,%s) RETURNING id",
+                (e.event_date, e.time_hint.strip(), e.title.strip(), e.note.strip()))
+        return {"ok": True, "id": cur.fetchone()[0]}
+
+
+class EventImpactIn(BaseModel):
+    """事件影响面：一条事件 × 一个标的 × 一个方向 + 依据 + 期限。"""
+    event_key: str = Field(min_length=1, max_length=64,
+                           description="事件键，关联 sa_calendar_events.event_key，如 S.6088")
+    code: str = Field(min_length=1, max_length=16, description="标的代码")
+    direction: str = Field(default="neutral", max_length=8,
+                           description="pos 利好 / neg 利空 / neutral 中性")
+    horizon: str = Field(default="short", max_length=8,
+                         description="short 短期 / mid 中期 / both 双向")
+    reason: str = Field(default="", max_length=2000,
+                        description="判定依据（对应条款 / 传导链 / 实盘校验）")
+    event_date: str = Field(default="", description="事件日期 YYYY-MM-DD，可空")
+    name: str = Field(default="", max_length=64)
+
+
+@app.get("/api/event-impacts")
+def event_impacts_list(code: str = "", event_key: str = ""):
+    """查影响面：给 code 查「这只票受哪些事件影响」，给 event_key 查「这个事件影响哪些票」。"""
+    if not code and not event_key:
+        raise HTTPException(400, "需要 code 或 event_key 之一")
+    import psycopg2.extras
+    with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+        if code:
+            cur.execute("SELECT * FROM sa_event_impacts WHERE code=%s ORDER BY event_key", (code,))
+        else:
+            cur.execute("SELECT * FROM sa_event_impacts WHERE event_key=%s ORDER BY code", (event_key,))
+        rows = [dict(r) for r in cur.fetchall()]
+    for r in rows:
+        for k in ("event_date", "updated_at"):
+            v = r.get(k)
+            if v is not None and hasattr(v, "isoformat"):
+                r[k] = v.isoformat(timespec="seconds")
+    return {"ok": True, "count": len(rows), "items": rows}
+
+
+@app.post("/api/event-impacts")
+def event_impact_set(body: EventImpactIn):
+    """写一条影响面（幂等 upsert：同 event_key + code 覆盖，不产生重复行）。"""
+    if body.direction not in ("pos", "neg", "neutral"):
+        raise HTTPException(400, "direction 只能是 pos / neg / neutral")
+    if body.horizon not in ("short", "mid", "both"):
+        raise HTTPException(400, "horizon 只能是 short / mid / both")
+    d = body.event_date.strip()
+    if d and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+        raise HTTPException(400, "event_date 格式应为 YYYY-MM-DD")
+    with get_conn() as conn, conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO sa_calendar_events (event_date, time_hint, title, note) "
-            "VALUES (%s,%s,%s,%s) RETURNING id",
-            (e.event_date, e.time_hint.strip(), e.title.strip(), e.note.strip()))
+            "INSERT INTO sa_event_impacts "
+            "(event_key, event_date, code, name, direction, horizon, reason, source) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,'manual') "
+            "ON CONFLICT (event_key, code) DO UPDATE SET name=EXCLUDED.name, "
+            "direction=EXCLUDED.direction, horizon=EXCLUDED.horizon, "
+            "reason=EXCLUDED.reason, event_date=EXCLUDED.event_date, updated_at=now() "
+            "RETURNING id",
+            (body.event_key.strip(), d or None, body.code.strip(), body.name.strip(),
+             body.direction, body.horizon, body.reason.strip()))
         return {"ok": True, "id": cur.fetchone()[0]}
 
 

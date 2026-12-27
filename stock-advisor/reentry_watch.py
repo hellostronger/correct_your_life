@@ -47,9 +47,10 @@
 
 ## 口径（用户 2026-12-27 裁决）
 
-- **谁进监控**：已清仓（净持仓 = 0）且**已实现亏损 ≥ 5 万**（人民币口径，
+- **谁进监控**：已清仓（净持仓 = 0）且**已实现亏损 ≥ 2 万**（人民币口径，
   港股按汇率折算）的票。用户原话：「只要一个股票亏损超过 1w 以上的，
-  就应该监控后续接回时机」+ 选项里选的「已实现亏损 ≥ 5 万」。
+  就应该监控后续接回时机」；2026-12-27 当天定的 5 万，**当晚改成 2 万**
+  （可随时在配置页 `reentry_watch.min_loss_cny` 调）。
 - **什么时候提醒**：现价 ≤ 接回位 **且** 分时止跌确认成立。
 - **推给谁**：微信（沿用 `price_watch` 事件通道）。
 
@@ -97,8 +98,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_reentry_watch_code_active
 MAX_NOTE_CHARS = 500
 DEFAULT_EXPIRE_DAYS = 90
 DEFAULT_MAX_ACTIVE = 20
-# 用户口径：已实现亏损 ≥ 5 万（人民币）才进监控
-DEFAULT_MIN_LOSS_CNY = 50000.0
+# 用户口径：已实现亏损 ≥ 2 万（人民币）才进监控
+# （2026-12-27 当天定 5 万，当晚用户让改成 2 万；线上 config.yaml 里
+#   reentry_watch.min_loss_cny=20000 才是真正生效的值，这里是兜底默认值）
+DEFAULT_MIN_LOSS_CNY = 20000.0
 # 清仓后多久内有效（默认 90 天 —— 一只票从止损到反弹可能很久）
 DEFAULT_TTL_DAYS = 90
 
@@ -374,7 +377,7 @@ def is_cleared(net_after: int, peak: int) -> bool:
 def qualifies_for_reentry(realized_pnl_cny: float, min_loss_cny: float = DEFAULT_MIN_LOSS_CNY) -> tuple[bool, str]:
     """一只已清仓的票要不要进接回监控。
 
-    口径（用户 2026-12-27 裁决）：已实现亏损 ≥ 门槛（默认 5 万人民币）。
+    口径（用户 2026-12-27 裁决）：已实现亏损 ≥ 门槛（默认 2 万人民币）。
     **亏损才算** —— 赚了钱清仓的票不需要「接回来」，那是另一回事。
     """
     pnl = _f(realized_pnl_cny)

@@ -39,8 +39,17 @@ def near(a, b, tol=1e-6):
 
 # ---------------- 1. 谁能进监控 ----------------
 
+ck(RW.DEFAULT_MIN_LOSS_CNY == 20000.0,
+   "默认亏损门槛 = 2 万（用户 2026-12-27 当晚由 5 万改成 2 万，实得 %s）"
+   % RW.DEFAULT_MIN_LOSS_CNY)
+
 ok, why = RW.qualifies_for_reentry(-120000.0, 50000.0)
 ck(ok, "亏 12 万 ≥ 5 万门槛 → 进监控（%s）" % why)
+
+ok, why = RW.qualifies_for_reentry(-20000.0, RW.DEFAULT_MIN_LOSS_CNY)
+ck(ok, "亏正好 2 万 → 按默认门槛进监控（%s）" % why)
+ok, why = RW.qualifies_for_reentry(-19999.0, RW.DEFAULT_MIN_LOSS_CNY)
+ck(not ok, "亏 19999 < 默认门槛 2 万 → 不进监控（%s）" % why)
 
 ok, why = RW.qualifies_for_reentry(-50000.0, 50000.0)
 ck(ok, "正好亏 5 万 → 进监控（边界含）")
