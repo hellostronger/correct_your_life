@@ -13,6 +13,8 @@
   - price_watch_add    写 sa_price_watch 价格监控表（2026-12-24 用户裁决「机器人回答
                    能不能买时，把价格条件挂成定时任务」）—— **只挂监控**，不产生成交
   - price_watch_cancel 取消一条价格监控（同一张表，同一个裁决）
+  - reentry_watch_list/cancel 清仓接回监控（2026-12-27 用户裁决「止损清空后跌到位
+                   要提醒我接回去」）—— 读 sa_reentry_watch，**只读+取消，不建不成交**
   **仍然不下单**（不碰券商）、不改配置、不 import app，其余工具全只读。
   - position_size   风险预算仓位计算（固定比例 / ATR / Kelly），算法 vendor 自
                     tradermonty/claude-trading-skills（MIT），见同目录 position_sizer.py。
@@ -32,6 +34,8 @@
   - price_watch_add POST /api/price-watch                挂价格监控（定时任务）
   - price_watch_list GET /api/price-watch                查价格监控
   - price_watch_cancel DELETE /api/price-watch/{id}      取消价格监控
+  - reentry_watch_list GET /api/reentry-watch              查清仓接回监控
+  - reentry_watch_cancel DELETE /api/reentry-watch/{id}    取消清仓接回监控
   - market_context GET /api/market-temperature+macro   市场温度（PE 分位）+ 利率
   - chip_distribution GET /api/chip-distribution?code=  筹码/成本分布（获利比例/成本区间/筹码峰）
   - chip_pressure   GET /api/chip-pressure?code=&low=&high=
@@ -1458,6 +1462,78 @@ def price_watch_list(status: str = "active", limit: int = 20) -> str:
         })
     return _cap({"count": len(items), "items": items,
                  "note": "监控命中后会自动推一条微信提醒（只提醒，不下单）"})
+
+
+@mcp.tool()
+def reentry_watch_list(status: str = "active", limit: int = 20) -> str:
+    """查**清仓接回监控**清单（止损清空后自动立的「跌到位接回来」监控）。
+
+    什么时候用：
+      - 用户问「我清仓的那只还盯着吗」「接回监控有哪些」→ 调它；
+      - 用户说「跌到 X 提醒我买回来」而那只票是清仓状态 → 先查它，
+        已有就不要重复说「已经挂着」却没告诉用户接回位是多少；
+      - 用户问「之前提醒我接回来的是哪只」→ 调它，别凭记忆编。
+
+    status：active（默认，还在盯） | triggered（已命中提醒过） | expired |
+            cancelled | 空字符串 = 全部。
+
+    接回位是**系统按清仓当天的筹码分布算出来的**，不是硬编码的固定系数。
+    **只提醒，绝不下单**。
+    """
+    q = "/api/reentry-watch?status=%s&limit=%d" % (str(status or ""), int(limit or 20))
+    try:
+        data = _cached_get("reentry_watch_list", q, q)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": "查接回监控失败：%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    items = []
+    for it in (data.get("items") or []) if isinstance(data, dict) else []:
+        items.append({
+            "watch_id": it.get("id"),
+            "code": it.get("code"),
+            "name": it.get("name"),
+            "target": it.get("target"),
+            "target_low": it.get("target_low"),
+            "target_high": it.get("target_high"),
+            "target_src": it.get("target_src"),
+            "price": it.get("price"),
+            "change_pct": it.get("change_pct"),
+            "loss_cny": it.get("loss_cny"),
+            "clear_price": it.get("clear_price"),
+            "clear_date": it.get("clear_date"),
+            "status": it.get("status"),
+            "note": it.get("note"),
+            "created_at": str(it.get("created_at") or ""),
+            "expires_at": str(it.get("expires_at") or ""),
+        })
+    return _cap({"count": len(items), "items": items,
+                 "note": "到价且确认止跌时会自动推微信提醒（只提醒，不下单）"})
+
+
+@mcp.tool()
+def reentry_watch_cancel(watch_id: int) -> str:
+    """取消一个**清仓接回监控**（不再盯这只票的接回时机）。
+
+    watch_id 从 reentry_watch_list 拿。取消后不会再推提醒。
+    """
+    try:
+        data = _delete("/api/reentry-watch/%d" % int(watch_id))
+    except requests.HTTPError as exc:
+        detail = ""
+        if exc.response is not None:
+            try:
+                detail = exc.response.json().get("detail", "")
+            except Exception:
+                detail = (exc.response.text or "")[:200]
+        return json.dumps({"ok": False,
+                           "error": detail or ("HTTP %s" % getattr(
+                               exc.response, "status_code", "?"))},
+                          ensure_ascii=False)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"ok": False, "error": "%s: %s"
+                           % (type(exc).__name__, exc)}, ensure_ascii=False)
+    return _cap({"ok": True, "watch_id": int(watch_id),
+                 "note": "已取消接回监控，不再提醒"})
 
 
 @mcp.tool()

@@ -93,6 +93,7 @@ import share_capital
 import company_valuation
 import trade_reason
 import price_watch
+import reentry_watch
 import risk_rules
 import stock_picker
 import hk_sector
@@ -795,6 +796,13 @@ def init_db():
         ddl += price_watch.DDL
     except Exception as exc:
         print(f"[init_db] 价格监控 DDL 跳过: {exc}", flush=True)
+    # 清仓接回监控（2026-12-27 用户裁决「止损清空后跌到位要提醒我接回去」）：
+    # sa_reentry_watch —— 止损清空且亏大钱的票，自动立一条「跌到位接回」的监控。
+    # 只记「条件 + 状态」，不产生任何成交。reentry_watch.py 自带 DDL（幂等）。
+    try:
+        ddl += reentry_watch.DDL
+    except Exception as exc:
+        print(f"[init_db] 清仓接回监控 DDL 跳过: {exc}", flush=True)
     # 微信延迟出站队列（2026-12-26）：出站被服务端收回时先排队，不丢消息。
     try:
         ddl += wx_outbox.DDL
@@ -4317,10 +4325,21 @@ def add_trade(trade: TradeIn):
                  trade.strategy_id, trade.img_name or ""))
             trade_id = cur.fetchone()[0]
     daily_pnl.invalidate(get_conn)  # 盈亏日历落库失效（下次访问懒重算）
+    # 🔴 卖出后如果这只票**清仓**了且亏大钱 → **立刻**立一条接回监控。
+    # 为什么不能只靠守护线程轮询：用户清仓的那一分钟就是「该接回」的窗口，
+    # 而 11-18 那次（MiniMax 清仓 → 11-26 跌到 90.85 没人提醒）就是
+    # 「清仓之后没人再管这只票」造成的。轮询只是兜底，这里才是正路。
+    reentry = None
+    if side == "sell":
+        try:
+            reentry = _reentry_on_clear(code)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[reentry] 清仓后建监控失败 {code}: {exc}", flush=True)
     return {"ok": True, "id": trade_id, "code": code, "side": side,
             "shares": trade.shares, "price": trade.price, "trade_date": trade_date,
             "img_name": trade.img_name or "",
-            "img_url": (f"/api/trades/evidence/{trade.img_name}" if trade.img_name else "")}
+            "img_url": (f"/api/trades/evidence/{trade.img_name}" if trade.img_name else ""),
+            "reentry_watch": reentry}
 
 
 @app.delete("/api/trades/{trade_id}")
@@ -4841,6 +4860,464 @@ def _price_watch_loop():
         except Exception as exc:  # noqa: BLE001
             print(f"[price-watch] loop error: {exc}", flush=True)
             time.sleep(60)
+
+
+# ---------------- 清仓接回监控（2026-12-27 用户裁决）----------------
+# 「我十一月份把 MINIMAX 卖完之后，后面跌到八十九的时候怎么没提醒我买回去？」
+# —— 这条链路系统里**从来没做过**（查生产库 sa_price_watch 0 行，
+#   且清仓 = 退出做T引擎的扫描范围 = 这只票再也不会产生任何接回建议）。
+# 本段补上：清仓且亏大钱 → 自动立监控 → 跌到位且止跌 → 推微信。
+
+def _reentry_watch_conf() -> dict:
+    """reentry_watch 段（config.yaml 顶层）。缺段/坏值 → 走默认。"""
+    c = _conf_section("reentry_watch") or {}
+    return {
+        "enabled": bool(c.get("enabled", True)),
+        "interval_minutes": max(1, int(c.get("interval_minutes") or 10)),
+        "expire_days": max(1, int(c.get("expire_days") or reentry_watch.DEFAULT_TTL_DAYS)),
+        "max_active": max(1, int(c.get("max_active") or reentry_watch.DEFAULT_MAX_ACTIVE)),
+        "min_loss_cny": float(c.get("min_loss_cny") or reentry_watch.DEFAULT_MIN_LOSS_CNY),
+        "max_quote_age_min": max(0, int(c.get("max_quote_age_min") or 15)),
+        "auto_create": bool(c.get("auto_create", True)),
+    }
+
+
+def _reentry_chip(code: str, price: float = 0.0,
+                  as_of: str = "") -> dict:
+    """取一只票的筹码分布诊断（接回位的唯一来源）。
+
+    `as_of` = 以哪天为视角算筹码。**清仓监控必须传清仓日期** ——
+    理由（2026-12-27 实测钉死）：接回位是「清仓那一刻该在哪接回」，
+    用**清仓当天的**筹码算才准：
+
+    - 00100 清仓日 11-18 → 成本中枢 116.00~178.60，接回位 116.00；
+    - 11-26 最低点时中枢 100.20~179.20 —— 系统**当时就能算出来**；
+    - 但用今天（12-24，现价 258.8）算 → 支撑区 160.20，要跌 61.5%。
+
+    一只票从 116 涨到 258 之后，「等它跌回 116 附近」才接回才有意义；
+    拿今天的支撑区当接回位，等于让它跌 61.5% —— 那是另一个世界的事。
+
+    **拿不到就返回空 dict** —— 调用方据此不建监控，绝不拿猜的价位硬判。
+    """
+    try:
+        import chip_distribution as CD
+        bars = _daily_bars_for_chip(code, end=as_of or "")
+        if not bars:
+            return {}
+        return CD.compute_chip_distribution(bars, code=code, price=price or None)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] {code} 筹码诊断失败: {exc}", flush=True)
+        return {}
+
+
+def _daily_bars_for_chip(code: str, days: int = 250, end: str = "") -> list[dict]:
+    """取日 K（带换手率），筹码分布需要 turnover 才有意义。
+
+    `end` = 截止日期（清仓监控要传清仓日，算「当时」的筹码结构）。
+    """
+    try:
+        end = end or datetime.now().strftime("%Y-%m-%d")
+        start = (datetime.strptime(end, "%Y-%m-%d")
+                 - timedelta(days=days * 2)).strftime("%Y-%m-%d")
+        rows = market_data.fetch_kline(code, start, end)
+        out = []
+        for r in rows or []:
+            try:
+                out.append({
+                    "date": str(r.get("date") or r.get("trade_date") or "")[:10],
+                    "high": float(r.get("high")), "low": float(r.get("low")),
+                    "close": float(r.get("close")),
+                    "turnover": (float(r["turnover_rate"]) / 100.0
+                                 if r.get("turnover_rate") not in (None, "") else None),
+                })
+            except (TypeError, ValueError, KeyError):
+                continue
+        return out
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] {code} 日K失败: {exc}", flush=True)
+        return []
+
+
+# 🔴 `_cleared_losers` 已删除（2026-12-27）。它按 `_derive_holdings` 的
+#     「net_shares == 0」判定 —— 会漏掉 11-18 那种「卖到只剩 20 股」的真清仓，
+#     而且亏损口径（全局累计）与 clear_events（本轮）互相打架。
+#     现在统一走 _reentry_cleared_codes（按清仓事件判定）。
+
+
+def _reentry_cleared_codes(min_loss_cny: float) -> list[dict]:
+    """扫出「已清仓 + 亏大钱」的票 —— 口径按**清仓事件**而不是「净持仓归零」。
+
+    🔴 为什么不看净持仓（2026-12-27 实测踩到）：
+    00100 在 11-18 卖到只剩 20 股（峰值 3780 的 0.5%），**净持仓 ≠ 0**，
+    按「归零」判定会漏掉**恰恰是用户最在意的那次** —— 用户复盘时说
+    「我十一月份割在 116.75」，而系统取到的是 12-04 那次。
+
+    ⇒ 口径全部交给 reentry_watch.clear_events（纯逻辑、可离线单测）：
+      · **归零**：卖出后净持仓 = 0 → 清仓（12-04 / 12-11 那两次）；
+      · **打穿**：卖出把净持仓打到本轮峰值 5% 以下 → 清仓（11-18 那次）；
+      · **同日买回作废**：当天又买回来 = 日内做 T，不是止损清空（11-10 那次）。
+
+    亏损门槛按**亏得最狠那次清仓**的本轮已实现盈亏算 ——
+    「我哪一次割得最疼」才是这个监控要回答的问题。
+    """
+    out = []
+    rate = _hkd_cny_rate()
+    try:
+        all_trades = _query_trades()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] 流水查询失败: {exc}", flush=True)
+        return out
+    groups: dict[str, list] = {}
+    for t in all_trades or []:
+        groups.setdefault(t.get("code"), []).append(t)
+    names = _stock_names(list(groups))
+    for code, ts in groups.items():
+        try:
+            ev = reentry_watch.worst_clear_event(ts)
+        except ValueError as exc:
+            # 账目不合法（卖出超过当时持股）→ 跳过这一只。
+            # 🔴 不能让一只脏票把整轮扫描带崩（那样所有票都建不上监控）。
+            print(f"[reentry] {code} 流水不合法，跳过: {exc}", flush=True)
+            continue
+        if not ev:
+            continue          # 从没清仓过 → 不是「清仓票」
+        net, peak = reentry_watch.position_after(ts)
+        if not reentry_watch.is_cleared(net, peak):
+            continue          # 后来又买回来了 → 现在有持仓，走做T引擎
+        pnl = float(ev.get("realized") or 0.0)
+        is_hk = _is_hk_code(code)
+        cny = pnl * (rate if is_hk and rate else 1.0)
+        ok, _why = reentry_watch.qualifies_for_reentry(cny, min_loss_cny)
+        if not ok:
+            continue
+        out.append({"code": code, "name": names.get(code, code),
+                    "loss_cny": round(cny, 2), "loss_raw": pnl,
+                    "clear_date": str(ev.get("date") or "")[:10],
+                    "clear_price": float(ev.get("price") or 0.0),
+                    "net_after": net, "peak": peak})
+    out.sort(key=lambda x: x["loss_cny"])
+    return out
+
+
+def _is_hk_code(code: str) -> bool:
+    """港股判定 —— **直接用系统的 `_market_of`**，不自己发明一套。
+
+    踩过的坑（2026-12-27）：本函数原来写的是「5 位数字且首位不是 0/3」，
+    于是 **00100（MiniMax）被判成 A 股** —— 它的港币亏损 -119974 HKD
+    被当成 -12 万人民币去比 5 万门槛，差着 0.85 的汇率，结论直接错。
+    口径统一走 `_market_of`：5 位 = 港股，6 位 = A 股。
+    """
+    return _market_of(str(code or "").strip()) == "hk"
+
+
+# 🔴 `_reentry_clear_price` 已删除（2026-12-27）：清仓事件的均价与日期
+#     现在由 reentry_watch.worst_clear_event() 直接给出（同一个口径、同一次回放），
+#     不再单独开一条查询路径。
+
+
+def _reentry_on_clear(code: str) -> dict | None:
+    """卖出后判断这只票是否**清仓 + 亏大钱**，是就立刻立一条接回监控。
+
+    返回 {"created": bool, "watch_id", "target", "why"} 或 None（没触发条件）。
+    接回位按**清仓当天**的筹码分布算（见 _reentry_chip 的实测依据）。
+    """
+    conf = _reentry_watch_conf()
+    if not conf.get("enabled") or not conf.get("auto_create"):
+        return None
+    if _IS_REPLICA:
+        return None
+    code = reentry_watch.normalize_code(code)
+    try:
+        trades = _query_trades(code)
+        if not trades:
+            return None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] {code} 流水查询失败: {exc}", flush=True)
+        return None
+    # 刚卖出清仓 → 取**最近一次**清仓事件（就是刚才这次）
+    ev = reentry_watch.latest_clear_event(trades)
+    if not ev:
+        return None
+    # 🔴 必须是**最后一笔**交易对应的那次清仓 —— 否则用户只是小卖一笔，
+    # 却拿历史上某次清仓的价去接回位（口径会错到别的日期）。
+    last_date = str(trades[-1].get("trade_date") or "")[:10] if trades else ""
+    if str(ev.get("date") or "") != last_date:
+        return None
+    net, peak = reentry_watch.position_after(trades)
+    if not reentry_watch.is_cleared(net, peak):
+        return None          # 还没清仓（还有持仓）→ 不该立接回监控
+    pnl = float(ev.get("realized") or 0.0)
+    rate = _hkd_cny_rate()
+    cny = pnl * (rate if _is_hk_code(code) and rate else 1.0)
+    ok, why = reentry_watch.qualifies_for_reentry(cny, conf["min_loss_cny"])
+    if not ok:
+        return None
+    clear_px = float(ev.get("price") or 0.0)
+    clear_date = str(ev.get("date") or "")
+    chip = _reentry_chip(code, price=0.0, as_of=clear_date)
+    target, lo, hi, src, chip_why = reentry_watch.derive_target(chip)
+    if target <= 0:
+        print(f"[reentry] {code} 算不出接回位，不建监控: {chip_why}", flush=True)
+        return {"created": False, "why": chip_why}
+    with get_conn() as conn:
+        if code in reentry_watch.active_codes(conn):
+            return {"created": False, "why": "该票已有接回监控"}
+        res = reentry_watch.add_watch(
+            conn, code=code, target=target, target_low=lo, target_high=hi,
+            target_src=src, loss_cny=round(cny, 2), clear_price=clear_px,
+            clear_date=clear_date, name=_stock_names([code]).get(code, code),
+            note="止损清仓后自动立的接回监控（清仓亏损 %.0f 元，接回位按清仓当天筹码算）"
+                 % (-cny), source="auto",
+            expires_at=reentry_watch.default_expires_at(days=conf["expire_days"]))
+    if not res.get("ok"):
+        return {"created": False, "why": res.get("error")}
+    print(f"[reentry] {code} 清仓接回监控已建: 接回位 {target}（{src}）", flush=True)
+    return {"created": True, "watch_id": res.get("id"), "target": target,
+            "target_low": lo, "target_high": hi, "src": src, "why": chip_why}
+
+
+def _reentry_auto_create(conf: dict) -> dict:
+    """扫清仓亏钱票 → 算接回位 → 建监控。返回统计。
+
+    幂等：已有 active 监控的票跳过（同票唯一索引也兜底）。
+    """
+    stats = {"scanned": 0, "created": 0, "skipped": 0, "items": []}
+    if _IS_REPLICA:
+        return stats
+    try:
+        losers = _reentry_cleared_codes(conf["min_loss_cny"])
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] 扫清仓票失败: {exc}", flush=True)
+        return stats
+    stats["scanned"] = len(losers)
+    if not losers:
+        return stats
+    with get_conn() as conn:
+        active = reentry_watch.active_codes(conn)
+        actives = reentry_watch.list_watches(conn, status="active", limit=200)
+    if len(actives) >= conf["max_active"]:
+        stats["skipped"] = len(losers)
+        return stats
+    for item in losers:
+        code = reentry_watch.normalize_code(item["code"])
+        if code in active:
+            stats["skipped"] += 1
+            continue
+        if len(actives) + stats["created"] >= conf["max_active"]:
+            stats["skipped"] += 1
+            continue
+        clear_px = float(item.get("clear_price") or 0.0)
+        clear_date = str(item.get("clear_date") or "")
+        # 接回位用**清仓当天**的筹码算（见 _reentry_chip 的实测依据）——
+        # 「清仓那一刻该在哪接回」才是这个监控要回答的问题。
+        chip = _reentry_chip(code, price=0.0, as_of=clear_date)
+        target, lo, hi, src, why = reentry_watch.derive_target(chip)
+        if target <= 0:
+            stats["skipped"] += 1
+            stats["items"].append({"code": code, "ok": False, "why": why})
+            continue
+        price = 0.0
+        try:
+            q = (fetch_quotes([code]) or {}).get(code) or {}
+            price = float(q.get("price") or 0)
+        except Exception:  # noqa: BLE001
+            price = 0.0
+        with get_conn() as conn:
+            res = reentry_watch.add_watch(
+                conn, code=code, target=target, target_low=lo, target_high=hi,
+                target_src=src, loss_cny=item["loss_cny"], clear_price=clear_px,
+                clear_date=clear_date, name=item["name"],
+                note="止损清仓后自动立的接回监控（清仓亏损 %.0f 元，接回位按清仓当天筹码算）"
+                     % (-item["loss_cny"]),
+                source="auto",
+                expires_at=reentry_watch.default_expires_at(days=conf["expire_days"]))
+        if res.get("ok"):
+            stats["created"] += 1
+            stats["items"].append({"code": code, "ok": True, "id": res.get("id"),
+                                   "target": target, "src": src, "why": why})
+        else:
+            stats["skipped"] += 1
+            stats["items"].append({"code": code, "ok": False, "why": res.get("error")})
+    return stats
+
+
+def _reentry_notify(row: dict, price: float, change_pct=None, now=None,
+                    stab_why: str = "") -> dict:
+    """命中 → 推一条微信提醒（event=price_watch，复用同一条通道）。"""
+    now = now or datetime.now()
+    code = reentry_watch.normalize_code(row.get("code"))
+    title = "🔔 跌到位可接回：%s（%s）" % (row.get("name") or code, code)
+    msg = reentry_watch.build_message(row, price=price, change_pct=change_pct,
+                                      now=now, stab_why=stab_why)
+    try:
+        return notifier.notify(title, msg, event="price_watch")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] 推送失败: {exc}", flush=True)
+        return {"sent": False, "error": str(exc)}
+
+
+def _reentry_stabilizing(code: str) -> tuple[bool, str]:
+    """分时止跌确认（复用做T引擎口径，不发明第二套）。
+
+    下行方向必须先确认止跌才接回 —— 否则会在下跌途中一路接回、越接越低。
+    """
+    try:
+        import t_trading as TT
+        intraday = market_data.fetch_intraday(code, "m5", 320)
+        bars = (intraday or {}).get("bars") or []
+        return TT.stabilizing(bars, n=6)
+    except Exception as exc:  # noqa: BLE001
+        return False, "止跌判定失败：%s" % exc
+
+
+def _reentry_watch_round(conf: dict | None = None) -> dict:
+    """跑一轮接回监控：取活跃监控 → 拉行情 → 到价+止跌 → 推微信。"""
+    conf = conf or _reentry_watch_conf()
+    now = datetime.now()
+    if _IS_REPLICA:
+        return {"checked": 0, "triggered": [], "expired": 0,
+                "skipped": "replica 只读实例不判价"}
+    out = {"checked": 0, "triggered": [], "expired": 0}
+    with get_conn() as conn:
+        out["expired"] = reentry_watch.expire_due(conn, now=now)
+        rows = reentry_watch.due_watches(conn, now=now)
+    if not rows:
+        return out
+    out["checked"] = len(rows)
+    try:
+        codes = [reentry_watch.normalize_code(r.get("code")) for r in rows
+                 if r.get("code")]
+        quotes = fetch_quotes(codes)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] 行情拉取失败: {exc}", flush=True)
+        quotes = {}
+    skipped_st = 0
+    waiting = 0
+    stale = 0
+    for row in rows:
+        code = reentry_watch.normalize_code(row.get("code"))
+        q = (quotes or {}).get(code) or {}
+        fresh, _why = price_watch.quote_is_fresh(
+            q, now=now, max_age_minutes=conf["max_quote_age_min"])
+        if not fresh:
+            stale += 1
+            continue
+        # 🔴 ST/退市风险票**不推接回提醒** —— 用户 2026-12-27 给的例外：
+        #    「除非它变 ST 要退市」。这种票没有「跌到位就能接回」的前提，
+        #    推提醒等于劝他在退市风险股上抄底。
+        nm = str(q.get("name") or row.get("name") or "")
+        if reentry_watch.is_risk_warning(nm):
+            skipped_st += 1
+            continue
+        try:
+            price = float(q.get("price") or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        if price <= 0:
+            continue
+        # 先过便宜的价位闸 —— 没到接回位的，不去拉分时（省网络调用）
+        reached, _rwhy = reentry_watch.price_reached(row, price)
+        if not reached:
+            waiting += 1
+            with get_conn() as conn:
+                reentry_watch.touch_check(conn, row.get("id"), price, now=now)
+            continue
+        stab_ok, stab_why = _reentry_stabilizing(code)
+        hit, detail = reentry_watch.eval_reentry(row, price, stab_ok, stab_why)
+        if not hit:
+            with get_conn() as conn:
+                reentry_watch.touch_check(conn, row.get("id"), price, now=now)
+            continue
+        with get_conn() as conn:
+            changed = reentry_watch.mark_triggered(conn, row.get("id"), price, now=now)
+        if not changed:
+            continue
+        _reentry_notify(row, price, q.get("change_pct"), now=now, stab_why=stab_why)
+        out["triggered"].append({"id": row.get("id"), "code": code, "price": price,
+                                  "detail": detail})
+    # 心跳：让「系统在盯着」这件事**可见**。
+    # 2026-12-27 用户问「为什么没提醒我」—— 静默的守护线程没法自证，
+    # 一行心跳就能在日志里看到「N 条在盯、几条还没到、命中几条」。
+    print("[reentry] 轮询 %d 条：已判 %d（未到接回位 %d），行情旧跳过 %d，"
+          "ST跳过 %d，命中 %d"
+          % (out["checked"], waiting + len(out["triggered"]), waiting, stale,
+             skipped_st, len(out["triggered"])), flush=True)
+    return out
+
+
+def _reentry_watch_loop():
+    """清仓接回监控守护线程：每轮先补建监控，再判价。
+
+    只提醒、绝不下单。
+    """
+    while True:
+        try:
+            conf = _reentry_watch_conf()
+            if conf.get("enabled"):
+                if conf.get("auto_create"):
+                    st = _reentry_auto_create(conf)
+                    if st.get("created"):
+                        print("[reentry] 新建监控 %d 条: %s"
+                              % (st["created"],
+                                 ", ".join("%s@%s" % (i.get("code"), i.get("target"))
+                                           for i in st.get("items", [])
+                                           if i.get("ok"))), flush=True)
+                res = _reentry_watch_round(conf)
+                if res.get("triggered"):
+                    print("[reentry] 命中 %d 条: %s"
+                          % (len(res["triggered"]),
+                             ", ".join("%s@%s" % (t["code"], t["price"])
+                                       for t in res["triggered"])), flush=True)
+            time.sleep(max(60, int(conf.get("interval_minutes") or 10) * 60))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[reentry] loop error: {exc}", flush=True)
+            time.sleep(60)
+
+
+@app.get("/api/reentry-watch")
+def list_reentry_watches(status: str = "", limit: int = 50, with_quotes: bool = True):
+    """列清仓接回监控。status 空 = 全部（active/triggered/expired/cancelled）。"""
+    with get_conn() as conn:
+        rows = reentry_watch.list_watches(conn, status=status, limit=limit)
+    quotes = {}
+    if with_quotes and rows:
+        try:
+            codes = [reentry_watch.normalize_code(r.get("code")) for r in rows
+                     if r.get("code")]
+            quotes = fetch_quotes(codes)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[reentry] 列表行情失败: {exc}", flush=True)
+    items = []
+    for r in rows:
+        item = dict(r)
+        q = (quotes or {}).get(reentry_watch.normalize_code(r.get("code"))) or {}
+        item["price"] = q.get("price")
+        item["change_pct"] = q.get("change_pct")
+        item["describe"] = reentry_watch.describe_watch(r, price=q.get("price"))
+        items.append(item)
+    return {"count": len(items), "items": items}
+
+
+@app.delete("/api/reentry-watch/{watch_id}")
+def cancel_reentry_watch(watch_id: int):
+    """取消一条接回监控。"""
+    with get_conn() as conn:
+        res = reentry_watch.cancel_watch(conn, watch_id)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "取消失败")
+    return {"ok": True, "id": watch_id}
+
+
+@app.post("/api/reentry-watch/check")
+def check_reentry_watches_now():
+    """立刻跑一轮接回监控（不等守护线程；也供排查用）。"""
+    return _reentry_watch_round()
+
+
+@app.post("/api/reentry-watch/scan")
+def scan_reentry_watches_now():
+    """立刻扫一遍清仓亏钱票并补建监控（不等守护线程；也供排查用）。"""
+    return _reentry_auto_create(_reentry_watch_conf())
 
 
 
@@ -16523,6 +17000,8 @@ _start_daemon(_trade_distill_loop, "sa_trade_distill")
 
 # 价格监控后台线程（每 interval_minutes 扫一轮价格监控，命中即推微信；只提醒不下单）
 _start_daemon(_price_watch_loop, "sa_price_watch")
+# 清仓接回监控（2026-12-27 用户裁决「止损清空后跌到位要提醒我接回去」）
+_start_daemon(_reentry_watch_loop, "sa_reentry_watch")
 
 # 每日总资产「盘中最高/最低」落库守护线程（收盘后补算最近 5 个交易日，
 # 防腾讯 5 日窗口滚过后那天的极值永久丢失）

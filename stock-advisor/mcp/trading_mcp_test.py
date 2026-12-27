@@ -138,9 +138,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           # 2026-12-23：币圈（gate.io 股票永续）异动 + 币股比价
           "crypto_movers", "crypto_links",
           # 2026-12-24：价格监控（定时任务）—— 机器人把「等 XX 元再买」挂成监控
-          "price_watch_add", "price_watch_list", "price_watch_cancel"}
+          "price_watch_add", "price_watch_list", "price_watch_cancel",
+          # 2026-12-27：清仓接回监控（止损清空后跌到位提醒接回）
+          "reentry_watch_list", "reentry_watch_cancel"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 36 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 38 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -211,7 +213,10 @@ WRITE_BY_FN = {"watchlist_add": {"post"}, "trade_add": {"post"},
                # 2026-12-24 用户裁决：机器人回答「能不能买」时把价格条件挂成定时任务
                # （只写 sa_price_watch，不产生任何成交）
                "price_watch_add": {"post"},
-               "price_watch_cancel": {"delete"}}
+               "price_watch_cancel": {"delete"},
+               # 2026-12-27 用户裁决「止损清空后跌到位要提醒我接回去」：
+               # 机器人可查接回监控、可取消（只改 sa_reentry_watch 的 status，不碰成交）
+               "reentry_watch_cancel": {"delete"}}
 NAME2VERB = {"_post": "post", "_patch": "patch", "_delete": "delete"}
 fn_of = {}
 for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
