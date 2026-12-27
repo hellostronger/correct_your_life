@@ -140,9 +140,11 @@ expect = {"position_size", "stock_positions", "stock_watchlist", "watchlist_add"
           # 2026-12-24：价格监控（定时任务）—— 机器人把「等 XX 元再买」挂成监控
           "price_watch_add", "price_watch_list", "price_watch_cancel",
           # 2026-12-27：清仓接回监控（止损清空后跌到位提醒接回）
-          "reentry_watch_list", "reentry_watch_cancel"}
+          "reentry_watch_list", "reentry_watch_cancel",
+          # 2026-12-28：超跌三维度 + 数据新鲜度巡检（微信里问「跌到位没」「数据停了吗」）
+          "oversold_check", "data_freshness"}
 ck(set(_FakeFastMCP.registered) == expect,
-   f"注册集恰好 38 个工具，实际 {sorted(_FakeFastMCP.registered)}")
+   f"注册集恰好 40 个工具，实际 {sorted(_FakeFastMCP.registered)}")
 ck(TM.SA_BASE == "http://127.0.0.1:8686", "数据只经本机 8686")
 
 # ---------------- 2. watchlist_add 成功路径 ----------------
@@ -771,5 +773,39 @@ out = json.loads(TM.price_watch_list("active"))
 ck("error" in out, "查监控接口不可达时如实报错，不编造")
 
 _FakeRequests.queue = []
+# ---------------- N. 超跌 / 新鲜度工具（2026-12-28） ----------------
+print("N. 超跌与新鲜度工具")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"code": "600839", "ok": True, "score": 75})
+out = TM.oversold_check("600839")
+ck(len(_FakeRequests.calls) == 1, "oversold_check 只发一次请求")
+c = _FakeRequests.calls[0]
+ck(c["kind"] == "get" and c["url"].endswith("/api/oversold?code=600839"),
+   "oversold_check 打 /api/oversold?code=")
+ck(c["proxies"] == {"http": None, "https": None}, "本地直连不走系统代理")
+data = json.loads(out)
+ck(data.get("ok") is True and data.get("score") == 75, "超跌判定原样返回")
+
+_FakeRequests.calls.clear()
+out = json.loads(TM.oversold_check("   "))
+ck("error" in out and len(_FakeRequests.calls) == 0, "空 code 直接拒绝，不发请求")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = ConnectionError("refused")
+out = json.loads(TM.oversold_check("600839"))
+ck("超跌判定失败" in out.get("error", ""), "8686 不可达要如实说，不编造")
+
+TM._CACHE.clear()
+_FakeRequests.calls.clear()
+_FakeRequests.next_resp = _FakeResp(payload={"stale_total": 0, "markets": []})
+out = TM.data_freshness()
+ck(len(_FakeRequests.calls) == 1, "data_freshness 只发一次请求")
+ck(_FakeRequests.calls[0]["url"].endswith("/api/data-freshness"),
+   "data_freshness 打 /api/data-freshness")
+ck(json.loads(out).get("stale_total") == 0, "新鲜度结果原样返回")
+
 print()
 print(f"trading_mcp_test: {N}/{N} 全过")

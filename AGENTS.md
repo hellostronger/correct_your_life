@@ -2408,7 +2408,7 @@ toolTimeout 60 → 全量重建会让「改配置」「需求池」两个能力�
    回收时是 zombie，PID 仍存在，`kill -0` 仍返回成功 → 第一版看门狗（轮询
    `kill -0`）**完全不生效**（实测杀掉 app 后容器一直不重启、一直 unhealthy）。
    正解是用 `wait $PID`：它会真正回收子进程，并在该子进程退出时返回。
-   dash 不支持 `wait -n`（本文件 §0 已有），所以只能 `wait` 具体 PID。
+   dash 不支持 `wait -n`（本文件 `0 已有），所以只能 `wait` 具体 PID。
 ② `docker exec` 里按 `/proc/*/cmdline` 粗筛 PID 会误伤：CMD 的
    `sh -c '...uvicorn...'` 包装进程也会命中（第一次误选到 PID 1）。要按
    argv[0] 是 python 且整行含 uvicorn 来筛。
@@ -3341,7 +3341,7 @@ JS `node --check` + py_compile 全过；重启 8686 后 GET `/api/watch-anchor` 
 首页实时含 🧭 入口与 `allow_negative` 新代码。
 
 **边界 / 未做**：① 锚定对标数据**仍在侧车，没落库**——用户本轮只裁决「所有快照落库」，
-改 schema 按 §0 必须先问，未擅自建表；② ARR/盈利是手工录入（AI 公司无公开接口），
+改 schema 按 `0 必须先问，未擅自建表；② ARR/盈利是手工录入（AI 公司无公开接口），
 预填值来自公开报道，不会自动更新；③ 市值与汇率走实时行情，同一份绑定每次
 刷新的应涨跌百分比会小幅漂移（本次 02513 +7.63% → +7.52% 即 usANT 价格变动，不是数据错）。
 
@@ -4310,7 +4310,7 @@ JS 两 script 块 OK；真机重启 8686 后 `/api/holdings`：
 
 **裁决**：不建表、不改 `sa_trades` 写入路径、不动交易/风控口径。快照是低频数据，走侧车
 `data/trade_snapshots.json`（模块级锁 + tmp 原子 replace，同日 upsert 幂等）—— 改 schema
-按 §0 要先问用户，这里绕开；模块不 import app（数据全经参数注入），纯计算可离线测。
+按 `0 要先问用户，这里绕开；模块不 import app（数据全经参数注入），纯计算可离线测。
 
 | 组件 | 要点 |
 |---|---|
@@ -4627,7 +4627,7 @@ reconcile_account / rounds / 胜率统计全部按 `status <> 'skipped'` 过滤*
 
 `id=1045` 的 `trade_date=2026-11-08`（周日），11-09 起数 5 个交易日 ≈ **11-13（周五）**
 就会被到期复核卖掉 —— 也就是说回撤只争取到 4 个交易日。两条互斥的修法都属
-「改交易规则」，**按 §0 没动**：
+「改交易规则」，**按 `0 没动**：
 
 1. **零代码**：把 `02513` 写进 `paper.t_exempt_codes`（配置页有该字段、`adv`，
    语义就是「底仓不动、不做到期强平」）—— 但这等于让它永不结算；
@@ -4757,7 +4757,7 @@ spike 搜证联网源实测可用。
 | `initial_cash` | 收益率分母不同步 → 入金当天算成「暴赚」；`reconcile_account` 用 initial_cash+流水对账 → 永久 drift |
 | `total_value` | `run_decisions` 买入预算按它 × target_value_pct → 不同步加进来的钱下一轮才可用（快照日更） |
 
-审计走侧车 `data/paper_deposits.jsonl`（低频，不值得建表 —— 改 schema 按 §0 要先问）；
+审计走侧车 `data/paper_deposits.jsonl`（低频，不值得建表 —— 改 schema 按 `0 要先问）；
 前端走统一 `formDlg()`（原生 prompt 收口规则）。校验：>0、单次上限 1 亿。
 离线 `paper_deposit_test.py` **18/18**；线上 Pydantic 拒绝路径实测（负数/超额）。
 测试踩坑：FakeCur 的 fetchone 必须按 SELECT 次数**依次消费**行 —— UPDATE 后
@@ -4788,7 +4788,7 @@ deep_dd:True, streak:41}`。
 不自动下单）以后默认应开，把「默认关」留给「自动执行」类**。
 
 遗留决定（问了用户没答，下次别擅自改）：代码默认 `T_DEFAULTS[
-"trend_reduce"]["enabled"]` 是否 True —— 属风控阈值默认值，按 §0 要先问。
+"trend_reduce"]["enabled"]` 是否 True —— 属风控阈值默认值，按 `0 要先问。
 
 ### 📊 t_bias 方向判定回测：VWAP 必要条件确认有害，已放宽（2026-11-08 用户质疑后回测验证）
 
@@ -5223,7 +5223,7 @@ RSIAgent（Apache-2.0，506 star，2026-09）的三段式映射进来之前，�
 | 输出被 max_tokens 截断还反复重试同一 prompt | 失败重试 / 多候选择优 / 独立验收（Verifier）|
 
 所以「要花钱」只能作为**告知**，不能作为**不做的理由**——开关默认关的理由只能是
-「改的是交易口径」（§0 的授权边界），不能是「要花钱」。
+「改的是交易口径」（`0 的授权边界），不能是「要花钱」。
 
 ### 📰 公众号进决策：召回漏了 + 加 LLM 相关性过滤（2026-10-12）
 
@@ -5578,7 +5578,7 @@ fast 4.3s，JSON 都能解析。
 ⚠️ **刷新只写 `elapsed_ms`，绝不把「已判数」累进 `planned`** ——
 `planned/acted/holds/skipped` 是**整轮跑完后的最终值**，拿中途计数去覆盖会让
 页面自相矛盾（「计划 12 / 成交 0」，其实只是判了 12 只还没到成交阶段）。
-要显示精确的「已判 X/43」得加一列 `note`，**那是改 schema，按 §0 必须先问用户**。
+要显示精确的「已判 X/43」得加一列 `note`，**那是改 schema，按 `0 必须先问用户**。
 
 验证：`test_cycle_progress.py` 11 项（离线，全 Fake cursor 不碰库）——
 钉死「第一次 `_tick()` 在 `run_decisions` 之前」「分母扣掉本 slot 已决策的那只」
@@ -5662,7 +5662,7 @@ fast 4.3s，JSON 都能解析。
 | `openai/gpt-oss-20b` | 27.9s | **44%** | 3/7 | ✅ buy/5 | ❌ **推理有硬伤**：「距20日回撤仅1.1%，处于高位但未触底」与「近20日-1.2%」自相矛盾 |
 
 ⚠️ **换模型 = 换结论**：同一只五粮液，三个模型给出 Hold / Overweight 两种裁决。
-分档不是「纯提速」，它会改变交易决策 —— 按 §0 属「必须先问」。
+分档不是「纯提速」，它会改变交易决策 —— 按 `0 属「必须先问」。
 
 #### ✅ 最终只改了 **fast 档**（用户选方案 3）
 
@@ -8719,7 +8719,7 @@ SELECT 补 `created_at` 并在 entry/exit 输出 `decided_at`；`static/index.ht
    我拿按钮标签配 `</span>` 去断言徽标
 5. `skipped` 只在早退分支返回，正常路径没有 → 把可选键当必选
 
-> 与 §2「区分 200 和有数据」同源：**断言本身也要独立推导**，
+> 与 `2「区分 200 和有数据」同源：**断言本身也要独立推导**，
 > 不能拿被测代码的字面值当预期（第 3、4 条就是照抄了实现）。
 
 ### 从 index.html 抽 JS 做离线测试的两个正则坑
@@ -10009,7 +10009,7 @@ MA20 0.6205 < MA60 0.6223。规则按定义该报，但这不是「暴跌」，�
 | 抓正文 | `wechat_mp.fetch_article_content(url, timeout=20, attempts=3)` —— iPhone 微信 UA，取 `#js_content`；懒加载图 `data-src/data-original` |
 | 回补 | `wechat_mp.recrawl_empty_articles(deps, articles)` —— `ThreadPoolExecutor(workers≤8)` + 退避重试；**只写库里两列都为空的行**（`COALESCE(...)=''` 双条件），一次 `UNNEST` 批量 UPDATE |
 | MD | `export_markdown` —— 单篇 `.md`，多篇 `.zip`（多一篇 `00_导出说明.md` 列跳过原因）|
-| PDF | `export_print_html` —— 可打印 A4 HTML，前端 `window.print()` 手动「另存为 PDF」。**不引第三方 PDF 库**（AGENTS §0 加依赖要先问）|
+| PDF | `export_print_html` —— 可打印 A4 HTML，前端 `window.print()` 手动「另存为 PDF」。**不引第三方 PDF 库**（AGENTS `0 加依赖要先问）|
 | 端点 | `POST /api/mp/export/md`（JSON `{ids:[...]}`，≤200）、`GET /api/mp/export/print?ids=1,2` |
 | 配置 | `mp.export.{recrawl,retries,workers}` → `true / 3 / 4`（后两个 adv） |
 | 前端 | 公众号卡片全选框 + 每行勾选 + 「导出 MD / 导出 PDF」按钮；`TAB_LOADERS` 之外无新注册（在 mp tab 内）|
@@ -11197,7 +11197,7 @@ dissuade=劝住（按现在的信息，不建议这么做）/ unknown=无法评�
 
 - **日K 取 240 根不是 60 根**（`app.py` 端点里写明）：`fresh_days` 按 **bar 序号**算，
   只取 60 根会把几周前的旧趋势信号误判成「新鲜」，**而且不会报错**（`test_trend_reduce_e2e`
-  那段踩过的坑，见上文§趋势减仓）。必须带 high/low ⇒ 只能用
+  那段踩过的坑，见上文`趋势减仓）。必须带 high/low ⇒ 只能用
   `paper_trading.fetch_kline_ohlcv(_em_kline_fields, _tx_symbol(code), 240)`。
 - **三个资金口径故意留 `None`**：可用现金 / 组合总值 / 该股持仓市值在 `app.py` 里
   **没有真实来源**。端点文档字符串写明「绝不编一个数字」，一律如实记进 `gaps`。
@@ -11601,7 +11601,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 
 **性质判定**：`t_trading.advisory` 是**只读 + 通知**链路（取 240 根日 K + 分时 + 趋势/
 异常拉升/做 T 判定，`persist_advisory` 写判断日志，**绝不下单、不改任何交易口径**）
-⇒ 节奏调整不越过 §0 的「改交易/钱的逻辑」红线，直接实施。
+⇒ 节奏调整不越过 `0 的「改交易/钱的逻辑」红线，直接实施。
 
 #### 5 处改动（`app.py`，唯一被改的生产文件）
 
@@ -11685,7 +11685,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 - 改完必须**重放账本**：份额 / 方向 / 时刻变了，卖出不能超过持股 → 非法就拒绝（与 `add_trade` 同一把尺子）；
 - 改完不能和该股另一笔撞成重复（同日 + 同向 + 同股数 + 同价）；
 - **股票代码不可改**：把一笔成交搬到另一只票等于两笔不同的成交语义；代码错了只能删了重记（截图原件仍在 `data/wx_media/`，可重新 adopt 挂存证）；
-- **不建表**：改 schema 按 AGENTS.md §0 要先问用户 → 留痕走侧车 `data/trade_amends.jsonl`（append-only，与 `paper_deposits.jsonl` 同款先例）。
+- **不建表**：改 schema 按 AGENTS.md `0 要先问用户 → 留痕走侧车 `data/trade_amends.jsonl`（append-only，与 `paper_deposits.jsonl` 同款先例）。
 
 | 位置 | 改动 |
 |---|---|
@@ -11902,7 +11902,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
   本轮**故意没改**（不是我的范围，且突然加内存上限可能把对方新代码打成 OOM 循环）→ 需要时再加回。
 - ⚠️ **1.0.30 把生产 `config.yaml`（含明文密钥）烤进了镜像层**（`COPY payload/ ... config.yaml`）。
   不在 git 里，但镜像层里有 → 轮换密钥时要连镜像一起清。
-- **未推 git**（AGENTS.md §0：推送/提交到远端必须先问）。
+- **未推 git**（AGENTS.md `0：推送/提交到远端必须先问）。
 - **网页端还没做可视化入口**（900KB 单文件 `static/index.html`，27 个 tab；本轮只接了微信 + HTTP）。
   需要的话再加一个「筹码分布」tab（分布曲线 + 密集区条形图）。
 
@@ -12022,3 +12022,98 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'D:/tmp/chklog8686.ps1'
 - **改了 `mcp/trading_mcp.py`**（新增 3 个工具：`chip_pattern_backtest`/`share_capital`/`valuation_anchor`，工具数 26→29）→ **必须重启容器**（MCP server 是 nanobot 拉的子进程）；
 - **没改 `data_service`**：本轮三个数据源都是直连东财 datacenter（与 `valuation_data.py` 同款做法），不需要动 101 的 data_service；
 - 新接口都在主应用 8686 上：`/api/share-capital`、`/api/valuation-anchor`、`/api/chip-pattern-backtest`、`/api/holder-research`，以及 `/api/chip-distribution` 的 `correction` 段。
+
+
+---
+
+### 📌 事件日历进系统 + 原页时刻取证（2026-12-28 01:30~02:15，用户「我们后面保留原链接把」）
+
+**新增**：表 `sa_event_calendar`（19 条种子，已在生产库）、接口 `/api/event-calendar`、
+模块 `event_calendar.py` + CLI `scripts/event_calendar.py` + 三个取证探针
+（`scripts/event_probe.py` / `event_snip.py` / `event_text.py`）。
+
+#### 🔴 本轮改正的三处「事件时刻」错误（上一版报告写错了）
+
+| 事件 | 错的 | 对的（一手证据） |
+|---|---|---|
+| M3.1 Flash 开源 | 「URL 内嵌 202610231004 ⇒ 10:04」 | 中证网正文 `<time>2026-10-23 10:50</time>`（那串数字秒位非法，推不出时刻） |
+| GLM-5.4 发布 | 11-23 **05:06** | IT之家 `<span id="pubtime_baidu">2026/11/23 12:49:30</span>` |
+| GLM-5.4 权重开源 | 12-23 深夜 **23:32** | **19:21:22**（HF `Initial commit`，282 个 safetensors 落地）；23:32 只是**末次**提交 |
+
+⇒ **三条通用铁律**：
+① **时刻只认页面自己给的字段**：`data-article-publish-time="<unix>"`（界面新闻）、
+   `<span id="pubtime_baidu">`（IT之家）、`<time>`（中证网）、`<date>`（科技日报）、
+   JSON-LD `datePublished`、HF/GitHub API。**不要从 URL 猜时刻** —— 中证网的 URL 里那串
+   `2026102310046690` 秒位非法，推出来的 10:04 是错的。
+② **HF 权重「首次落地」看 commits 的首个提交（Initial commit）**，不是 `lastModified`、不是末次提交。
+③ **PG 会话 TZ=UTC**：任何给人看的时刻输出都要显式转 `+08:00`，否则「北京 19:21:22」会被显示成
+   11:21:22 —— 这正是本轮修的那个 +8h bug 的**镜像版**（这次在展示层）。
+
+#### 🟨 「仓库先出现 = 利好」不是铁律，空占位仓库是反例
+
+H3-Image 的 HF 模型仓库 **11-03 14:34:36** 就建好了（比 GitHub 仓库 11-10 01:11 早 7 天），
+但那天 00100 **-7.87%（超额 -6.88）** —— 因为那个仓库当时是**空的**（权重 11-10 22:50 才落地）。
+⇒ 信号是「**仓库里出现了真东西**」，不是「仓库存在」。这条已作为对照样本写进事件日历。
+
+#### 🔴 并发会话重建容器 ⇒ 容器里的脚本会凭空消失（已加固）
+
+01:29 的一次重建就带走了 `news_time_test.py` 和 `scripts/repair_publish_time.py`
+（**三个修复文件本身没丢**，md5 与报告一致）。对策：
+- 工具脚本在**宿主留底** `/opt/sa-tools/`，cron **现场拷进容器**再跑 ⇒ 不依赖镜像里有没有它；
+- ⚠️ **必须拷进 `/opt/stock-advisor/scripts/`**：拷到 `/tmp` 会 `ModuleNotFoundError: module 'market_data'`
+  （脚本靠自身所在目录找 app 模块）—— 这个坑当场踩过一次；
+- `app.py` 是共享文件 ⇒ 新增 `scripts/reapply_event_calendar.py`：幂等地把接线补回去（已验证幂等）。
+
+#### ⚠️ `.gitignore` 第 30 行忽略整个 `stock-advisor/data/`
+
+⇒ 种子/配置类文件**不能只放 data/**（按 git 取文件构建镜像时会静默消失，表还在、数据没了）：
+必须再放一份仓库根的可跟踪副本（`event_calendar.seed.json`），模块按
+「data/ 覆盖 → 根目录副本兜底」取。
+---
+
+### 📌 微信机器人接上 101 的新功能（2026-12-28 02:00~02:20，用户「你上面 101 补充开发的功能微信机器人也能对接上」）
+
+**目标**：本轮在 101 上新开发的两块能力（① 超跌三维度 + 周期顶部否决 ② 数据新鲜度巡检）
+必须**在微信里也能用**，而不是只能在网页/接口上看。
+
+#### 三层落点（缺一层就变成「有接口但机器人不会用」）
+
+| 层 | 文件 | 作用 |
+|---|---|---|
+| 端点层 | `app.py` | `GET /api/oversold?code=` / `GET /api/data-freshness`（**判定口径只此一份**，微信与网页共用） |
+| agent 层 | `mcp/trading_mcp.py` | 两个**只读** MCP 工具 `oversold_check` / `data_freshness` ⇒ nanobot agent 自由问答能调（工具数 38→40） |
+| 指令层 | `wx_commands.py` | 确定性指令「超跌」「超跌 <代码>」「新鲜度」「数据」⇒ **不花 LLM 钱、秒回**；`wx_chat.py` 的 `AGENT_STYLE` 必须登记工具名 + 路由硬规则，否则 agent 不知道有这工具 |
+
+🔴 **改了 `mcp/trading_mcp.py` 必须重启容器**（MCP server 是 nanobot 拉的子进程，热更新不生效）。
+🔴 **超跌文案归位到 `oversold.py`（`format_oversold`）**，新鲜度文案留在 `data_freshness.py`
+⇒ 一个领域的文案跟一个领域的逻辑放一起，别寄居在别人的模块里。
+🔴 **超跌判定故意不缓存**（`_CACHE_TTL["oversold_check"]=0`）：判定要跟最新价一致；
+新鲜度巡检 TTL 30s（跑一次要打行情服务取交易日历）。
+
+#### 🔴 缺数据必须说「判不了」，不能显示成「不成立（0 分）」
+
+`oversold.format_oversold` 在 `dims` 为空时（库里没这只票 / 代码不存在）返回「判不了 + 原因」
+⇒ 缺数据 ≠ 中性分（同 AGENTS.md 老规矩）。
+
+#### 🟨 政策环境维度**只算「稳市/救市」类市场级信号**（2026-12-28 实测）
+
+用户问「五大交易所期货保证金降费算不算政策利好」—— **不算**：
+
+- **官方口径**（2026-12-25 六家期货所《关于有价证券作为保证金业务有关事项的通知》，12-29 起）：
+  标准仓单/国债充抵保证金**手续费制度性归零**、**国债折扣比率 80%→90%**（标准仓单维持 80%）
+  ⇒ 服务实体经济套保的**降本**，**不是股市政策**，对 A股/港股个股股价无直接影响；
+- 它**根本没进 `sa_news`**（全库搜 手续费/标准仓单/折扣比率/五大交易所/有价证券/充抵保证金
+  ⇒ 只有 11-24 大商所征求意见稿那条）⇒ 系统政策环境数不到它
+  （近 5 日 60 条命中里：降费 0 / 手续费 0 / 期货 0 / 交易所 0）；
+- 🔴 **即使进了库也不该计入**：「政策环境」是给**超跌票**用的市场级环境量（稳市/救市/平准基金…），
+  期货交易所降费是另一个市场、另一类主体 ⇒ 混进来会稀释这个维度的区分度。
+
+#### 📁 本轮新增/改动的文件
+
+- `data_freshness.py`（新，顶层）—— 交易日历 + 巡检 + 文案（CLI / 端点 / 微信**共用一份口径**）
+- `oversold.py` —— 加 `format_oversold`（微信短文本）
+- `app.py` —— `/api/oversold`、`/api/data-freshness`
+- `mcp/trading_mcp.py` + `mcp/trading_mcp_test.py` —— 两个只读工具（38→40，expect 集合是**精确相等**断言，加工具必须同步改）
+- `wx_chat.py` / `wx_commands.py` —— 工具清单、路由硬规则、4 条新指令
+- `wx_commands_test.py`（新）—— 指令归一化 + 分发 + 文案口径（27 项）
+- `scripts/data_freshness_check.py`（重写为 CLI 壳）/ `scripts/sync_*.py`（改用 `data_freshness`）；`scripts/_calendar.py` 删除

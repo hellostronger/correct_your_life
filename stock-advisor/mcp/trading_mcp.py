@@ -44,6 +44,10 @@
                    用来回答「涨到 X 元会遇到多少卖盘」
   - crypto_movers   GET /api/crypto/quotes          gate.io 股票永续 24h 异动（币圈行情）
   - crypto_links    GET /api/crypto/links           币股比价（合约 vs 关联股票的当前差距）
+  - oversold_check  GET /api/oversold?code=          超跌三维度 + 周期顶部否决
+                   （回答「XX 算不算超跌/跌到位没有」必须用它）
+  - data_freshness  GET /api/data-freshness             数据新鲜度巡检（四张表落后几个交易日）
+
 数据只经本机 8686（主应用），再往上是 101 —— 符合「不要直连数据源」的硬规矩。
 
 ⚠ 时间预算：nanobot 的 toolTimeout=30s。组合多个端点的工具必须自己算预算
@@ -146,6 +150,9 @@ _CACHE_TTL = {
     "chip_distribution": 120,
     "crypto_quotes": 30,
     "crypto_links": 60,
+    # 超跌判定**故意不缓存**（TTL 0 ⇒ 每次现算，判定要跟最新价一致）
+    "oversold_check": 0,
+    "data_freshness": 30,
 }
 
 
@@ -296,6 +303,49 @@ def market_quotes(codes: str = "") -> str:
     return _cap(data)
 
 
+
+
+@mcp.tool()
+def oversold_check(code: str = "") -> str:
+    """超跌三维度判定 + 周期顶部否决（只读）。
+
+    code=A股6位(600839) 或 港股4-5位(00100)。回答「XX 算不算超跌」「是不是跌到位」
+    「是不是被错杀」这类问题时**先调这个工具拿真实判定**，不许凭印象答。
+
+    返回：三个维度（自身跌幅 / 同行相对 / 自身估值）各自成立与否 + 理由，
+    以及**周期顶部否决**（TTM 净利在自身历史 ≥85% 分位 ⇒ 低估值是分母撑的，
+    「比同行惨」与「估值便宜」都不再算错杀证据 ⇒ 超跌不成立）。
+
+    ⚠ 口径提醒：行业字段有 48% 为空 ⇒「同行相对」对多数票是「比宽基指数跌得多」，
+    不是同行业比较，转述时要带上这个限定。
+    """
+    code = (code or "").strip()
+    if not code:
+        return json.dumps({"error": "要给出代码，例如 600839（A股）或 00100（港股）"},
+                          ensure_ascii=False)
+    try:
+        data = _cached_get("oversold_check", code, f"/api/oversold?code={code}")
+    except Exception as exc:               # noqa: BLE001
+        return json.dumps({"error": "超跌判定失败：%s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    return _cap(data)
+
+
+@mcp.tool()
+def data_freshness() -> str:
+    """数据新鲜度巡检（只读）：A 股日K/估值 + 港股日K/估值 × 买过的票。
+
+    回答「数据停了吗」「行情更新了没」「数据新不新鲜」这类问题时**先调这个工具**。
+    返回每个市场的最近交易日、每张表的「齐全 / 停留 / 口径不适用」三档。
+
+    ⚠ 口径：基金/ETF 没有 PE/PB/PS ⇒ 估值维度标「口径不适用」，**不是数据停留**。
+    """
+    try:
+        data = _cached_get("data_freshness", "", "/api/data-freshness")
+    except Exception as exc:               # noqa: BLE001
+        return json.dumps({"error": "新鲜度查询失败：%s: %s" % (type(exc).__name__, exc)},
+                          ensure_ascii=False)
+    return _cap(data)
 
 
 @mcp.tool()

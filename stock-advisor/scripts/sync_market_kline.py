@@ -32,7 +32,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "scripts"))
 
-import _calendar  # noqa: E402
+import data_freshness  # noqa: E402
 import _dbconf  # noqa: E402
 import _traded  # noqa: E402
 
@@ -63,7 +63,7 @@ def main() -> int:
         print("   ", ",".join(codes), flush=True)
         return 0
 
-    end = _calendar.last_trading_day("a")
+    end = data_freshness.last_trading_day("a")
     if not end:
         print("[kline] 取不到交易日历，本次跳过（不拿自然日糊弄）", flush=True)
         return 1

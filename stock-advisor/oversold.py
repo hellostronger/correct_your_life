@@ -1038,6 +1038,47 @@ def format_brief(result: dict) -> str:
 
 
 
+_DIM_LABEL = {"self_drop": "自身跌幅", "peer_relative": "同行相对",
+              "valuation": "自身估值"}
+
+
+def format_oversold(res: dict) -> str:
+    """超跌判定 → 微信短文本（短行 + 「·」列表；微信不渲染 Markdown）。
+
+    🔴 缺数据要**说判不了**，不能显示成「不成立（0 分）」——
+       缺数据 ≠ 中性分（与 oversold 的整体口径一致）。
+    """
+    r = res or {}
+    if not r:
+        return "（超跌判定不可用）"
+    code = r.get("code") or "?"
+    dims = r.get("dims") or {}
+    if not dims:
+        # 一个维度都没判出来（库里没这只票 / 代码不存在）⇒ 判不了，不给分数结论
+        return "%s —— 判不了\n· %s" % (code, str(r.get("why") or "没有可用数据"))
+    head = "%s —— 超跌%s（%d 分）" % (
+        code, "成立" if r.get("ok") else "不成立", int(r.get("score") or 0))
+    lines = [head]
+    for k in ("self_drop", "peer_relative", "valuation"):
+        d = dims.get(k) or {}
+        mark = "成立" if d.get("ok") else ("不成立" if d.get("data_ok") else "判不了")
+        why = str(d.get("why") or "")
+        lines.append("· %s：%s%s" % (_DIM_LABEL.get(k, k), mark,
+                                     ("（%s）" % why) if why else ""))
+    cyc = r.get("cycle_peak") or {}
+    if cyc:
+        mark = "否决" if cyc.get("ok") else ("不成立" if cyc.get("data_ok") else "判不了")
+        lines.append("· 周期顶部：%s（%s）" % (mark, cyc.get("why") or ""))
+    tail = []
+    if r.get("data_date"):
+        tail.append("数据截至 %s" % r["data_date"])
+    if r.get("peer_count") is not None:
+        tail.append("同行 %s 只" % r.get("peer_count"))
+    if tail:
+        lines.append("（%s）" % "，".join(tail))
+    return "\n".join(lines)
+
+
 # ---------------- DB 层（连接由调用方传入；本模块不 import app） ----------------
 
 

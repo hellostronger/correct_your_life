@@ -202,6 +202,8 @@ HELP_TEXT = """可用指令（直接发这几个词就行）
 · 持仓 —— 当前持仓、市值、浮动盈亏
 · 自选 —— 自选股和今日涨跌
 · 状态 —— 各后台任务最近一次跑的时间
+· 超跌 —— 接回监控里的超跌判定（带代码就查那一只，如「超跌 600839」）
+· 新鲜度 —— 四张表的数据新鲜度巡检（有没有停在旧日期）
 · 复盘 / 简报 —— 生成 Claude 盘后复盘 / 盘前简报（要发一次确认，会花 API 费）
 
 其他直接说人话就行，我会回答。
@@ -280,6 +282,47 @@ def _run_report(deps, kind: str) -> str:
             f"（这期间我还在正常收消息，不是卡住了）")
 
 
+def fmt_oversold(deps, code: str = "") -> str:
+    """超跌判定（微信文案）。
+
+    code 空 = 列出接回监控里 active 的票（用已落库的判定，秒回）；
+    code 有值 = 现算那一只（三维度 + 周期顶部否决）。
+    """
+    app = deps["app"]
+    try:
+        if code:
+            res = app._oversold_result(code)
+            return app.oversold.format_oversold(res)
+        with app.get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT code, name, oversold_action, oversold_score "
+                        "FROM sa_reentry_watch WHERE status='active' "
+                        "ORDER BY code")
+            rows = cur.fetchall()
+        if not rows:
+            return "接回监控里没有 active 的票。"
+        lines = ["接回监控里的超跌判定"]
+        for r in rows:
+            act = r[2] or "判不了"
+            score = r[3]
+            lines.append("· %s %s：%s%s" % (r[0], r[1] or "", act,
+                                             ("（%s 分）" % score) if score is not None else ""))
+        return "\n".join(lines)
+    except Exception as exc:
+        _log_error("超跌查询失败: %s" % exc)
+        return "（查超跌出错：%s）" % exc
+
+
+def fmt_freshness(deps) -> str:
+    """数据新鲜度巡检（微信文案）。"""
+    app = deps["app"]
+    try:
+        res = app._data_freshness_result()
+        return app.data_freshness.format_freshness(res)
+    except Exception as exc:
+        _log_error("新鲜度查询失败: %s" % exc)
+        return "（查新鲜度出错：%s）" % exc
+
+
 # ---------------- 分发 ----------------
 
 # 指令别名 → 规范名。**单一真源**：wx_chat.match_command 与下面的 handle() 都
@@ -291,8 +334,12 @@ ALIASES = {
     "复盘": "盘后复盘", "盘后": "盘后复盘", "盘后复盘": "盘后复盘",
     "简报": "盘前简报", "盘前": "盘前简报", "盘前简报": "盘前简报",
     "持仓": "持仓", "自选": "自选", "状态": "状态",
+    "超跌": "超跌", "新鲜度": "新鲜度", "数据": "新鲜度",
     "帮助": "帮助", "?": "帮助", "？": "帮助",
 }
+
+# 带代码的超跌查询（「超跌 600839」）—— canonical() 只认精确别名，单独一条
+_OVERSOLD_ARG_RE = re.compile(r"^超跌\s+([0-9]{5,6})$")
 
 # 带一次性确认码回来的确认消息（「盘后复盘 12345」）
 _CONFIRM_RE = re.compile(r"^(盘后复盘|盘前简报|复盘|简报)\s+\S{4,12}$")
@@ -309,6 +356,8 @@ def canonical(text: str) -> str | None:
         return None
     if _CONFIRM_RE.match(t):
         return t.split()[0]              # 确认消息，按原文交给 handle
+    if _OVERSOLD_ARG_RE.match(t):
+        return "超跌"          # 带代码的超跌查询走同一条命令
     if len(t) > 12:
         return None
     return ALIASES.get(t) or ALIASES.get(t.lstrip("/").strip())
@@ -320,6 +369,8 @@ _READONLY = {
     "自选": lambda d: fmt_watchlist(d),
     "状态": lambda d: fmt_status(d),
     "帮助": lambda d: HELP_TEXT,
+    "超跌": lambda d: fmt_oversold(d),
+    "新鲜度": lambda d: fmt_freshness(d),
 }
 
 # 有代价：先要确认令牌
@@ -338,6 +389,19 @@ def handle(deps, user_id: str, raw: str) -> str | None:
     text = (raw or "").strip()
     if not text:
         return None
+    # 「超跌 600839」：带代码的查询（必须先于 canonical 分派）
+    m = _OVERSOLD_ARG_RE.match(text)
+    if m:
+        with _state_lock:
+            _state["runs"] += 1
+            _state["last_cmd"] = "超跌:%s @%s" % (m.group(1),
+                                                 datetime.now().strftime("%H:%M:%S"))
+        try:
+            return fmt_oversold(deps, m.group(1))
+        except Exception as exc:
+            _log_error("超跌执行失败: %s: %s" % (type(exc).__name__, exc))
+            return "（超跌查询出错：%s）" % exc
+
     cmd = canonical(text)
     if cmd is None:
         return None

@@ -63,6 +63,16 @@ import config_schema
 import cost_estimate
 import crypto_watch
 import etf_flows
+
+# 事件日历模块（2026-12-28）。
+# 🔴 **必须防御式导入**：app.py 在 import 期就会跑 init_db，模块一旦缺失 =
+#    ImportError 冒泡 = **整个服务起不来**（端口不通，比少一个接口严重得多）。
+#    镜像可能是从 git 取文件构建的，本地未提交的新模块不会跟着进去 ⇒ 这里不能硬 import。
+try:
+    import event_calendar
+except Exception as _evc_exc:            # noqa: BLE001
+    event_calendar = None
+    print(f"[app] 事件日历模块不可用（非致命，接口将不可用）: {_evc_exc}", flush=True)
 import factor_api
 import factor_zoo
 import futures_watch
@@ -94,6 +104,7 @@ import company_valuation
 import trade_reason
 import price_watch
 import reentry_watch
+import data_freshness
 import oversold
 import risk_rules
 import stock_picker
@@ -974,6 +985,15 @@ def init_db():
             _alter_column_widths(cur)
         _migrate_json_if_any()
         _migrate_ts_columns()
+        # 事件日历表（2026-12-28）：模型「发布/开源/权重可下载/仓库上线」事件，
+        # 每条带**原链接**与**页面上的原发稿时刻**（用户要求「后面保留原链接」）。
+        # 建表失败不阻断启动（幂等，下次启动补建）；每条 DDL 自己带 lock_timeout。
+        try:
+            if event_calendar is not None:
+                with get_conn() as econn:
+                    event_calendar.ensure_table(econn)
+        except Exception as exc:
+            print(f"[init_db] 事件日历建表失败（非致命）: {exc}", flush=True)
         # 预置三套止盈/止损策略（保守/标准/激进）。sa_strategies 原本是空的 ——
         # 策略系统建好了但一条策略都没定义过，不预置的话「探索策略」无从下手。
         # 注意必须另开连接：上面 _alter_column_widths 用的 with 块已关闭。
@@ -5633,6 +5653,43 @@ def _reentry_watch_loop():
         except Exception as exc:  # noqa: BLE001
             print(f"[reentry] loop error: {exc}", flush=True)
             time.sleep(60)
+
+
+def _oversold_result(code: str, as_of: str = "") -> dict:
+    """超跌三维度 + 周期顶部否决（端点与微信指令共用这一份逻辑）。
+
+    🔴 口径：判定逻辑全在 oversold.py（纯逻辑、可离线单测），这里只负责
+       喂配置与连接；**不造第二把尺子**。
+    """
+    oc = (_reentry_watch_conf().get("oversold") or {})
+    day = (as_of or datetime.now().strftime("%Y-%m-%d"))[:10]
+    with get_conn() as conn:
+        return oversold.evaluate_code(conn, code, price=None, clear_price=None,
+                                      as_of=day, conf=oc)
+
+
+def _data_freshness_result() -> dict:
+    """四张表 × 买过的票 的新鲜度巡检（只读；补拉由 cron / --repair 做）。"""
+    with get_conn() as conn:
+        return data_freshness.check_all(conn)
+
+
+@app.get("/api/oversold")
+def api_oversold(code: str = "", as_of: str = ""):
+    """超跌三维度 + 周期顶部否决。code 必填（A 股 6 位 / 港股 5 位）。
+
+    微信机器人的 oversold_check 工具与「超跌 <代码>」指令都走这里。
+    """
+    code = (code or "").strip()
+    if not code:
+        raise HTTPException(400, "code 必填（A 股 6 位 / 港股 5 位）")
+    return _oversold_result(code, as_of=as_of)
+
+
+@app.get("/api/data-freshness")
+def api_data_freshness():
+    """数据新鲜度巡检（四张表 × 买过的票）。只读。"""
+    return _data_freshness_result()
 
 
 @app.get("/api/reentry-watch")
@@ -14494,6 +14551,27 @@ def list_news(code: str = "", limit: int = 30, q: str = ""):
         for r in rows:
             r.pop("title_vec", None)
     return rows
+
+
+@app.get("/api/event-calendar")
+def list_event_calendar(code: str = "", limit: int = 100):
+    """事件日历（模型发布/开源/权重可下载/仓库上线）——**每条带原链接与原发稿时刻**。
+
+    口径分开存（用户 2026-12-28 定调）：市场交易的是「仓库先出现」这个预期，
+    而「权重真能下载」当天反而可能暴跌 ⇒ 四种口径必须能分开查。
+    返回里 publish_raw = 页面上的原发稿时刻原文，time_source = 这个时刻从哪儿来，
+    source_url = 原链接（一手来源：官方博客 / GitHub / HF / 交易所报道）。
+    event_time 拿不到精确时刻时是 null（不编时刻）。
+    """
+    if event_calendar is None:
+        return {"ok": False, "error": "事件日历模块未装载", "events": [], "count": 0}
+    try:
+        with get_conn() as conn:
+            rows = event_calendar.list_events(conn, code=code, limit=limit)
+    except Exception as exc:                                # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:200], "events": [], "count": 0}
+    data = event_calendar.to_jsonable(rows)
+    return {"ok": True, "count": len(data), "events": data}
 
 
 @app.post("/api/news/fetch")
