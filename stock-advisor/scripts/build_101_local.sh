@@ -35,7 +35,7 @@ if [ -z "${DOMESTIC_REGISTRY:-}" ] && [ -f "$CRED_FILE" ]; then
   echo "=== 已载入国产源凭据: $CRED_FILE ==="
 fi
 # 镜像在国产源里的路径：<实例域名>/<命名空间>/<仓库>
-DOMESTIC_REPO_PATH=${DOMESTIC_REPO_PATH:-stock-advisor/app}
+DOMESTIC_REPO_PATH=${DOMESTIC_REPO_PATH:-stockadvisor/app}
 
 NAME=stock-advisor
 BAK="${NAME}-bak-$(date +%m%d-%H%M)"
@@ -188,7 +188,10 @@ fi
 if [ "${PUSH_IMAGE:-1}" = "1" ] && [ -n "${DOMESTIC_REGISTRY:-}" ]; then
   echo "=== push 到国产源: $DOMESTIC_REGISTRY/$DOMESTIC_REPO_PATH ==="
   if printf '%s' "${DOMESTIC_PASSWORD:-}" | docker login "$DOMESTIC_REGISTRY" -u "${DOMESTIC_USER:-}" --password-stdin >/dev/null 2>&1; then
-    REMOTE="$DOMESTIC_REGISTRY/$DOMESTIC_REPO_PATH:$TAG"
+    # ⚠️ TAG 形如 stock-advisor:1.0.73，push 到 registry 时**只能取版本号**
+    # （两段冒号会让 docker 报 invalid reference format）
+    VER="${TAG##*:}"
+    REMOTE="$DOMESTIC_REGISTRY/$DOMESTIC_REPO_PATH:$VER"
     if docker tag "$TAG" "$REMOTE" && docker push "$REMOTE"; then
       echo "  已推送: $REMOTE"
       docker logout "$DOMESTIC_REGISTRY" >/dev/null 2>&1 || true
