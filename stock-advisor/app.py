@@ -94,6 +94,7 @@ import company_valuation
 import trade_reason
 import price_watch
 import reentry_watch
+import oversold
 import risk_rules
 import stock_picker
 import hk_sector
@@ -811,6 +812,12 @@ def init_db():
         ddl += reentry_watch.DDL
     except Exception as exc:
         print(f"[init_db] 清仓接回监控 DDL 跳过: {exc}", flush=True)
+    # 港股估值日序列（2026-12-27）：超跌判定的第三维「自身估值」要跟
+    # **自己的历史**比分位，没有日快照就永远算不出来。
+    try:
+        ddl += oversold.DDL
+    except Exception as exc:
+        print(f"[init_db] 港股估值表 DDL 跳过: {exc}", flush=True)
     # 微信延迟出站队列（2026-12-26）：出站被服务端收回时先排队，不丢消息。
     try:
         ddl += wx_outbox.DDL
@@ -4894,6 +4901,25 @@ def _reentry_watch_conf() -> dict:
         # 命中后冷却天数（机会会来也会走，不能一次消耗）
         "cooldown_days": max(0, int(c.get("cooldown_days")
                                    or reentry_watch.DEFAULT_COOLDOWN_DAYS)),
+        # 超跌三维度（2026-12-27 用户口径：「还得看他的同行，以及他自身的估值」）
+        # 🔴 用**扁平 key**（配置页只认平铺字段，嵌套 dict 显示不出来）
+        "oversold": {
+            "window_days": max(5, int(c.get("oversold_window_days") or 20)),
+            "min_peers": max(2, int(c.get("oversold_min_peers") or 5)),
+            "rel_ret_threshold": float(c.get("oversold_rel_ret") or -5.0),
+            "rank_threshold": float(c.get("oversold_rank") or 25.0),
+            "dd_threshold": float(c.get("oversold_dd") or -30.0),
+            "vs_clear_threshold": float(c.get("oversold_vs_clear") or -15.0),
+            "val_pct_threshold": float(c.get("oversold_val_pct") or 30.0),
+            "min_val_history": max(5, int(c.get("oversold_min_hist") or 30)),
+            "max_stale_days": max(1, int(c.get("oversold_max_stale_days") or 7)),
+        },
+        # 弱提醒档（系统判 watch/avoid，但超跌+政策环境+止跌都成立时也提示）
+        "weak_alert": {
+            "enabled": bool(c.get("weak_alert_enabled", True)),
+            "policy_env_days": max(1, int(c.get("policy_env_days") or 5)),
+            "policy_env_min": max(1, int(c.get("policy_env_min") or 50)),
+        },
     }
 
 
@@ -5229,23 +5255,125 @@ def _reentry_zone(code: str, price: float = 0.0) -> dict:
 
 def _reentry_notify(row: dict, price: float, change_pct=None, now=None,
                     stab_why: str = "", verdict: dict | None = None,
-                    zone: dict | None = None) -> dict:
+                    zone: dict | None = None, weak: bool = False,
+                    oversold: dict | None = None,
+                    policy_env: dict | None = None) -> dict:
     """命中 → 推一条微信提醒（event=price_watch，复用同一条通道）。
 
     🔴 标题口径随 2026-12-27 改口径一起换掉：不再说「跌到位可接回」
     （那是价格闸的说法），改成「**系统判断可以接回**」。
+
+    🔴 弱提醒档（weak=True）标题写「**跌到位提示（系统不看好）**」——
+    系统判的是 avoid/watch，文案必须如实说，**不许写成「可以接回」**。
     """
     now = now or datetime.now()
     code = reentry_watch.normalize_code(row.get("code"))
-    title = "🔔 系统判断可以接回：%s（%s）" % (row.get("name") or code, code)
+    if weak:
+        title = "⚠️ 跌到位提示（系统不看好）：%s（%s）" % (row.get("name") or code, code)
+    else:
+        title = "🔔 系统判断可以接回：%s（%s）" % (row.get("name") or code, code)
     msg = reentry_watch.build_message(row, price=price, change_pct=change_pct,
                                       now=now, stab_why=stab_why,
-                                      verdict=verdict, zone=zone)
+                                      verdict=verdict, zone=zone, weak=weak,
+                                      oversold=oversold, policy_env=policy_env)
     try:
         return notifier.notify(title, msg, event="price_watch")
     except Exception as exc:  # noqa: BLE001
         print(f"[reentry] 推送失败: {exc}", flush=True)
         return {"sent": False, "error": str(exc)}
+
+
+# ---------------- 超跌三维度（2026-12-27 用户口径） ----------------
+# 「超跌不能只按我清仓价格，还得看他的同行，以及他自身的估值」
+# ⇒ 自身跌幅 + 同行相对 + 自身估值，判定逻辑全在 oversold.py（纯逻辑、可离线单测）。
+
+# 超跌判定**每天算一次**就够：三个维度用的都是日K口径，
+# 每 10 分钟重算一遍只是白烧数据库（远端库一行往返 ~65ms）。
+_OVERSOLD_CACHE: dict = {}
+_OVERSOLD_LOCK = threading.Lock()
+
+# 市场级「稳市/救市」关键词（2026-12-27 实测：tight 词表近 5 日命中
+# 11-26 = 87 条、11-16 = 36 条、12-24 = 61 条，有区分度）。
+# 🔴 词表要**紧**：太宽会把「资本市场/增持/回购」这类日常新闻全算进来，
+# 政策环境就变成「每天都成立」的废话信号（replay 那次踩过：policy 恒定 65）。
+POLICY_ENV_KEYWORDS = (
+    "稳市", "救市", "平准基金", "汇金", "国家队", "融资保证金",
+    "做市商", "提振", "稳预期", "中长期资金入市", "降费", "国常会",
+)
+
+
+def _reentry_oversold(row: dict, code: str, as_of: str = "") -> dict:
+    """超跌三维度判定。**按天缓存**（三个维度都是日K口径）。"""
+    oc = (_reentry_watch_conf().get("oversold") or {})
+    today = (as_of or datetime.now().strftime("%Y-%m-%d"))[:10]
+    with _OVERSOLD_LOCK:
+        hit = _OVERSOLD_CACHE.get(code)
+        if hit and hit.get("date") == today:
+            return hit.get("res") or {}
+    try:
+        with get_conn() as conn:
+            res = oversold.evaluate_code(
+                conn, code, price=None,
+                clear_price=(row or {}).get("clear_price"),
+                as_of=today, conf=oc)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] {code} 超跌判定失败: {exc}", flush=True)
+        return {}
+    with _OVERSOLD_LOCK:
+        _OVERSOLD_CACHE[code] = {"date": today, "res": res}
+    return res
+
+
+def _reentry_oversold_why(res: dict) -> str:
+    """超跌判定压成一句人话（落库/文案用）。"""
+    if not res:
+        return "超跌判定不可用"
+    dims = res.get("dims") or {}
+    bits = []
+    for key, label in (("self_drop", "自身跌幅"),
+                       ("peer_relative", "同行相对"),
+                       ("valuation", "自身估值")):
+        d = dims.get(key) or {}
+        mark = "成立" if d.get("ok") else ("不成立" if d.get("data_ok") else "判不了")
+        why = str(d.get("why") or "")
+        bits.append("%s%s%s" % (label, mark, ("（%s）" % why) if why else ""))
+    extra = ""
+    if res.get("data_date") and res.get("as_of") and res["data_date"] != res["as_of"]:
+        extra = "；数据截至 %s" % res["data_date"]
+    return "%s（%d 分）%s" % ("超跌成立" if res.get("ok") else "超跌不成立",
+                            int(res.get("score") or 0),
+                            "；".join(bits) + extra)
+
+
+def _reentry_policy_env(conf: dict | None = None, now=None) -> dict:
+    """市场级「政策环境」：近 N 日全市场稳市/救市政策原文条数。
+
+    🔴 为什么是**市场级**而不是逐股关联（2026-12-27 用户定调）：
+       「这些政策就是为超跌股吹起的信号」—— 稳市政策抬的是**超跌股整体
+       的重估空间**，把它逐条挂到某只票上，是把市场级 beta 当个股 alpha
+       用，口径就错了（这正是 policy 分项对超跌票天然无效的原因）。
+    """
+    conf = conf or _reentry_watch_conf()
+    wc = (conf.get("weak_alert") or {})
+    days = int(wc.get("policy_env_days") or 5)
+    need = int(wc.get("policy_env_min") or 50)
+    now = now or datetime.now()
+    since = (now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*) FROM sa_news"
+                " WHERE publish_time >= %s AND title LIKE ANY(%s)",
+                (since, ["%" + k + "%" for k in POLICY_ENV_KEYWORDS]))
+            n = int(cur.fetchone()[0] or 0)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[reentry] 政策环境取数失败: {exc}", flush=True)
+        return {"count": None, "ok": False,
+                "why": "政策环境取数失败：%s" % exc}
+    ok = n >= need
+    return {"count": n, "ok": ok, "days": days, "need": need,
+            "why": "近%d日稳市政策原文 %d 条（门槛 %d，%s）"
+                   % (days, n, need, "已到线" if ok else "没到线")}
 
 
 def _reentry_stabilizing(code: str) -> tuple[bool, str]:
@@ -5265,12 +5393,21 @@ def _reentry_stabilizing(code: str) -> tuple[bool, str]:
 def _reentry_watch_round(conf: dict | None = None) -> dict:
     """跑一轮接回监控。
 
-    🔴 口径（2026-12-27 用户改）：触发 = **系统机会判断（实盘 stock_picker
+    🔴 口径（2026-12-27 用户改）：主档触发 = **系统机会判断（实盘 stock_picker
     判「可考虑新建仓」）+ 分时止跌确认**。接回位**不再**是价格门槛，
     只在文案里当参考（现价相对你割的时候贵/便宜多少、当前支撑区在哪）。
 
+    🔴 口径（2026-12-27 用户二次改）：**超跌不能只按我清仓价格，还得看
+    它的同行，以及它自身的估值** ⇒ 加了「超跌三维度」（oversold.py）：
+    自身跌幅 + 同行相对 + 自身估值。
+
+    🔴 弱提醒档（2026-12-27 用户定调「政策就是为超跌股吹起的信号」）：
+    系统判 watch/avoid 时，如果**超跌成立 + 政策环境成立 + 止跌成立**，
+    也提示一次，但文案必须写明「系统不看好，这只是跌到位，你自己决定」。
+
     顺序（每一步都省调用）：新鲜行情闸 → 系统判定（批量，一次）→
-    只有 buy 才拉分时做止跌确认 → 冷却 → 推微信 + 落库。
+    超跌三维度（按天缓存）→ 政策环境（一轮一次）→ 只有闸门齐了才拉分时
+    做止跌确认 → 冷却 → 推微信 + 落库。
     """
     conf = conf or _reentry_watch_conf()
     now = datetime.now()
@@ -5293,6 +5430,13 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
         quotes = {}
     # ── 第一步：系统机会判断（实盘那把尺子；打分池限定为接回这几只） ──
     verdicts = _reentry_picker_verdicts(codes)
+    # ── 第二步：市场级政策环境（一轮只查一次，所有票共用） ──
+    weak_conf = conf.get("weak_alert") or {}
+    weak_enabled = bool(weak_conf.get("enabled", True))
+    if weak_enabled:
+        pol = _reentry_policy_env(conf, now=now)
+    else:
+        pol = {"count": None, "ok": False, "why": "弱提醒档已关闭"}
     stale = 0
     skipped_st = 0
     not_buy = 0
@@ -5300,6 +5444,7 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
     no_verdict = 0
     no_quote = 0
     cooldown = 0
+    weak_try = 0
     for row in rows:
         code = reentry_watch.normalize_code(row.get("code"))
         q = (quotes or {}).get(code) or {}
@@ -5319,7 +5464,6 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
         v = verdicts.get(code) or {}
         action = str(v.get("action") or "")
         if not action:
-            # 判定不可用 → 本轮不判（误报比漏报更坏），但把「为什么没结论」记下来
             no_verdict += 1
             with get_conn() as conn:
                 reentry_watch.record_verdict(
@@ -5329,8 +5473,6 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
         out["verdicts"][code] = action
         if price <= 0:
             # 🔴 行情取不到（源挂了/超时）→ 本轮不判，但**必须计数**。
-            #    老写法在这里静默 continue —— 用户问「为什么没提醒」时，
-            #    日志里一条线索都没有（AGENTS.md：静默的守护线程没法自证）。
             no_quote += 1
             with get_conn() as conn:
                 reentry_watch.record_verdict(
@@ -5350,16 +5492,36 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
                     % (reentry_watch.ACTION_LABEL.get(action, action), why_fresh),
                     price, now=now)
             continue
-        # ── 第二步：不是 buy 就不必再拉分时（省网络调用） ──
-        if action != reentry_watch.ACTION_BUY:
+        # ── 第三步：超跌三维度（自身跌幅 + 同行相对 + 自身估值） ──
+        #    每轮都落库 —— 用户问「为什么没提醒」时，这几列就是答案。
+        ov = _reentry_oversold(row, code)
+        ov_why = _reentry_oversold_why(ov)
+        with get_conn() as conn:
+            reentry_watch.record_oversold(
+                conn, row.get("id"), bool(ov.get("ok")), ov.get("score"),
+                ov_why, pol.get("count"), pol.get("why"), now=now)
+        # ── 第四步：主档（系统判可买）/ 弱提醒档（系统不看好但跌到位） ──
+        weak = False
+        if action == reentry_watch.ACTION_BUY:
+            stab_ok, stab_why = _reentry_stabilizing(code)
+            hit, detail = reentry_watch.eval_opportunity(row, action, stab_ok, stab_why)
+        else:
             not_buy += 1
-            with get_conn() as conn:
-                reentry_watch.record_verdict(
-                    conn, row.get("id"), action, v.get("total"), v.get("confidence"),
-                    _reentry_verdict_why(v, action), price, now=now)
-            continue
-        stab_ok, stab_why = _reentry_stabilizing(code)
-        hit, detail = reentry_watch.eval_opportunity(row, action, stab_ok, stab_why)
+            if not (weak_enabled and ov.get("ok") and pol.get("ok")):
+                with get_conn() as conn:
+                    reentry_watch.record_verdict(
+                        conn, row.get("id"), action, v.get("total"), v.get("confidence"),
+                        _reentry_verdict_why(v, action)
+                        + "；弱提醒档未成立（超跌/政策环境没同时成立）",
+                        price, now=now)
+                continue
+            # 只有「超跌 + 政策环境」都成立才去拉分时（省网络调用）
+            weak_try += 1
+            stab_ok, stab_why = _reentry_stabilizing(code)
+            hit, detail = reentry_watch.eval_weak_opportunity(
+                row, action, bool(ov.get("ok")), ov_why,
+                stab_ok, stab_why, bool(pol.get("ok")), pol.get("why"))
+            weak = True
         if not hit:
             not_stab += 1
             with get_conn() as conn:
@@ -5367,7 +5529,7 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
                     conn, row.get("id"), action, v.get("total"), v.get("confidence"),
                     detail, price, now=now)
             continue
-        # ── 第三步：冷却（机会会来也会走，不一次消耗） ──
+        # ── 第五步：冷却（机会会来也走，不一次消耗） ──
         cd, cd_why = reentry_watch.in_cooldown(row, now=now)
         if cd:
             cooldown += 1
@@ -5382,19 +5544,23 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
             continue
         zone = _reentry_zone(code, price)
         _reentry_notify(row, price, q.get("change_pct"), now=now, stab_why=stab_why,
-                        verdict=v, zone=zone)
+                        verdict=v, zone=zone, weak=weak,
+                        oversold={"why": ov_why},
+                        policy_env={"why": pol.get("why")})
         out["triggered"].append({"id": row.get("id"), "code": code, "price": price,
-                                  "detail": detail})
+                                  "weak": weak, "detail": detail})
     # 心跳：让「系统在盯着」这件事**可见**。
     # 2026-12-27 用户问「为什么没提醒我」—— 静默的守护线程没法自证，
     # 一行心跳就能在日志里看到「N 条在盯、系统判了几只、命中几条」。
     print("[reentry] 轮询 %d 条：系统判定 %d（可买 %d，观望/不买 %d，"
-          "可买但未止跌 %d），行情取不到 %d，行情旧跳过 %d，ST跳过 %d，"
-          "无结论 %d，冷却 %d，命中 %d"
+          "可买但未止跌 %d），超跌+政策成立进弱提醒 %d，行情取不到 %d，"
+          "行情旧跳过 %d，ST跳过 %d，无结论 %d，冷却 %d，命中 %d，"
+          "政策环境 %s"
           % (out["checked"], len(out["verdicts"]),
              sum(1 for a in out["verdicts"].values() if a == "buy"),
-             not_buy, not_stab, no_quote, stale, skipped_st, no_verdict, cooldown,
-             len(out["triggered"])), flush=True)
+             not_buy, not_stab, weak_try, no_quote, stale, skipped_st,
+             no_verdict, cooldown, len(out["triggered"]),
+             pol.get("why") or "-"), flush=True)
     return out
 
 

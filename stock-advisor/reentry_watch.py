@@ -117,6 +117,13 @@ ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_conf NUMERIC(6,3);
 ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS verdict_why TEXT NOT NULL DEFAULT '';
 ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS last_triggered_at TIMESTAMPTZ;
 ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS cooldown_days INT NOT NULL DEFAULT 3;
+-- 2026-12-27 超跌三维度（自身跌幅 / 同行相对 / 自身估值）的判定结果。
+-- 同样**每轮落库**：用户问「为什么没提醒」时，这几列就是答案。
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS oversold_action VARCHAR(16) NOT NULL DEFAULT '';
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS oversold_score NUMERIC(8,2);
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS oversold_why TEXT NOT NULL DEFAULT '';
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS policy_env INTEGER;
+ALTER TABLE sa_reentry_watch ADD COLUMN IF NOT EXISTS policy_env_why TEXT NOT NULL DEFAULT '';
 """
 
 MAX_NOTE_CHARS = 500
@@ -532,6 +539,75 @@ def eval_opportunity(row: dict, action: str, stab_ok: bool = False,
         stab_why or "止跌确认")
 
 
+# ---------------- 弱提醒档（2026-12-27） ----------------
+
+
+def eval_weak_opportunity(row: dict, action: str,
+                          oversold_ok: bool = False, oversold_why: str = "",
+                          stab_ok: bool = False, stab_why: str = "",
+                          policy_ok: bool = False, policy_why: str = "") -> tuple:
+    """**弱提醒档**：系统不看好，但「超跌 + 政策环境 + 止跌」都成立。
+
+    🔴 为什么要这一档（2026-12-27 用户定调「这些政策就是为超跌股吹起的信号」）：
+       11-26 复盘证明，用户要的那种机会主档永远不响 —— 那天 stock_picker
+       判 avoid 30.0（evidence 0 + fundamental 0 压着），而 11-26 恰恰是
+       「超跌 + 政策环境 + 止跌」三件事同时成立的唯一一天。
+       ⇒ 弱提醒档补的不是「绕过系统判断」，是**补一个系统本来就缺的分项**：
+         政策环境（市场级 beta）× 超跌程度（个股 alpha）。
+
+    🔴 三道闸缺一不可（任一不成立就只提示、不背书）：
+       1. 超跌成立（三维度判定，见 oversold.py）；
+       2. 政策环境成立（近 N 日全市场稳市政策原文条数到线）；
+       3. 分时止跌确认成立（不是下跌途中的下跌）。
+
+    返回 (是否命中, 说明)。
+    """
+    row = row or {}
+    act = str(action or "").strip().lower()
+    status = str(row.get("status") or "active").strip().lower()
+    if status != "active":
+        return False, "监控状态是 %s，不再判定" % status
+    if not act:
+        return False, "系统判断不可用，本轮不判"
+    if act == ACTION_BUY:
+        return False, "系统判可买，走主档"
+    if not oversold_ok:
+        return False, "超跌没成立：%s" % (oversold_why or "未判定")
+    if not policy_ok:
+        return False, "政策环境没到线：%s" % (policy_why or "未判定")
+    if not stab_ok:
+        return False, "超跌和政策环境都成立，但未确认止跌：%s" % (stab_why or "未判定")
+    return True, ("系统判断：%s（不背书），但超跌成立 + 政策环境成立 + 止跌成立"
+                  % ACTION_LABEL.get(act, act))
+
+
+def record_oversold(conn, watch_id: int, ok: bool = False, score=None,
+                    why: str = "", policy_env=None, policy_why: str = "",
+                    now=None) -> bool:
+    """把本轮超跌判定 + 政策环境**落库**。
+
+    命中与否都写 —— 记的是「这一轮系统怎么看」，不是「有没有推消息」。
+    """
+    now = now or datetime.now()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE sa_reentry_watch"
+                " SET oversold_action = %s, oversold_score = %s,"
+                "     oversold_why = %s, policy_env = %s, policy_env_why = %s,"
+                "     updated_at = %s"
+                " WHERE id = %s",
+                (("ok" if ok else "no")[:16],
+                 _f(score) if score is not None else None,
+                 str(why or "")[:1000],
+                 int(policy_env) if policy_env is not None else None,
+                 str(policy_why or "")[:300],
+                 _aware(now), int(watch_id)))
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def in_cooldown(row: dict, now=None) -> tuple[bool, str]:
     """冷却：命中过之后 cooldown_days 天内不重复提醒。
 
@@ -577,7 +653,9 @@ def describe_watch(row: dict, price=None) -> str:
 
 def build_message(row: dict, price=None, change_pct=None, now=None,
                   stab_why: str = "", verdict: dict | None = None,
-                  zone: dict | None = None) -> str:
+                  zone: dict | None = None, weak: bool = False,
+                  oversold: dict | None = None,
+                  policy_env: dict | None = None) -> str:
     """命中时推给微信的文案。
 
     微信不渲染 markdown，且长回复会被服务端丢弃 —— 所以：短行、无标题符号、
@@ -586,15 +664,24 @@ def build_message(row: dict, price=None, change_pct=None, now=None,
     🔴 口径（2026-12-27 用户改口径）：标题说「**系统判断可以接回**」，
     不再说「跌到位了」—— 触发的是**系统机会判断**，不是价格。
     接回位/成本中枢降级成参考信息（现价相对你割的时候贵/便宜多少）。
+
+    🔴 弱提醒档（weak=True）：标题必须写「**系统不看好**」，并把
+    「超跌成立」「政策环境成立」摆出来 —— 这是**提示不是背书**，
+    用户自己决定接不接。绝不能写成「可以接回」。
     """
     row = row or {}
     now = now or datetime.now()
     verdict = verdict or {}
     zone = zone or {}
+    oversold = oversold or {}
+    policy_env = policy_env or {}
     name = str(row.get("name") or "").strip()
     code = normalize_code(row.get("code"))
     p = _f(price)
-    lines = ["🔔 系统判断可以接回：%s（%s）" % (name or code, code), ""]
+    if weak:
+        lines = ["⚠️ 跌到位提示（系统不看好）：%s（%s）" % (name or code, code), ""]
+    else:
+        lines = ["🔔 系统判断可以接回：%s（%s）" % (name or code, code), ""]
     if p > 0:
         seg = "· 现价 %.4g" % p
         if change_pct is not None:
@@ -634,6 +721,10 @@ def build_message(row: dict, price=None, change_pct=None, now=None,
                     parts.append("%s %.0f" % (label, _f(sv)))
         if parts:
             lines.append("· 分项：" + " / ".join(parts))
+    if oversold.get("why"):
+        lines.append("· 超跌判定：%s" % oversold["why"])
+    if policy_env.get("why"):
+        lines.append("· 政策环境：%s" % policy_env["why"])
     if stab_why:
         lines.append("· 止跌确认：%s" % stab_why)
     if zone and _f(zone.get("low")) > 0:
@@ -668,6 +759,9 @@ def build_message(row: dict, price=None, change_pct=None, now=None,
     if note:
         lines.append("· 当时的理由：%s" % note.replace("\n", " "))
     lines.append("")
+    if weak:
+        lines.append("⚠️ 系统判断是「%s」—— 这只是**跌到位**，接不接你自己定。"
+                     % ACTION_LABEL.get(act, act or "不建议买"))
     lines.append("触发时间 %s" % now.strftime("%m-%d %H:%M"))
     lines.append("这是提醒，不是下单指令。要我再帮你分析一遍就说一声。")
     return "\n".join(lines)
