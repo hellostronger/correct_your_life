@@ -69,6 +69,7 @@ import json
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import requests
 
@@ -367,9 +368,12 @@ def _to_items(code: str, row: dict) -> list[dict]:
         ts = x.get("ts")
         pub = ""
         try:
-            pub = time.strftime("%Y-%m-%dT%H:%M:%S",
-                                 time.localtime(int(ts) / 1000.0))
-        except (TypeError, ValueError):
+            # 毫秒时间戳 = 绝对时刻。**必须显式给时区**：原来用 time.localtime()
+            # 出的是「本进程本地墙钟」的朴素串，容器 TZ 一旦不是 +08，
+            # 下游按「朴素=北京」理解就整整差 8 小时。
+            pub = (datetime.fromtimestamp(int(ts) / 1000.0, tz=timezone.utc)
+                   .astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds"))
+        except (TypeError, ValueError, OSError, OverflowError):
             pub = ""
         items.append({
             "url": f"https://xueqiu.com/{uid}/{sid}",

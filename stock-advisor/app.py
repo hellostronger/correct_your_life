@@ -922,9 +922,24 @@ def init_db():
         for attempt in range(3):
             try:
                 with get_conn() as conn, conn.cursor() as cur:
+                    # 2026-12-27：DDL 等锁最多 20 秒，拿不到就放弃这一条。
+                    # 为什么必须有：init_db 是**模块级**执行的，只要有一条
+                    # ALTER 撞上别人持有的锁（哪怕只有一个 idle in transaction
+                    # 的僵尸会话），端口就永远起不来，整套服务下线。
+                    # 2026-12-27 实测事故：估值刷新脚本读完库不提交就去抓网络，
+                    # 连接 idle in transaction 持着 sa_reentry_watch 的锁，
+                    # 把这条 ALTER 堵了 10 分钟以上，18686 拒连。
+                    # 丢一条 DDL 是安全的（幂等，下次启动补建）；端口起不来不安全。
+                    cur.execute("SET lock_timeout TO '20s'")
                     cur.execute(stmt)
                 ok = True
                 _conn_fail = 0
+                break
+            except psycopg2.errors.LockNotAvailable as exc:
+                # 等锁超时：跳过这条 DDL，继续下一条。不算连接级失败。
+                print("[init_db] 等锁超时，跳过该条 DDL: "
+                      + " ".join(stmt.split())[:60], flush=True)
+                last_exc = exc
                 break
             except psycopg2.errors.DuplicateObject:
                 # 并发启动时才会出现：server 进程和一个临时脚本同时 init_db()，
@@ -955,6 +970,7 @@ def init_db():
                 break
     try:
         with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SET lock_timeout TO '20s'")
             _alter_column_widths(cur)
         _migrate_json_if_any()
         _migrate_ts_columns()
@@ -969,7 +985,8 @@ def init_db():
                 print(f"[init_db] 预置策略 {_added} 条", flush=True)
         except Exception as exc:
             print(f"[init_db] 预置策略失败（非致命）: {exc}", flush=True)
-    except (psycopg2.OperationalError, psycopg2.InterfaceError) as exc:
+    except (psycopg2.OperationalError, psycopg2.InterfaceError,
+            psycopg2.errors.LockNotAvailable) as exc:
         print(f"[init_db] post-DDL step failed (non-fatal): {exc}", flush=True)
     _init_analysis_learn_tables()
     return
@@ -1042,6 +1059,7 @@ def _init_analysis_learn_tables() -> None:
             continue
         try:
             with get_conn() as conn, conn.cursor() as cur:
+                cur.execute("SET lock_timeout TO '20s'")
                 cur.execute(stmt)
             conn.commit()
         except Exception as exc:

@@ -326,7 +326,13 @@ def load_closes(conn, codes: list) -> dict:
 
 def ensure_table(conn) -> None:
     with conn.cursor() as cur:
-        cur.execute(oversold.DDL)
+        # 拿不到锁最多等 20 秒：建表失败不该把整个脚本拖死。
+        cur.execute("SET lock_timeout TO '20s'")
+        try:
+            cur.execute(oversold.DDL)
+        except Exception as exc:  # noqa: BLE001
+            print("[hkval] 建表跳过（可能拿不到锁）: %s" % exc, flush=True)
+            return
     conn.commit()
 
 
@@ -375,6 +381,14 @@ def main() -> int:
 
     import psycopg2
     conn = psycopg2.connect(connect_timeout=20, **load_db_conf())
+    # 2026-12-27：读库阶段必须 autocommit，读完立刻断开。
+    # psycopg2 裸连接执行第一条 SELECT 就隐式开事务，不 commit 就一直
+    # idle in transaction **持着锁**。抓 F10 要几十秒到几分钟，这段时间连接
+    # 一直占着 sa_hk_kline 的锁；进程一被杀或网络被掐，PG 侧的会话还会挂到
+    # TCP 超时为止，期间把别人的 ALTER TABLE 堵死
+    # （2026-12-27 生产事故：init_db 卡在 ALTER sa_reentry_watch 上 10 分钟，
+    #  端口起不来，整套服务下线）。
+    conn.autocommit = True
     ensure_table(conn)
     wanted = [c for c in str(args.codes or "").split(",") if c.strip()]
     codes = load_codes(conn, wanted)
@@ -382,6 +396,12 @@ def main() -> int:
         codes = codes[:args.limit]
     print("[hkval] 待算 %d 只港股" % len(codes), flush=True)
     closes = load_closes(conn, codes)
+    # 抓数阶段**完全不连库**：留着连接就是等它自己变僵尸。
+    try:
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+    conn = None
     rows: list = []
     ok_codes = 0
     for i, code in enumerate(codes):
@@ -415,17 +435,14 @@ def main() -> int:
             print("   %s" % (r,), flush=True)
         return 0
     if rows:
-        # 抓 F10 的那几十秒里连接一直空着，生产库会把它掐掉 ->
-        # 写库前必须**重连**（2026-12-27 实测）。
         # 写库走 COPY 进临时表再批量 upsert：实测 executemany 写
         # 28618 行要 15 分钟以上（远程库 + 逐行 upsert + 索引维护），
         # COPY + 一次性 INSERT ... ON CONFLICT 只要几秒。
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
+        # 写库用**新连接**（非 autocommit，COPY 需要事务）。
         conn = psycopg2.connect(connect_timeout=30, **load_db_conf())
         write_rows(conn, rows)
+        conn.close()
+    conn = psycopg2.connect(connect_timeout=30, **load_db_conf())
     with conn.cursor() as cur:
         cur.execute("SELECT count(*), count(DISTINCT code) FROM sa_hk_valuation")
         n = cur.fetchone()

@@ -497,6 +497,30 @@ def _pub_iso(v) -> str | None:
     return _bj_iso(_as_bj(dt))
 
 
+def _parse_dt_offset_aware(s: str) -> datetime | None:
+    """ISO 串 → datetime。**带偏移的按偏移算**；朴素值按北京墙钟理解。
+
+    为什么必须单独抽一个（2026-12-27 实测）：
+    `_normalize_pub_dt` / `_cn_relative_to_iso` 原来都用**未锚定尾部**的正则
+    去匹配「日期+时间」前缀，于是 `2026-10-23T05:03:20.000Z` 这种带偏移的串
+    被解析成「北京 05:03」—— **偏移被静默丢掉，真实时刻早 8 小时**。
+    实测同花顺页面的 JSON-LD 就是这样：
+        "datePublished":"2026-10-23T05:03:20.000Z"   （UTC = 北京 13:03）
+    库里却存成 05:03 ⇒ 整整差 8 小时，交易日归属会错一天。
+
+    规则：**能识别偏移就一定尊重偏移**；识别不了（朴素串）才按北京理解。
+    """
+    t = str(s or "").strip()
+    if not t:
+        return None
+    if t.endswith(("Z", "z")):
+        t = t[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(t)
+    except ValueError:
+        return None
+
+
 # ---------------- 相对时间 → 绝对 ISO（百度新闻只给「6小时前」这种） ----------------
 #
 # 百度新闻搜索的时间是**相对表述**（`6小时前` / `昨天16:23` / `2026年9月30日`），
@@ -541,6 +565,11 @@ def _cn_relative_to_iso(text: str, now: datetime | None = None) -> str | None:
 
     if s in ("刚刚", "刚才", "just now"):
         return _bj_iso(now)
+    # 带偏移的 ISO：偏移必须被尊重。原来这里只认「不带偏移」的朴素串，
+    # 凡是带 Z / ±HH:MM 的都返回 None ⇒ **一条真实新闻被白丢**（不是错，是没了）。
+    _dt = _parse_dt_offset_aware(s)
+    if _dt is not None and _dt.tzinfo is not None:
+        return _bj_iso(_dt)
     for pat, fn in _REL_PATTERNS:
         m = pat.match(s)
         if m:
@@ -574,11 +603,12 @@ def _cn_relative_to_iso(text: str, now: datetime | None = None) -> str | None:
         except ValueError:
             return None
 
-    # 裸 HH:MM（百度结果里出现过），按今天算；跨天的给不出日期就不给
-    m = re.match(r"^(\d{1,2}):(\d{2})$", s)
-    if m:
-        return _bj_iso(now.replace(hour=int(m.group(1)), minute=int(m.group(2)),
-                                   second=0, microsecond=0))
+    # 裸 HH:MM（百度结果里出现过）：**没有日期就不能猜**。
+    # 原来按「抓取当天」算 ⇒ 一条昨天深夜的稿子会被记成今天凌晨，
+    # 交易日归属直接错一天。返回 None → 交给 backfill 去页面/正文抽真日期，
+    # 抽不到按铁律丢弃（宁可少，也不要错的）。
+    if re.match(r"^\d{1,2}:\d{2}$", s):
+        return None
     return None
 
 
@@ -637,6 +667,12 @@ def _normalize_pub_dt(raw: str) -> str | None:
             return _bj_iso(datetime.fromtimestamp(int(s) / 1000.0, tz=timezone.utc))
         except (ValueError, OSError, OverflowError):
             return None
+    # 带偏移的 ISO（'Z' / '+08:00' / '+00:00'）：**偏移必须被尊重**。
+    # 原来直接落到下面那条未锚定的正则，尾部偏移被静默丢弃 ⇒
+    # UTC 的 datePublished 被当成北京时间 ⇒ 真实时刻早 8 小时。
+    _dt = _parse_dt_offset_aware(s)
+    if _dt is not None:
+        return _bj_iso(_dt)
     # ISO / 常见分隔
     m = re.match(r'^(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})日?'
                  r'(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?', s)
@@ -2048,6 +2084,8 @@ def save_to_db(items: list[dict], related_map: dict[str, list[str]] | None = Non
     skipped_no_time = 0
     skipped_bad_time = 0
     skipped_too_old = 0
+    skipped_dup_title = 0
+    skipped_future = 0
     new_embed: list[tuple[str, str]] = []  # 本轮真正新入库的 (url, title)，
     # 事务提交后统一算标题向量（避免在事务里调外部网关拖长锁窗口）
     now = _bj_now()
@@ -2062,7 +2100,22 @@ def save_to_db(items: list[dict], related_map: dict[str, list[str]] | None = Non
     # 先试着从正文抽发布时间；抽不到的在下面被丢弃。
     # 「抓取时间不等于发布时间」—— 用户 2026-10-08 定的规矩。
     _bf = backfill_publish_times(items)
+    # 同文异址去重（2026-12-27 补）：同一篇文章常有多个 URL 变体
+    # （移动版 / 子域 / http-https），`ON CONFLICT (url)` 挡不住 ⇒
+    # 实测同花顺一篇港股收评落了 3 行、时间戳互相矛盾（13:19 / 17:57 / 00:50）。
+    # 这里按「标题 + 12 小时窗口」判重：**已有的行保留不覆盖**
+    # （宁可留一条可能不准的，也不用新值去污染旧行），只跳过新来的重复。
+    seen_titles: dict = {}
     with _db() as conn, conn.cursor() as cur:
+        _titles = sorted({(it.get("title") or "").strip() for it in items
+                          if (it.get("title") or "").strip()})
+        if _titles:
+            cur.execute("SELECT title, publish_time FROM sa_news WHERE title = ANY(%s)",
+                        (_titles,))
+            for _t, _pt in cur.fetchall():
+                _d = _as_bj(_pt)
+                if _d is not None:
+                    seen_titles.setdefault(_t, []).append(_d)
         for it in items:
             # 时效闸门（2026-10-08 用户定的规矩）：**没有发布时间就不用**。
             # 原来这里是「publish_time 为 None 不过滤，宁可保留（下游按 fetched_at
@@ -2089,6 +2142,21 @@ def save_to_db(items: list[dict], related_map: dict[str, list[str]] | None = Non
             # 上游任何一个调用方漏了偏移，都会被 PG 按会话时区（UTC）解释成
             # 「晚 8 小时」，而这里是把关的最后一道（2026-10-28 修）。
             pub_iso = _bj_iso(pub_dt)
+            # 未来时间闸（2026-12-27 补）：**写入侧原来没有这道闸** ——
+            # 页面抽取路径有（extract_publish_time），但渠道直接给的时间没有 ⇒
+            # 垃圾站给的未来日期能进库（实测生产库里有 2031-10-12 的行）。
+            # 门槛给 24 小时：公告类「落款日期=次日 00:00」不受影响。
+            if pub_dt > now + timedelta(hours=24):
+                skipped_future += 1
+                continue
+            # 同文异址判重（标题 + 12 小时窗口）：只留第一条
+            _key = (it.get("title") or "").strip()
+            if _key:
+                if any(abs((pub_dt - d).total_seconds()) <= 12 * 3600
+                       for d in seen_titles.get(_key, [])):
+                    skipped_dup_title += 1
+                    continue
+                seen_titles.setdefault(_key, []).append(pub_dt)
             # 时效闸门按**条目类别**取窗口：普通新闻 7 天，状态类 180 天。
             limit_days = event_max_age_days if it.get("_event") else max_age_days
             if (now - pub_dt).days > limit_days:
@@ -2118,11 +2186,13 @@ def save_to_db(items: list[dict], related_map: dict[str, list[str]] | None = Non
     _save_relations(related_map or {})
     # 丢弃必须**可见**：静默丢一半新闻会让人以为「今天没新闻」，
     # 而实际是「抽不到发布时间的被丢了」—— 这正是原来查不出来的原因。
-    if (skipped_no_time or skipped_bad_time or skipped_too_old) and items:
+    if (skipped_no_time or skipped_bad_time or skipped_too_old or skipped_dup_title
+        or skipped_future) and items:
         print("[news] 入库过滤：新增 %d，丢弃 无时间 %d / 时间不可解析 %d / 超过%d天 %d"
-              "（backfill 抽取 %d）"
+              " / 同文异址重复 %d / 未来时间 %d（backfill 抽取 %d）"
               % (inserted, skipped_no_time, skipped_bad_time, max_age_days,
-                 skipped_too_old, _bf.get("extracted", 0)), flush=True)
+                 skipped_too_old, skipped_dup_title, skipped_future,
+                 _bf.get("extracted", 0)), flush=True)
     return inserted
 
 
@@ -2390,6 +2460,12 @@ def _save_topic_items(items: list[dict]) -> int:
                 senti = (it.get("sentiment") or "").strip()
                 if not url or not title:
                     continue
+                pub = _pub_iso(it.get("publish_time"))
+                if not pub:
+                    # 没有真值就不写。写 NULL 会让下游 `COALESCE(publish_time,
+                    # fetched_at)` 把它当成「刚抓到的新闻」⇒ 旧闻变新消息
+                    # （2026-10-08 那次事故的同一类）。宁可少，也不要错的。
+                    continue
                 cur.execute(
                     """INSERT INTO sa_news
                        (code, title, url, source, media, publish_time,
@@ -2397,7 +2473,7 @@ def _save_topic_items(items: list[dict]) -> int:
                        VALUES (%s,%s,%s,%s,%s,%s, now(), %s, %s)
                        ON CONFLICT (url) DO NOTHING""",
                     (TOPIC_CODE, title, url, source, media,
-                     _pub_iso(it.get("publish_time")), senti, it.get("topic") or ""))
+                     pub, senti, it.get("topic") or ""))
                 new_n += cur.rowcount or 0
     return new_n
 
