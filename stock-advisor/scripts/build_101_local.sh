@@ -97,7 +97,10 @@ files = list(root.glob('*.py')) + list(root.glob('mcp/*.py')) + list(root.glob('
 bad = []
 for p in files:
     try:
-        ast.parse(p.read_text(encoding='utf-8', errors='replace'))
+        # utf-8-sig：镜像里有些文件带 BOM（U+FEFF），直接 utf-8 读会报
+        # invalid non-printable character —— 那是**误报**，不是语法错。
+        src = p.read_text(encoding='utf-8-sig', errors='replace').lstrip('\ufeff')
+        ast.parse(src)
     except SyntaxError as e:
         bad.append('%s: %s' % (p, e))
 print('checked', len(files), 'files')
