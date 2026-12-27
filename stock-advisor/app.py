@@ -109,6 +109,7 @@ import oversold
 import risk_rules
 import stock_picker
 import hk_sector
+import picker_advice
 import selfcheck
 import broker_cash
 import holding_metrics
@@ -829,6 +830,13 @@ def init_db():
         ddl += oversold.DDL
     except Exception as exc:
         print(f"[init_db] 港股估值表 DDL 跳过: {exc}", flush=True)
+    # 选股建议留痕 + 事后评估（2026-12-28，用户「按照自闭环补充一下」）：
+    # sa_picker_advice（每天的 buy/watch/avoid 原样落盘）+ sa_picker_outcome（T+N 结果）。
+    # 没有建议留痕就永远算不出「建议胜率」，也回答不了「哪个分项真的有用」。
+    try:
+        ddl += picker_advice.DDL
+    except Exception as exc:
+        print(f"[init_db] 选股建议留痕 DDL 跳过: {exc}", flush=True)
     # 微信延迟出站队列（2026-12-26）：出站被服务端收回时先排队，不丢消息。
     try:
         ddl += wx_outbox.DDL
@@ -13644,6 +13652,81 @@ def stock_picker_backtest():
             "rule": bt.get("rule") or "",
             "data_range": bt.get("data_range") or "",
             "disclaimer": stock_picker.DISCLAIMER}
+
+
+# ---------------- 选股建议留痕 / 事后评估（picker_advice.py，2026-12-28） ----------------
+# 🔴 只写 sa_picker_advice / sa_picker_outcome 两张表，绝不碰成交、持仓、现金。
+#    「建议 ≠ 下单」这条纪律在这里同样成立；也**不自动改权重**（报告只给人看）。
+
+
+def _picker_advice_conf() -> dict:
+    """建议留痕/评估的配置（顶层 picker_advice 段）。读不到用模块默认值。"""
+    return _conf_section("picker_advice") or {}
+
+
+def _picker_bench_series(market: str) -> dict:
+    """基准指数日线 {date: close}（A 股沪深300 / 港股恒生）。
+
+    取不到就返回 {} —— 评估会把 alpha 留空，**不编数字**。
+    """
+    sym = {"a": "sh000300", "hk": "hkHSI"}.get(str(market or "a").lower(), "sh000001")
+    out: dict = {}
+    try:
+        for line in _em_kline_fields(sym, 400, "f51,f53"):
+            parts = str(line).split(",")
+            if len(parts) < 2:
+                continue
+            d = parts[0][:10]
+            v = _to_float(parts[1])
+            if d and v:
+                out[d] = v
+    except Exception as exc:                            # noqa: BLE001
+        print("[picker-advice] 基准日线失败(%s): %s" % (sym, str(exc)[:120]), flush=True)
+    return out
+
+
+@app.post("/api/stock-picker/advice/record")
+def picker_advice_record():
+    """跑一轮选股并把**全池**判定落库（建议留痕）。只写建议表，不碰成交/持仓。"""
+    conf = stock_picker.conf_of(_picker_conf())
+    deps = _picker_deps(conf, run_backtest=False)
+    ctx = stock_picker.collect(deps, conf)
+    # 留痕要全池：只留 top_n 会让 avoid/watch 样本系统性缺失，事后没法做对照
+    conf["top_n"] = 100000
+    res = stock_picker.build_result(ctx, conf)
+    items = res.get("candidates") or []
+    as_of = (res.get("as_of") or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        out = picker_advice.record_advice(conn, as_of, items, _picker_advice_conf())
+    return {"ok": True, "record": out, "n_items": len(items),
+            "disclaimer": stock_picker.DISCLAIMER}
+
+
+@app.post("/api/stock-picker/advice/evaluate")
+def picker_advice_evaluate(limit: int = 0):
+    """对已到期的建议算 T+N 结果（含双边成本 + 相对基准 alpha）。幂等，可重跑。"""
+    with get_conn() as conn:
+        out = picker_advice.evaluate(conn, bench_series=_picker_bench_series,
+                                     conf=_picker_advice_conf(),
+                                     limit=int(limit) or None)
+    return {"ok": True, "evaluate": out}
+
+
+@app.get("/api/stock-picker/advice/stats")
+def picker_advice_stats(days: int = 0):
+    """建议胜率：按 horizon × 市场 × 动作分组，带 95% 区间。"""
+    with get_conn() as conn:
+        out = picker_advice.stats(conn, _picker_advice_conf(), days=int(days) or 0)
+    return {"ok": True, "stats": out,
+            "note": "buy 看净收益>0；avoid 看净收益<0（躲对了）；watch 不判胜负。"}
+
+
+@app.get("/api/stock-picker/advice/report")
+def picker_advice_report(horizon: int = 10):
+    """分项有效性报告：哪个分项真的有用 —— 给手动调权重用，系统不自动改。"""
+    with get_conn() as conn:
+        out = picker_advice.component_report(conn, _picker_advice_conf(), horizon=int(horizon))
+    return {"ok": True, "report": out}
 
 
 @app.post("/api/paper/strategies/scan")

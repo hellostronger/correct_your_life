@@ -1,0 +1,18 @@
+# 选股建议留痕 + 事后评估（2026-12-28）
+# 🔴 还没装到 101 —— 装法：把本文件放到宿主 /etc/cron.d/sa-picker-advice
+#    （属主 root，权限 0644），日志目录 /opt/stock-advisor-data/logs/ 要先存在。
+#
+# 为什么是这两个点：
+#   · A 股日K 16:40 同步、港股日K 23:40 才落库（实测 fetched_at = 23:33）
+#     ⇒ 建议必须等**两个市场当日日K都落库**再留痕，否则评估入场价会取不到；
+#   · 评估放在记录之后 10 分钟，同一轮里就能把刚到期的那批算掉。
+#
+# 🔴 留痕那一步会跑**全池**打分（约 120 只）。AGENTS.md 里记着「全池一轮 >10 分钟、
+#    行情服务会被打出 30~40s read timeout」—— 那是**每 N 分钟一轮**的接回监控踩到的；
+#    这里一天只跑一次，但首跑请看日志确认耗时，超时就拆市场或加缓存。
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+
+45 23 * * 1-5 root flock -n /tmp/sa-picker-advice.record docker exec stock-advisor curl -fsS -m 1800 -X POST http://127.0.0.1:8686/api/stock-picker/advice/record >> /opt/stock-advisor-data/logs/picker_advice.log 2>&1
+
+55 23 * * 1-5 root flock -n /tmp/sa-picker-advice.eval docker exec stock-advisor curl -fsS -m 1800 -X POST http://127.0.0.1:8686/api/stock-picker/advice/evaluate >> /opt/stock-advisor-data/logs/picker_advice.log 2>&1

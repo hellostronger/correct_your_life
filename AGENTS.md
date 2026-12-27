@@ -6157,6 +6157,74 @@ min_interval,timeout,url,keywords,max_keywords,time_range}` +
 |---|---|
 | `test_xq_wire.py`（离线 112 项，全 Fake：桩掉 `XB.search` + `NF.requests.get`）| 全过。含「桥坏了不写健康度（兜底必须还活着）」「桥填满名额就**根本不该查** SearXNG（是成本不是运气）」「一轮只记**一条**失败」「两条都没资格 → 不写健康度」「空返打印原因但不记失败」「AST：两个路径函数 `_mark_fail`/`_mark_ok` **调用节点数 = 0**、聚合层恰好 1 条 fail」「prefetch 在循环之前」「symbol_of 13 个市场格式」「`PUT /api/config` 是 update 合并」「config.yaml 的 xueqiu 段每个键都在 schema 里（`unknown=[]`）」「schema 默认值 == `xq_bridge.DEFAULTS`」|
 | `test_xueqiu.py`（真网络 26 项）| 全过。B/C/D 测 SearXNG 那条路的过滤；H 测桥的**契约**（出货 → 标签/时间/URL/相关性；被封 → `alive=False` 且原因点名是桥）|
+
+---
+
+### 🔁 选股建议留痕 + 事后评估 + 分项有效性报告（2026-12-28，用户「按照自闭环补充一下」）
+
+**背景**：`stock_picker` 的 buy/watch/avoid 是**每次现场算、算完就没了**
+（`/api/stock-picker/scan` 是 GET、只读、不落库）⇒ 系统永远回答不了
+「这套建议到底准不准」；而页面上的回测胜率验证的是「60 日动量 + 截面低 PE」规则，
+**不是**实际打分的五分项规则 —— 数字与建议之间没有因果链。
+
+**用户裁决（两条，别自作主张改）**
+1. 闭环终点 = **落库 + 事后评估 + 分项有效性报告**，**权重仍由用户手动改**。
+   不做自动调权 —— 样本外没验证过就自动改权重，等于拿历史噪声调参，
+   而这条链会直接影响实盘建议。
+2. 成本 = **按市场规则自动估算**，不改 `sa_trades`（不要求补录历史费用）。
+
+**新增文件**
+
+| 文件 | 作用 |
+|---|---|
+| `stock-advisor/picker_advice.py` | 纯逻辑 + DB 层（不 import app、不联网）：DDL / 留痕 / 评估 / 统计 / 分项报告 |
+| `stock-advisor/picker_advice_test.py` | 53 项离线回归（FakeConn，不碰真库不联网） |
+| `deploy/cron/sa-picker-advice` | 🔴 **还没装到 101**，需放到宿主 `/etc/cron.d/` |
+
+**两张新表**
+- `sa_picker_advice`：每天每只票一条 —— action / score / confidence / price / held
+  + `comps`（**含 missing 分项**，对照组不能丢）+ gates / reasons / why。
+  唯一键 `(as_of, code)` ⇒ 重跑是覆盖，不是长重复行。
+- `sa_picker_outcome`：一条建议 × 一个 horizon 一行 —— 入/出场收盘价、毛/成本/净收益、
+  基准与 alpha、win。主键 `(advice_id, horizon)`。
+
+**四个端点**
+`POST /api/stock-picker/advice/record`（跑一轮打分并落**全池**判定）、
+`POST .../evaluate`（算已到期的 T+N）、`GET .../stats`（建议胜率）、
+`GET .../report`（分项有效性）。
+
+**口径（写死，别改）**
+- 入/出场价一律用**库里日K收盘价**，不用留痕时的实时报价（实时价会漂，重算对不上）；
+- 净收益 = 毛收益 − **双边**成本（A 股 3+8 bps、港股 13+13 bps）。
+  🔴 这是**估算值，不是券商真实费率**，最低佣金（5 元 / 50 港元）未建模，
+  可在 `picker_advice.cost_bps` 覆盖；
+- 胜负方向按建议定：**buy** 净收益>0 算赢；**avoid** 净收益<0 才算「躲对了」；
+  **watch** 不判胜负，只报平均收益；
+- 基准取不到 ⇒ alpha 留 NULL，**不填 0**；未来交易日不够 ⇒ 该 horizon 留空、下次再算，
+  **绝不写半截**；
+- 胜率一律带 **Wilson 95% 区间**；样本 < `min_samples` 时仍给区间但标注
+  「区间很宽，别当结论」。
+
+**这轮踩到的坑**
+1. 🔴 **待办查询只按「最大 horizon」筛会漏补**：第一版用
+   `NOT EXISTS (... horizon = max)`，结果「T+20 算过、T+5 当时缺数据」的建议
+   永远补不上。改成带出每条建议**已有**的 horizon、Python 侧算 `need`
+   （`picker_advice.evaluate`），并补了回归测试。
+2. 🔴 **`config_schema.py` 新增段漏了收尾 `},`** ⇒ 后面的 `hk_sector` 段被吞进新段，
+   `py_compile` 报 `'{ was never closed`。
+   **改完 schema 必须 `python -m py_compile` + 查 `field_index()`**。
+3. `config_schema.py` 是**双换行**（每行后跟空行）、`app.py` 是纯 LF —— 插入内容要各自匹配，
+   锚点必须校验命中次数 == 1 再写。
+4. 配置页写的是**点号键**（`cost_bps.a.buy`）→ 落进 config.yaml 是嵌套 dict；
+   而 `horizons` 在配置页是**逗号串**，模块 `conf_of` 必须兼容 str（第一版只认 list）。
+
+**未验证 / 待办**
+- 🔴 **cron 没装、四个端点没在 101 上跑过**。本地只做了 `py_compile` + 53 项离线测试
+  + schema 加载检查（`picker_advice` 8 个字段、40 个段、`hk_sector` 未受影响）；
+- 留痕那步跑**全池**打分（约 120 只）—— 本文件记过「全池一轮 >10 分钟、行情服务被打出
+  30~40s read timeout」。那是**每 N 分钟一轮**的接回监控踩到的，这里一天只跑一次，
+  但首跑务必看日志耗时，超时就拆市场或加缓存；
+- 样本要攒够才有意义：按每天约 120 条建议算，T+20 的完整样本要等 20 个交易日。
 | 回归 | `test_event_rescue` 13 / `test_pub_extract` 26 / `test_time_parse` `NO_GAP` 全过；`news_fetcher.py` `ast.parse` OK |
 | 真实 E2E | 本机桥：00100 + 解禁/禁售 → 6 条，最新 2026-10-20T17:07，全带真实发布时间与文章页 URL；101 桥：`桥captcha：雪球风控` → 退回 SearXNG、渠道未被冷却 |
 
@@ -12117,3 +12185,16 @@ H3-Image 的 HF 模型仓库 **11-03 14:34:36** 就建好了（比 GitHub 仓库
 - `wx_chat.py` / `wx_commands.py` —— 工具清单、路由硬规则、4 条新指令
 - `wx_commands_test.py`（新）—— 指令归一化 + 分发 + 文案口径（27 项）
 - `scripts/data_freshness_check.py`（重写为 CLI 壳）/ `scripts/sync_*.py`（改用 `data_freshness`）；`scripts/_calendar.py` 删除
+
+#### 🔴 共享仓库里「新建文件不提交 = 下一次发版就没了」（2026-12-28 02:22 实测）
+
+并发会话发版时：它提交 `app.py` 会把**工作区版本**一起提交（我改的 app.py 因此进了 HEAD），
+但**它构建镜像时取的是「已提交」的文件** ⇒ **只 `git add` 没提交的新建文件不会进镜像**。
+实测：02:22 重建容器后，我新建的 `event_calendar.py` 与 `scripts/event_calendar.py` 直接消失，
+而 app.py 的改动还在。
+
+⇒ **纪律：新增文件必须提交**（`git commit -- <我这批路径>`，不碰别人的 WIP）。
+同理，`docker cp` 进容器的文件也活不过一次重建 —— **容器不是存放点，git 才是**。
+
+**这次事故的正面价值**：防御式导入真的救了场 —— 模块不在镜像里时容器**没有下线**，
+只有对应接口返回「模块未装载」；若当初写的是硬 import，就是**整服务起不来**。
