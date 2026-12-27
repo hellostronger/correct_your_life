@@ -1,6 +1,7 @@
-name: perf-crossborder
 # 临时工具：测「GitHub runner -> 中国大陆云主机」的跨境上传速度。
 # 101 在腾讯云上海 ap-shanghai，与 TCR 同地域 ⇒ 用它做 TCR 上传速度的代理指标。
+# 2026-12-27 实测结论：跨境上行只有 ~6~13 KB/s，与 101->ghcr 的 11.7 KB/s 同量级
+# ⇒ 「换到国产源」不解决跨境问题，唯一可行的是「跨境只传变更包」。
 on:
   push:
     paths:
@@ -9,6 +10,7 @@ on:
 jobs:
   perf:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -26,23 +28,24 @@ jobs:
             curl -s --max-time 25 -o /dev/null -w "http=%{http_code} dns=%{time_namelookup}s tls=%{time_appconnect}s total=%{time_total}s\n" "https://$H/v2/" || echo "(fail)"
           done
 
-      - name: measure upload runner -> 101 (Shanghai) 100MB
+      - name: measure upload runner -> 101 (Shanghai) 20MB
         run: |
           set -e
-          head -c 104857600 /dev/urandom > /tmp/blob100.bin
-          T0=$(date +%s.%N)
-          scp -i ~/.ssh/id_ed25519 /tmp/blob100.bin root@101.43.25.101:/tmp/_perf_blob.bin
-          T1=$(date +%s.%N)
-          echo "UPLOAD_100MB_SECONDS=$(echo "$T1 - $T0" | bc)"
-          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "stat -c 'REMOTE_SIZE=%s' /tmp/_perf_blob.bin"
-          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "printf '' > /tmp/_perf_blob.bin"
+          head -c 20971520 /dev/urandom > /tmp/blob.bin
+          T0=$(date +%s)
+          timeout 900 scp -i ~/.ssh/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+              /tmp/blob.bin root@101.43.25.101:/tmp/_perf_blob.bin || echo "(scp 超时/失败)"
+          T1=$(date +%s)
+          echo "UPLOAD_20MB_SECONDS=$((T1-T0))"
+          ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes root@101.43.25.101 "stat -c 'REMOTE_SIZE=%s' /tmp/_perf_blob.bin; printf '' > /tmp/_perf_blob.bin"
 
       - name: measure download 101 -> runner (反向)
         run: |
           set -e
-          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "head -c 52428800 /dev/urandom > /tmp/_perf_dl.bin"
-          T0=$(date +%s.%N)
-          scp -i ~/.ssh/id_ed25519 root@101.43.25.101:/tmp/_perf_dl.bin /tmp/dl50.bin
-          T1=$(date +%s.%N)
-          echo "DOWNLOAD_50MB_SECONDS=$(echo "$T1 - $T0" | bc)"
-          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "printf '' > /tmp/_perf_dl.bin"
+          ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes root@101.43.25.101 "head -c 20971520 /dev/urandom > /tmp/_perf_dl.bin"
+          T0=$(date +%s)
+          timeout 600 scp -i ~/.ssh/id_ed25519 -o BatchMode=yes \
+              root@101.43.25.101:/tmp/_perf_dl.bin /tmp/dl.bin || echo "(scp 超时/失败)"
+          T1=$(date +%s)
+          echo "DOWNLOAD_20MB_SECONDS=$((T1-T0))"
+          ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes root@101.43.25.101 "printf '' > /tmp/_perf_dl.bin"
