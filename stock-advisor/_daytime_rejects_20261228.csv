@@ -1,0 +1,63 @@
+﻿id,code,source,stored_hk,page_hk,kind,url,title
+2511725,02513,baidu,2026-12-25 21:09:00,2026-12-25 00:00:00,date_only_no_write,https://www.donews.com/news/detail/8/6844624.html,智谱ZCode推圣诞Token礼包:每人1亿Token限时领取
+2495149,02513,baidu,2026-12-23 19:04:00,2026-12-23 00:00:00,date_only_no_write,http://news.10jqka.com.cn/20261223/c683200855.shtml,...刊发牛熊证补充上市文件 拟发行三系列牛证挂钩MiniMax及智谱华章
+2495169,02513,baidu,2026-12-23 14:38:00,2026-12-23 00:00:00,date_only_no_write,https://finance.china.com.cn/industry/company/20261223/6330942.shtml,"独立机构:Anthropic内部AI监督机制存在漏洞,智能体或可绕过监控"
+2495152,02513,baidu,2026-12-22 17:51:00,2023-05-16 00:00:00,reject_too_old,https://field.10jqka.com.cn/20261222/c683152791.shtml,智谱AI概念12月22日收跌2.81%:三六零涨5.02% 成分股一览
+2471171,02513,baidu,2026-12-21 14:59:00,2026-12-18 00:00:00,date_only_no_write,http://news.10jqka.com.cn/20261221/c683090033.shtml,“是时候抛弃Claude了”:Anthropic如何在一夜之间把开源社区逼成...
+2439609,02513,baidu,2026-12-21 11:31:13,2026-12-21 00:00:00,date_only_no_write,https://www.jiemian.com/article/15469410.html,"谷歌发布新模型Gemini Helium,编程成本再降三成,科创100ETF博时..."
+2439608,02513,baidu,2026-12-21 11:31:13,2026-12-21 00:00:00,date_only_no_write,https://finance.eastmoney.com/a/202612213960087593.html,"腾讯混元发布新一代图像模型Hy Image3.5,国证港股通科技指数强势..."
+2484240,02513,baidu,2026-12-20 18:10:00,2026-12-19 00:00:00,date_only_no_write,https://www.tmtpost.com/agent/ai-article?id=24786,谷歌正在重做Gemini的模型入口
+2503746,00100,searxng,2026-12-20 14:50:09,2026-12-24 00:00:00,date_only_no_write,https://aihot.news/minimax-reset,MiniMax 额度重置监控：今天重置了吗、几点生效 · AIHOT
+2468407,02513,baidu,2026-12-20 08:33:00,2026-12-03 00:00:00,date_only_no_write,https://www.yicai.com/news/103498170.html,AI周报|苹果智能首批功能在国内推出;谷歌一周发布五款模型
+2473814,02513,baidu,2026-12-20 08:22:00,2026-12-20 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261220/c683065929.shtml,...订单遭掉包;微软确认推进Win11优化;27.88万元起新蔚来ET5T发布
+2415764,02513,searxng,2026-12-20 05:34:49,2026-12-20 00:00:00,date_only_no_write,https://xh.xhby.net/pc/layout/202612/20/node_1.html,新华日报
+2439612,02513,baidu,2026-12-19 11:54:00,2026-12-27 00:00:00,reject_after_fetch,https://www.gamersky.com/news/202612/2274805.shtml,GPT新模型演示 质感拉满还能实时互动
+2418439,02513,baidu,2026-12-19 11:46:00,2026-06-22 00:00:00,reject_too_old,https://www.techweb.com.cn/ucweb/news/id/2981460,"智谱授出84.1万股H股激励奖励,每股0.1元卖给员工"
+2418440,02513,baidu,2026-12-19 10:42:00,2026-12-18 00:00:00,date_only_no_write,http://hkstock.cnfol.com/gangguzixun/20261219/32450402.shtml,智谱(02513)授出涉及合共约84.1万股H股的奖励
+2417078,02513,baidu,2026-12-19 10:29:00,2026-12-27 00:00:00,reject_after_fetch,https://www.gamersky.com/news/202612/2274776.shtml,谷歌AI新模型发布!输出Token减少40% 编程速度翻倍
+2414464,02513,baidu,2026-12-19 09:42:00,2026-12-19 00:00:00,date_only_no_write,https://www.huxiu.com/ainews/17083.html,"OpenAI 28小时为Etched打造Kimi K3内核,性能达高水平"
+2423711,02513,baidu,2026-12-19 04:58:00,2026-12-21 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261219/c683059041.shtml,美股Anthropic盘中涨超10% 市值突破2万亿美元
+2453937,02513,searxng,2026-12-19 00:00:00,2026-12-19 00:00:00,date_only_no_write,http://www.81.cn/yw_208727/16506910.html,大国元首外交，跨山越海再谱新篇 - 中国军网
+2418441,02513,baidu,2026-12-18 22:46:00,2026-12-18 00:00:00,date_only_no_write,https://www.donews.com/news/detail/8/6804656.html,智谱12月18日授出84.1万股H股员工激励奖励
+2418442,02513,baidu,2026-12-18 22:37:00,2026-12-18 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261218/c683058156.shtml,"智谱:根据 2026 年度股份激励计划授予 84.1 万股 H 股的奖励,购买..."
+2439571,02513,baidu,2026-12-18 12:29:24,2026-12-18 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/hks/20261218/c683057784.shtml,智谱授出涉及合共约84.1万股H股的奖励
+2439565,02513,baidu,2026-12-18 12:29:24,2026-12-18 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/hks/20261218/c683058156.shtml,"智谱:根据 2026 年度股份激励计划授予 84.1 万股 H 股的奖励,购买..."
+2439572,02513,baidu,2026-12-18 12:29:24,2025-02-11 00:00:00,reject_too_old,https://field.10jqka.com.cn/20261218/c683049732.shtml,智谱AI概念12月18日收跌1.68%:贝瑞基因涨5.38% 成分股一览
+2469822,02513,baidu,2026-12-18 11:39:24,2026-12-18 00:00:00,date_only_no_write,https://www.tmtpost.com/agent/ai-article/24715,Anthropic用1亿美元验证AI生物学假说
+2457670,02513,baidu,2026-12-18 02:32:13,2026-12-18 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261218/c683057784.shtml,智谱授出涉及合共约84.1万股H股的奖励
+2413499,000158,searxng,2026-12-17 20:20:28,2022-11-24 21:19:00,reject_too_old,https://lzacg.app/306,公告板(2026/4/9更新)-量子ACG
+2446151,02513,baidu,2026-12-17 17:35:55,2026-12-17 00:00:00,date_only_no_write,https://g.pconline.com.cn/x/2187/21876645.html,阿里新模型HappyWan推动MaaS ARR突破300亿元 视频模型收入暴增250%
+2424376,00100,searxng,2026-12-17 15:29:59,2026-12-17 00:00:00,date_only_no_write,https://theaibriefyt.com/workflows/minimax-h3-on-4gb-vram-fitq,MiniMax H3 on 4GB VRAM (FITQ) ComfyUI workflow · The AI Brief
+2416432,00100,searxng,2026-12-17 15:29:59,2026-12-17 00:00:00,date_only_no_write,https://theaibriefyt.com/guides/minimax-h3-fitq-4gb,"MiniMax H3 on a 4 GB GPU with FITQ: Every Prompt, Setting and..."
+2414452,02513,searxng,2026-12-17 12:47:12,2024-11-13 18:03:18,reject_too_old,https://www.xinhuaedu.cn/android/9651nkwqgg.html,懒饭APP下载安装-懒饭最新版下载v3.0.2 - 新华手游
+2465853,02513,searxng,2026-12-17 12:15:49,2026-12-27 20:00:00,reject_after_fetch,https://www.autohome.com.cn/news/202612/1319083.html,【图】权益价31.98... | 汽车之家
+2407272,02513,searxng,2026-12-16 22:06:01,2026-12-17 00:00:00,date_only_no_write,https://ip.net.coffee/claude/news/20261217a.html,四州把 Anthropic 告上联邦法院，要求先证明安全再放新模型 - Net.Coffee
+2398919,02513,baidu,2026-12-16 21:13:00,2025-12-30 00:00:00,reject_too_old,https://stock.10jqka.com.cn/20261216/c682962495.shtml,迅策启动A股上市背后:智谱、MiniMax们为何集体转向A股?
+2417094,02513,baidu,2026-12-16 19:41:18,2026-12-15 00:00:00,date_only_no_write,https://www.donews.com/news/detail/8/6801726.html,"阿里发布世界模型HappyOyster1.5,支持1秒响应实时文本指令"
+2415052,300058,searxng,2026-12-16 15:52:48,2026-12-14 00:00:00,date_only_no_write,https://www.rqqpptajeet.cc/heiliao-chigua/18917712294,大城县楠衣橱 女老板 49...
+2427778,09696,searxng,2026-12-16 11:10:58,2026-12-14 00:00:00,date_only_no_write,https://air.fesxcmur.cc/heiliao-chigua/18917712294,大城县楠衣橱 女老板 49...
+2406091,02513,baidu,2026-12-16 00:00:00,2026-12-16 00:00:00,date_only_no_write,https://www.tmtpost.com/agent/ai-article?id=24646,Anthropic与Arm押注物理AI通用控制层
+2415089,00100,searxng,2026-12-16 00:00:00,2026-12-16 00:00:00,date_only_no_write,https://xnews.jin10.com/details/237637,金十数据全球财经早餐 | 2026年12月16日-市场参考-金十数据
+2396398,02513,baidu,2026-12-15 20:32:00,2026-12-14 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/hks/20261215/c682912678.shtml,摩根大通拟发行4只可赎回牛熊证 挂钩小米、美团、阿里巴巴及智谱...
+2395055,02513,baidu,2026-12-15 20:16:00,2026-12-15 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261215/c682911934.shtml,华泰金融控股(香港)拟发行3只牛熊证 挂钩比亚迪、智谱华章及汇丰...
+2478392,00100,searxng,2026-12-15 16:49:22,2026-12-03 00:00:00,date_only_no_write,https://theaibriefyt.com/workflows/minimax-h3-camera-control,MiniMax H3 Camera Control ComfyUI workflow · The AI Brief
+2385188,02513,baidu,2026-12-15 13:27:00,2026-12-15 00:00:00,date_only_no_write,https://finance.eastmoney.com/a/202612153955641112.html,"DeepSeek更新Flash模型,“国模国芯”协同持续深化,科创100ETF博时..."
+2411510,02513,searxng,2026-12-15 13:24:28,2026-12-01 00:00:00,date_only_no_write,https://lw.news.cn/20261201/393b453366da4dd2b25fad4306ca4f9c/c.html,推动词元交易量质齐升-瞭望周刊社
+2386621,02513,baidu,2026-12-15 09:05:00,2026-12-15 00:00:00,date_only_no_write,http://www.xinhuanet.com/tech/20261215/838c352ca70a4fcb8d3ddcc2ce6e6d3c/c.html,工信部:规范互联网数据中心业务计费管理
+2398920,02513,baidu,2026-12-15 03:25:07,2026-12-14 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/20261215/c682912678.shtml,摩根大通拟发行4只可赎回牛熊证 挂钩小米、美团、阿里巴巴及智谱...
+2391635,02513,baidu,2026-12-15 00:00:00,2026-12-15 00:00:00,date_only_no_write,https://finance.eastmoney.com/a/202612153955096368.html,字节跳动发布新一代3D生成大模型Seed3D 3.0;视频大模型“价格战...
+2364217,02513,baidu,2026-12-14 15:50:00,2026-12-18 00:00:00,reject_after_fetch,http://news.10jqka.com.cn/20261214/c682847864.shtml,阿里云发布大模型服务平台百炼DeepSeek模型闲时策略调整
+2445460,00100,searxng,2026-12-14 13:29:44,2026-12-17 00:00:00,date_only_no_write,https://shuut.ai/vi/models/minimax-h3-image,"MiniMax H3 Image: giá, thông số và phiên bản | shuut"
+2442164,02513,searxng,2026-12-14 09:48:07,2026-12-11 00:00:00,date_only_no_write,https://cn-sec.com/archives/5657519.html,AI 驱动的自动化渗透测试平台:trocar | CN-SEC 中文网
+2386631,02513,baidu,2026-12-14 09:10:00,2026-12-11 00:00:00,date_only_no_write,https://www.tmtpost.com/agent/ai-article?id=24512,OpenAI GPT-6.3 Astra押注可执行的多模态
+2348339,02513,baidu,2026-12-13 11:05:00,2026-11-01 00:00:00,date_only_no_write,https://www.yicai.com/news/103479953.html,AI周报|英伟达将对经营方式作出重大调整;DeepSeek或于明年冲刺...
+2357033,02513,baidu,2026-12-13 07:20:00,2026-12-12 00:00:00,date_only_no_write,https://www.huxiu.com/ainews/16960.html,"OpenAI用内部模型破解数学难题,包括广义黎曼猜想新证明"
+2344954,02513,baidu,2026-12-12 11:43:00,2026-07-16 00:00:00,date_only_no_write,https://m.guancha.cn/CaiJing/2026_12_12_912038.shtml,"定价最高的Kimi,也想要DeepSeek的性价比"
+2365548,02513,searxng,2026-12-12 05:43:10,2025-01-17 17:53:34,reject_too_old,https://www.lianpr.com/en/news/detail/51731,海外区块链发稿通过Fast Company... - LianPR
+2366929,02513,searxng,2026-12-12 04:20:48,2025-02-10 17:19:31,reject_too_old,https://www.lianpr.com/en/news/detail/89501,区块链新闻稿的营销价值如何最大化？ - LianPR
+2357024,02513,baidu,2026-12-12 03:59:22,2026-12-12 00:00:00,date_only_no_write,https://www.huxiu.com/ainews/16958.html,Anthropic称AI或于2028年底超越顶尖人类专家
+2356284,02513,baidu,2026-12-11 01:44:55,2026-12-11 00:00:00,date_only_no_write,https://stock.10jqka.com.cn/usstock/20261211/c682807350.shtml,瑞士银行拟发行5000万份挂钩智谱华章H股牛熊证 拟12月15日上市
+2361776,512710,searxng,2026-12-08 16:21:07,2026-12-08 00:00:00,date_only_no_write,https://openrouter.ai/meta/muse-ember-1.1:free,Muse Ember 1.1 (free) - API Pricing & Providers | OpenRouter
+2368915,00100,searxng,2026-12-08 00:49:41,2026-12-24 20:00:27,reject_after_fetch,https://openrouter.ai/zh-TW/compare/meta/muse-spark-open/minimax/minimax-m4,Muse Spark Open 與 MiniMax M4 - AI 模型比較 | OpenRouter
+2443510,02513,searxng,2026-11-17 00:00:00,2026-11-17 00:00:00,date_only_no_write,https://broext.com/extensions/chrome/mnpdbmgpebfihcndnpgdaihnkmloclkd,"智谱清言：ChatGLM & AutoGLM, AI Assistant for…: Chrome extension..."
+2451961,00100,searxng,2026-11-11 00:00:00,2026-11-11 00:00:00,date_only_no_write,https://orylia.ai/es/ai-models/minimax-h3-image,MiniMax H3 Image AI Image Generator
