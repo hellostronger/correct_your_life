@@ -392,9 +392,12 @@ def evaluate(conn, bench_series=None, conf: dict | None = None, limit: int | Non
         code = str(code)
         market = str(market or market_of(code))
         ser = _series_for(conn, code, market, as_of)
-        if len(ser) < 2:
-            skipped += 1
+        if not ser:
+            skipped += 1          # 库里压根没有这只票的日K（真缺数据）
             continue
+        # 只有 1 根（= 建议日当天）⇒ 还没到 T+N，不是「缺价」。
+        # 🔴 这两件事必须分开报：混在一起的话，日志里天天 n_skipped_no_price=121，
+        #    看的人会以为数据源坏了，其实只是「未来交易日还没到」。
         entry_date, px_in = ser[0]
         bs = bench(market)
         b_in = _bench_at(bs, entry_date)

@@ -262,6 +262,19 @@ ck(r["n_written"] == 1, "只补缺的那个 horizon")
 ins = [a for s, a in conn.executed if "INSERT INTO sa_picker_outcome" in s]
 ck(len(ins) == 1 and ins[0][1] == 5, "补的是 T+5，不是重算 T+20")
 
+print("[11b] 库里根本没有日K -> 报 no_price；只有 1 根 -> 报 pending（两者必须分开）")
+conn = FakeConn(lambda sql, args: [(1, "2026-12-01", "600000", "a", [])]
+                if "sa_picker_advice" in sql else [])
+r = PA.evaluate(conn, bench_series=None, conf={"horizons": [5, 10]})
+ck(r["n_skipped_no_price"] == 1 and r["n_pending"] == 0,
+   "一根日K都没有 -> skipped_no_price（真缺数据）")
+
+conn = FakeConn(lambda sql, args: [(1, "2026-12-01", "600000", "a", [])]
+                if "sa_picker_advice" in sql else ([("2026-12-01", 10.0)] if "sa_market_kline" in sql else []))
+r = PA.evaluate(conn, bench_series=None, conf={"horizons": [5, 10]})
+ck(r["n_pending"] == 2 and r["n_skipped_no_price"] == 0,
+   "只有建议日当天一根 -> pending（还没到 T+N，不是缺价）")
+
 print("[11] 全部 horizon 都有 -> 直接跳过")
 conn = FakeConn(lambda sql, args: [(1, "2026-12-01", "600000", "a", [5, 20])]
                 if "sa_picker_advice" in sql else [])
