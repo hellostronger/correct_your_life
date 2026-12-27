@@ -5663,6 +5663,32 @@ def _reentry_watch_loop():
             time.sleep(60)
 
 
+def _oversold_clear_price(conn, code: str) -> float:
+    """该票的清仓价（接回监控里的清仓卖出均价）。没有 ⇒ 0。
+
+    🔴 为什么端点也要查它（2026-12-28 实测）：接回轮询 _reentry_oversold()
+       传的是 row['clear_price']，端点原来传 None ⇒ **同一只票两套结论**
+       （600478：落库 ok/65 分，端点只有 25 分「不成立」）。
+       D1 的定义（AGENTS.md）本来就含「现价比你清仓价低 >=15%」这一半，
+       端点漏了 ⇒ 补上，口径与轮询完全一致。
+    """
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT clear_price FROM sa_reentry_watch "
+                "WHERE code = %s AND clear_price > 0 "
+                "ORDER BY (status = 'active') DESC, created_at DESC LIMIT 1",
+                (code,))
+            row = cur.fetchone()
+    except Exception as exc:                       # noqa: BLE001
+        print(f"[oversold] 查 {code} 清仓价失败: {exc}", flush=True)
+        return 0.0
+    try:
+        return float(row[0]) if row and row[0] is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _oversold_result(code: str, as_of: str = "") -> dict:
     """超跌三维度 + 周期顶部否决（端点与微信指令共用这一份逻辑）。
 
@@ -5672,7 +5698,9 @@ def _oversold_result(code: str, as_of: str = "") -> dict:
     oc = (_reentry_watch_conf().get("oversold") or {})
     day = (as_of or datetime.now().strftime("%Y-%m-%d"))[:10]
     with get_conn() as conn:
-        return oversold.evaluate_code(conn, code, price=None, clear_price=None,
+        cp = _oversold_clear_price(conn, code)
+        return oversold.evaluate_code(conn, code, price=None,
+                                      clear_price=(cp or None),
                                       as_of=day, conf=oc)
 
 
