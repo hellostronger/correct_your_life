@@ -12273,3 +12273,11 @@ H3-Image 的 HF 模型仓库 **11-03 14:34:36** 就建好了（比 GitHub 仓库
 
 **测试**：`stock_picker_test.py` 新增 3 个用例（combine 报缺失权重 / decide 闸门含「门槛 0 关闭」「老调用方不拦」/
 build_result 缺板块不给买），**179/179 通过**；`picker_advice_test.py` 55 项全过。
+
+**上线记录（2026-12-28）**：提交 `f1aa9d4` → CI run `52172439068`（薄层部署 base_sha=`23f5da4`）
+⇒ 镜像 `stock-advisor:ci-f1aa9d48faf54d3f74951fcd141c76e43128ee2a`，容器 healthy。
+线上验证：`SP.DEFAULTS['buy_max_missing_weight'] = 20.0`、config_schema 有该字段、
+`/api/stock-picker/scan` ⇒ **n_buy = 0**（688146 中船特气 watch，missing_weight=20、keys=['sector']）。
+
+🔴 **已留痕的 as_of=2026-12-25 那 121 行不重刷** —— 那是当时系统真实给出的建议，
+留着才能在分项有效性报告里看到「假买入」的后果；今晚 23:45 的 cron 会用新闸门留 12-28 的痕。
