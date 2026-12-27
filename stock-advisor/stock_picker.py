@@ -68,6 +68,11 @@ DEFAULTS = {
     "cost_bps": 30.0,        # 回测单笔双边成本（bps，30 = 0.3%）
     "news_window_days": 14,  # 政策/新闻证据窗口
     "min_confidence": 0.4,   # 给「买」建议要求的最低置信度（有真实数据的权重占比）
+    # 🔴 缺分项**不参与归一**（分母只算有分的项）⇒ 缺项的票会被小分母放大。
+    # 2026-12-28 生产实测：688146 中船特气缺 sector(20) ⇒ 分母 100 缩到 80 重新归一，
+    # 65.09 越过买入线 65 —— 这是**假买入**（板块分按本池均值 34.1 补上则是 58.89 观望）。
+    # 所以：缺失权重合计 ≥ 这个数时不给「买」，只给「观望」。0 = 关掉这道闸门。
+    "buy_max_missing_weight": 20.0,
     "systemic_penalty": 0.8, # 有**系统性缺失**维度时，置信度再乘这个系数
     # ---- 市场规则闸门 ----
     # 港股没有历史估值 -> 只能纯动量选股；2026-12-15 真机实测港股 55 笔
@@ -545,7 +550,12 @@ def combine(components: list, conf: dict, exclude=None) -> dict:
     total_w = sum(float(c.get("weight") or 0) for c in usable)
     if not usable or total_w <= 0:
         return {"total": 0.0, "confidence": 0.0, "n_missing": len(pool),
-                "n_scored": 0, "missing_keys": [c.get("key") for c in pool]}
+                "n_scored": 0, "missing_keys": [c.get("key") for c in pool],
+                "missing_weight": round(sum(float(c.get("weight") or 0)
+                                            for c in pool), 2),
+                "scored_weight": 0.0,
+                "base_weight": round(sum(float(c.get("weight") or 0)
+                                         for c in pool) or 1.0, 2)}
     total = sum(float(c["score"]) * float(c.get("weight") or 0) for c in usable) / total_w
     base_w = sum(float(c.get("weight") or 0) for c in pool) or 1.0
     missing = [c for c in pool if c.get("score") is None]
@@ -556,7 +566,10 @@ def combine(components: list, conf: dict, exclude=None) -> dict:
     conf_ratio = _clamp(ratio * penalty, 0.0, 1.0)
     return {"total": round(total, 1), "confidence": round(conf_ratio, 2),
             "n_missing": len(missing), "n_scored": len(usable),
-            "missing_keys": [c.get("key") for c in missing]}
+            "missing_keys": [c.get("key") for c in missing],
+            "missing_weight": round(sum(float(c.get("weight") or 0)
+                                        for c in missing), 2),
+            "scored_weight": round(total_w, 2), "base_weight": round(base_w, 2)}
 
 
 # ---------------------------------------------------------------------------
@@ -622,7 +635,8 @@ def gate_candidate(code, name, ctx, conf, risk_conf=None) -> list:
 # 结论
 # ---------------------------------------------------------------------------
 
-def decide(score: float, confidence: float, gates: list, held: bool, conf: dict) -> dict:
+def decide(score: float, confidence: float, gates: list, held: bool, conf: dict,
+           missing_weight: float | None = None, missing_keys=None) -> dict:
     """分数 + 闸门 → 结论。三档：可考虑买入 / 观望 / 不建议买。"""
     buy_at = float(conf.get("buy_score") or 65)
     watch_at = float(conf.get("watch_score") or 45)
@@ -644,6 +658,18 @@ def decide(score: float, confidence: float, gates: list, held: bool, conf: dict)
         action = "watch"
         reasons.append("分项缺失较多（置信度 %.0f%% < %d%%），先补数据再决定"
                        % (confidence * 100, int(min_conf * 100)))
+
+    # 🔴 缺分项闸门（2026-12-28）：缺失的分项**不参与归一**（分母只算有分的项），
+    # 缺项的票因此被小分母放大 ——「少一个分项」不能变成「更容易过买入线」。
+    # 缺失权重合计 ≥ buy_max_missing_weight（默认 20 = 缺一整个分项）时不给「买」。
+    max_missing = _num(conf.get("buy_max_missing_weight"), 20.0)
+    if (action == "buy" and max_missing and missing_weight is not None
+            and float(missing_weight) >= float(max_missing)):
+        action = "watch"
+        names = "、".join(COMP_LABELS.get(str(k), str(k)) for k in (missing_keys or [])) or "部分分项"
+        reasons.append("缺「%s」分项（缺失权重 %.0f ≥ 门槛 %.0f）—— 缺失分项不参与归一，"
+                       "缺项的票会被小分母放大，先补数据再决定"
+                       % (names, float(missing_weight), float(max_missing)))
 
     if action == "buy":
         text = "可考虑加仓（已持有）" if held else "可考虑新建仓"
@@ -931,7 +957,9 @@ def build_result(ctx: dict, conf: dict | None = None) -> dict:
         name = c.get("name") or ""
         gates = gate_candidate(code, name, ctx, conf, risk_conf)
         held = bool((ctx.get("holdings") or {}).get(code))
-        dec = decide(comb["total"], comb["confidence"], gates, held, conf)
+        dec = decide(comb["total"], comb["confidence"], gates, held, conf,
+                     missing_weight=comb.get("missing_weight"),
+                     missing_keys=comb.get("missing_keys"))
         # 市场规则闸门：该市场这条规则实测是负期望 -> 不给「买」（降成观望）
         mg = _market_rule_gate(code, ctx, conf)
         if mg.get("block") and dec["action"] == "buy":
@@ -941,6 +969,8 @@ def build_result(ctx: dict, conf: dict | None = None) -> dict:
         items.append({
             "code": code, "name": name,
             "total": comb["total"], "confidence": comb["confidence"],
+            "missing_weight": comb.get("missing_weight"),
+            "missing_keys": comb.get("missing_keys") or [],
             "components": {k: v for k, v in ((x["key"], x) for x in comps)},
             "component_list": comps,
             "action": dec["action"], "action_text": dec["action_text"],

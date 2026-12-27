@@ -344,6 +344,61 @@ def test_decide_low_score():
     ck(d["action"] == "avoid", "低分 -> 不建议买")
 
 
+def test_combine_reports_missing_weight():
+    """combine 必须报出「缺失权重」—— 买入闸门靠它判断。"""
+    comps = [
+        {"key": "evidence", "score": 89.0, "weight": 30, "status": "ok"},
+        {"key": "policy", "score": 53.0, "weight": 25, "status": "ok"},
+        {"key": "sector", "score": None, "weight": 20, "status": "missing"},
+        {"key": "fundamental", "score": 63.0, "weight": 15, "status": "ok"},
+        {"key": "technical", "score": 26.7, "weight": 10, "status": "ok"},
+    ]
+    r = SP.combine(comps, SP.conf_of(None))
+    ck(r["missing_weight"] == 20, "缺失权重 = 缺的 sector 那 20")
+    ck(r["scored_weight"] == 80, "有分权重 = 80（分母被缩小）")
+    ck(r["base_weight"] == 100, "基准权重 = 100")
+    ck(r["missing_keys"] == ["sector"], "缺哪个分项要报出来")
+    r2 = SP.combine([{"key": "a", "score": None, "weight": 50, "status": "missing"}],
+                     SP.conf_of(None))
+    ck(r2["missing_weight"] == 50, "全缺失也要报出缺失权重")
+
+
+def test_decide_missing_weight_gate():
+    """回归（2026-12-28）：缺一整个分项（20）时不给「买」。"""
+    c = SP.conf_of(None)
+    d = SP.decide(65.1, 0.8, [], False, c, missing_weight=20.0, missing_keys=["sector"])
+    ck(d["action"] == "watch", "缺 20 权重 + 分数过线 -> 降级为观望（不给假买入）")
+    ck(any("板块轮动" in r for r in d["reasons"]), "降级原因写明缺哪个分项")
+    ck(any("缺失权重" in r for r in d["reasons"]), "降级原因写明缺失权重")
+    d2 = SP.decide(65.1, 0.8, [], False, c, missing_weight=10.0, missing_keys=["technical"])
+    ck(d2["action"] == "buy", "只缺 10 权重 -> 不拦（门槛 20）")
+    d3 = SP.decide(65.1, 0.8, [], False, SP.conf_of({"buy_max_missing_weight": 0}),
+                   missing_weight=20.0, missing_keys=["sector"])
+    ck(d3["action"] == "buy", "门槛设 0 = 关掉这道闸门")
+    d4 = SP.decide(65.1, 0.8, [], False, c)
+    ck(d4["action"] == "buy", "没传缺失权重（老调用方）-> 不拦")
+
+
+def test_build_result_missing_sector_no_buy():
+    """整池只有一只缺板块时：它不能因为分母缩小而拿到「买」。"""
+    def mk(code, boards):
+        return {"name": code, "quote": {"price": 10.0},
+                "fund": {"profit_ok": True, "pe": 20.0, "np_yoy": 50.0,
+                         "report_date": "2026-09-30"},
+                "ma": {"ma5": 10.2, "ma10": 10.1, "ma20": 10.0, "ma60": 9.5},
+                "boards": boards, "factor": {}, "policy": {"news": [], "evidence": []},
+                "trade_win": {"n": 100, "wins": 90}}
+    ctx = ctx_of(codes={"A": mk("A", []), "B": mk("B", [{"code": "BK1"}])},
+                 universe=["A", "B"])
+    ctx["sector_scores"] = {"BK1": {"name": "半导体", "score": 80}}
+    out = SP.build_result(ctx, SP.conf_of(None))
+    a = [x for x in out["candidates"] if x["code"] == "A"][0]
+    ck(a["missing_weight"] == 20, "A 缺板块 -> 缺失权重 20")
+    ck(a["total"] >= 65, "A 的归一总分过了买入线（%.1f）" % a["total"])
+    ck(a["action"] != "buy", "缺板块的票不给「买」（假买入已拦住）")
+    ck(any("板块轮动" in r for r in a["reasons"]), "原因写明缺板块轮动")
+
+
 # ---------------- 回测与胜率口径 ----------------
 
 def test_backtest_insufficient():
@@ -815,6 +870,8 @@ def main():
                test_gate_hot_market, test_gate_theme,
                test_decide_buy, test_decide_buy_held, test_decide_blocked,
                test_decide_low_confidence, test_decide_low_score,
+               test_combine_reports_missing_weight, test_decide_missing_weight_gate,
+               test_build_result_missing_sector_no_buy,
                test_backtest_insufficient, test_backtest_win_rate, test_backtest_cost_flips_win,
                test_win_rate_note, test_build_result,
                test_systemic_missing, test_min_confidence_config,
