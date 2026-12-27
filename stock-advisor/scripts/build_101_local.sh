@@ -24,6 +24,19 @@ SHA="${2:?缺少 sha256}"
 TAG="${3:?缺少目标 tag}"
 BASE_OVERRIDE="${4:-}"
 
+# ---- 国产源（腾讯云 TCR）凭据：环境变量优先，其次读 101 上的凭据文件 ----
+# 凭据文件固定在 root-only 路径，**不进 git、不进镜像、不在命令行里出现**：
+#   /opt/stock-advisor-data/domestic_registry.env
+#   内容三行：DOMESTIC_REGISTRY / DOMESTIC_USER / DOMESTIC_PASSWORD
+CRED_FILE=${DOMESTIC_CRED_FILE:-/opt/stock-advisor-data/domestic_registry.env}
+if [ -z "${DOMESTIC_REGISTRY:-}" ] && [ -f "$CRED_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$CRED_FILE"
+  echo "=== 已载入国产源凭据: $CRED_FILE ==="
+fi
+# 镜像在国产源里的路径：<实例域名>/<命名空间>/<仓库>
+DOMESTIC_REPO_PATH=${DOMESTIC_REPO_PATH:-stock-advisor/app}
+
 NAME=stock-advisor
 BAK="${NAME}-bak-$(date +%m%d-%H%M)"
 WORK=/tmp/_build_$(date +%s)
@@ -173,9 +186,9 @@ fi
 
 # ---- 10. 可选：push 到国产源（101 同云内网，很快）----
 if [ "${PUSH_IMAGE:-1}" = "1" ] && [ -n "${DOMESTIC_REGISTRY:-}" ]; then
-  echo "=== push 到国产源: $DOMESTIC_REGISTRY ==="
+  echo "=== push 到国产源: $DOMESTIC_REGISTRY/$DOMESTIC_REPO_PATH ==="
   if printf '%s' "${DOMESTIC_PASSWORD:-}" | docker login "$DOMESTIC_REGISTRY" -u "${DOMESTIC_USER:-}" --password-stdin >/dev/null 2>&1; then
-    REMOTE="$DOMESTIC_REGISTRY/$TAG"
+    REMOTE="$DOMESTIC_REGISTRY/$DOMESTIC_REPO_PATH:$TAG"
     if docker tag "$TAG" "$REMOTE" && docker push "$REMOTE"; then
       echo "  已推送: $REMOTE"
       docker logout "$DOMESTIC_REGISTRY" >/dev/null 2>&1 || true
