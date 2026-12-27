@@ -25,7 +25,7 @@ def load_watchlist():
 def load_recent_news(code: str, limit: int = 10) -> list[dict]:
     with get_conn() as conn, conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute(
-            "SELECT title, source, media, publish_time, fetched_at FROM sa_news "
+            "SELECT title, url, source, media, publish_time, fetched_at FROM sa_news "
             "WHERE code = %s AND publish_time IS NOT NULL "
             "ORDER BY publish_time DESC LIMIT %s",
             (code, limit))
