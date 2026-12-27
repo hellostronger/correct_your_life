@@ -5473,6 +5473,18 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
         if reentry_watch.is_risk_warning(nm):
             skipped_st += 1
             continue
+        # ── 第二步之二：超跌三维度（自身跌幅 + 同行相对 + 自身估值）**每轮必落库** ──
+        #    🔴 必须放在「行情取不到 / 行情旧 / 系统无结论」三个 continue **之前**：
+        #    超跌是**日K口径**的判断（读日K收盘价），跟实时行情新不新鲜**无关**。
+        #    2026-12-28 实测：夜盘休市时 7 条全部「行情旧跳过」⇒ 落库那一步
+        #    一次都没执行 ⇒ oversold_action/score/policy_env 三列全空 ⇒
+        #    用户问「为什么没提醒」时答不出来（正是本轮要修的老毛病）。
+        ov = _reentry_oversold(row, code)
+        ov_why = _reentry_oversold_why(ov)
+        with get_conn() as conn:
+            reentry_watch.record_oversold(
+                conn, row.get("id"), bool(ov.get("ok")), ov.get("score"),
+                ov_why, pol.get("count"), pol.get("why"), now=now)
         try:
             price = float(q.get("price") or 0)
         except (TypeError, ValueError):
@@ -5510,14 +5522,6 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
                     % (reentry_watch.ACTION_LABEL.get(action, action), why_fresh),
                     price, now=now)
             continue
-        # ── 第三步：超跌三维度（自身跌幅 + 同行相对 + 自身估值） ──
-        #    每轮都落库 —— 用户问「为什么没提醒」时，这几列就是答案。
-        ov = _reentry_oversold(row, code)
-        ov_why = _reentry_oversold_why(ov)
-        with get_conn() as conn:
-            reentry_watch.record_oversold(
-                conn, row.get("id"), bool(ov.get("ok")), ov.get("score"),
-                ov_why, pol.get("count"), pol.get("why"), now=now)
         # ── 第四步：主档（系统判可买）/ 弱提醒档（系统不看好但跌到位） ──
         weak = False
         if action == reentry_watch.ACTION_BUY:
