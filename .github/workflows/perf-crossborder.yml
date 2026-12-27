@@ -1,0 +1,48 @@
+name: perf-crossborder
+# 临时工具：测「GitHub runner -> 中国大陆云主机」的跨境上传速度。
+# 101 在腾讯云上海 ap-shanghai，与 TCR 同地域 ⇒ 用它做 TCR 上传速度的代理指标。
+on:
+  push:
+    paths:
+      - '.github/workflows/perf-crossborder.yml'
+
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: setup ssh
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H 101.43.25.101 >> ~/.ssh/known_hosts 2>/dev/null || true
+
+      - name: measure registry RTT from runner
+        run: |
+          for H in ccr.ccs.tencentyun.com registry.cn-hangzhou.aliyuncs.com ghcr.io; do
+            printf "  %-38s " "$H"
+            curl -s --max-time 25 -o /dev/null -w "http=%{http_code} dns=%{time_namelookup}s tls=%{time_appconnect}s total=%{time_total}s\n" "https://$H/v2/" || echo "(fail)"
+          done
+
+      - name: measure upload runner -> 101 (Shanghai) 100MB
+        run: |
+          set -e
+          head -c 104857600 /dev/urandom > /tmp/blob100.bin
+          T0=$(date +%s.%N)
+          scp -i ~/.ssh/id_ed25519 /tmp/blob100.bin root@101.43.25.101:/tmp/_perf_blob.bin
+          T1=$(date +%s.%N)
+          echo "UPLOAD_100MB_SECONDS=$(echo "$T1 - $T0" | bc)"
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "stat -c 'REMOTE_SIZE=%s' /tmp/_perf_blob.bin"
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "printf '' > /tmp/_perf_blob.bin"
+
+      - name: measure download 101 -> runner (反向)
+        run: |
+          set -e
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "head -c 52428800 /dev/urandom > /tmp/_perf_dl.bin"
+          T0=$(date +%s.%N)
+          scp -i ~/.ssh/id_ed25519 root@101.43.25.101:/tmp/_perf_dl.bin /tmp/dl50.bin
+          T1=$(date +%s.%N)
+          echo "DOWNLOAD_50MB_SECONDS=$(echo "$T1 - $T0" | bc)"
+          ssh -i ~/.ssh/id_ed25519 root@101.43.25.101 "printf '' > /tmp/_perf_dl.bin"
