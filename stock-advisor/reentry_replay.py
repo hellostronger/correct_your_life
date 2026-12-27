@@ -102,6 +102,21 @@ except Exception as exc:
 
 NEWS_DAYS = int(PICK.get("news_window_days") or 14)
 
+# ---- 实验开关：把「政策/利好」这条证据通道接通，看分数会变成多少 ----
+# ⚠️ 下面是**假设性修正**，用来量化「如果修好会怎样」，不代表系统现在的口径。
+POLICY_FIX = os.environ.get("REPLAY_POLICY_FIX") == "1"
+POLICY_KEYWORDS = [
+    "政策", "国务院", "发改委", "工信部", "十五五", "人工智能", "AI", "大模型",
+    "算力", "信创", "国产替代", "自主可控", "恒生科技", "恒生互联网", "港股通",
+    "指数", "成分股", "纳入", "扩容", "调入", "南向资金", "ETF",
+]
+# 标题里明确的利好表述（B站情绪标注经常把这些标成 neg）
+BULLISH_WORDS = [
+    "涨超", "领涨", "大涨", "走强", "再涨", "拉升", "创新高", "新高", "反弹",
+    "扩容", "纳入", "成分股", "调入", "获批", "中标", "达成战略合作", "利好",
+    "回购", "增持", "净买入", "批准", "落地", "提振", "回暖",
+]
+
 
 def replay(day):
     day = str(day)
@@ -148,7 +163,20 @@ def replay(day):
     nlist = [{"title": n["title"] or "", "source": n["source"] or "", "media": n["media"] or "",
               "publish_time": n["publish_time"].isoformat() if n["publish_time"] else "",
               "sentiment": n["sentiment"] or "", "url": ""} for n in news]
+    if POLICY_FIX:
+        for x in nlist:
+            t = x["title"]
+            hit_kw = [k for k in POLICY_KEYWORDS if k in t]
+            bull = [w for w in BULLISH_WORDS if w in t]
+            if bull:
+                # 原标注是 neg（常见：B站视频在吐槽高位风险）→ 修正为 pos
+                if x["sentiment"] in ("neg", "负面", "利空"):
+                    x["sentiment_fix"] = "neg->pos（标题含 %s）" % bull[0]
+                x["sentiment"] = "pos"
+            x["policy_kw"] = hit_kw
+        PICK["policy_keywords"] = POLICY_KEYWORDS
     o["n_news"] = len(nlist)
+    o["n_fix"] = len([x for x in nlist if x.get("sentiment_fix")])
 
     ctx = {
         "as_of": day,
@@ -237,6 +265,9 @@ for d in DAYS:
     print("   ⇒ 新口径（系统 buy + 止跌）：%s %s"
           % ("会触发" if new_hit else "不触发", new_why))
     print("   ⇒ 旧口径（到价<=116 + 止跌）：%s" % ("会触发" if old_hit else "不触发"))
+    if POLICY_FIX:
+        print("   （政策通道修正实验：新闻 %d 条，情绪修正 %d 条）"
+              % (r.get("n_news") or 0, r.get("n_fix") or 0))
     if r.get("gates"):
         print("   闸门：%s" % "; ".join(str(g.get("why")) for g in r["gates"]))
     if r.get("reasons"):
