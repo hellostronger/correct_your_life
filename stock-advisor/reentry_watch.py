@@ -604,7 +604,9 @@ def record_oversold(conn, watch_id: int, ok: bool = False, score=None,
                  str(policy_why or "")[:300],
                  _aware(now), int(watch_id)))
             return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        # 2026-12-28：同上 —— 静默失败就查不出「为什么没提醒」。
+        print("[reentry] 超跌判定落库失败 id=%s: %s" % (watch_id, exc), flush=True)
         return False
 
 
@@ -983,7 +985,10 @@ def record_verdict(conn, watch_id: int, action: str, score=None,
                 str(why or "")[:1000],
                 _aware(now), _f(price) or None, _aware(now), int(watch_id)))
             return True
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        # 2026-12-28：不能静默吞。落库失败 = 「为什么没提醒」永远答不出来，
+        # 而落库正是本模块存在的理由（AGENTS.md：判定落库是硬要求）。
+        print("[reentry] 系统判定落库失败 id=%s: %s" % (watch_id, exc), flush=True)
         return False
 
 
