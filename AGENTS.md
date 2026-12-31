@@ -4,6 +4,206 @@
 
 ---
 
+### 📡 FastGPT 本地服务透传 101 公网入口（2026-12-30，用户「这个服务能否透传101暴露公网访问？」）
+
+**要暴露的东西**：FastGPT fork 的 Next **dev** server（`localhost:3000`，跑在 MCode 会话工作区
+`...\sessions\mvs_...\workspace\FastGPT-fork`，`pnpm dev` 起）。目标页面
+`/app/detail?appId=6b33f6461cefe6a7b2871768`。
+
+**架构**（本机 → 101：SSH 反向隧道 + 宿主机 nginx 反代）
+
+```
+公网浏览器 --http--> 101:80 (nginx, 无 Basic) --> 127.0.0.1:13000 (sshd)
+                                                              ^ 反向隧道 -R
+                                            本机 127.0.0.1:3000 (FastGPT dev)
+```
+
+**101 侧**（`/etc/nginx/`）
+
+| 文件 | 作用 |
+|---|---|
+| `snippets/fastgpt-proxy.conf` | `location /` → `proxy_pass http://127.0.0.1:13000`；SSE 不缓冲、600s 超时、64m 上传 |
+| `conf.d/fastgpt-upgrade-map.conf` | `map $http_upgrade $fgpt_connection_upgrade`（http 上下文） |
+| `sites-enabled/default` | 原来的 `location / { try_files ... }` **换成** `include .../fastgpt-proxy.conf` |
+| （**已撤掉** Basic Auth） | 该 fork 自己的会话鉴权已覆盖页面与 `/api`；且 Basic 在嵌入式浏览器里不弹框 ⇒ 反而“连不上”（见踩坑⑦） |
+| `backups/default.bak.fastgpt-*` | 改前默认站点备份（**不能**留在 `sites-enabled/`） |
+
+**本机侧**：`tunnel/fastgpt-tunnel.cmd`（**纯 ASCII**，见踩坑③）+ 启动文件夹
+`FastGPT-Public-Tunnel.vbs`（免管理员自启；`schtasks` 建计划任务要提权，会 Access denied）。
+日志：`tunnel/fastgpt-tunnel.log`。
+
+**为什么挂 80 根路径而不是新端口**：101 安全组只放行固定几个端口（实测通：22/80/3000/5432/6379/
+8001/8380/8888/9000/9001/19530/18686/18687/3389；13000、19999、3003、8900、9091、18688 超时被拦），
+新端口得去腾讯云控制台开 ⇒ 走已在放行名单里的 80。
+🔴 **FastGPT 前端用绝对路径**（`/api/...`、`/_next/...`）⇒ **不能**挂 `/fastgpt/` 这种子路径
+（浏览器会把请求打到 80 根路径去）。只能挂独立端口或 80 根路径。
+
+**验收（实测）**
+
+| 检查 | 结果 |
+|---|---|
+| 101 本机 `curl 127.0.0.1:13000/app/detail?appId=...` | 200，0.14s |
+| 公网 `http://101.43.25.101/app/detail?appId=...` | **200**，5905 字节（dev server 重启后首访现编译 180s，命中缓存 0.2s） |
+| 公网 `/api/core/app/detail?appId=...`（无 FastGPT 会话） | **401 `session_access_missing`** ⇒ FastGPT 会话鉴权仍然生效 |
+| 公网 `/_next/hmr`（HMR WebSocket） | **101 Switching Protocols**（原来 009/401 ⇒ 前端一直报“连接失败”） |
+| 公网 `/__nextjs_font/geist-latin.woff2` | 200（原来 403 ⇒ 字体加载失败） |
+| 101 原有前缀 `/memory/` `/vibe/` `/tsp/` `/xq-bridge/` | 路由与改前一致（`/xq-bridge/` 的 502 是改动前就有的：10086 上没有进程在听） |
+
+**代价（必须让用户知道）**
+
+1. **Next dev 模式**：每个新路由首次访问现编译 —— 实测 `/app/detail` 首次 **2.7 分钟**，
+   命中缓存后 ~10ms ⇒ 公网首访要等。
+2. **本机是上游**：本机关机/休眠 ⇒ 公网 502（隧道每 5 秒重试，机器回来自动恢复）。
+3. **登录 Cookie**：会话 Cookie `fastgpt_access_token/fastgpt_refresh_token`（HttpOnly）。
+   本机实例 `system_instance_configs` 各域 `overrides` 全空 ⇒ 取默认 `secure=false`
+   ⇒ 纯 HTTP 也能登录。若管理员日后打开「安全设置 → Cookie Secure」，登录会直接失效。
+4. **公网首访要等 10~40s**：家宽↔腾讯云这段只有 0.1~0.5MB/s（见踩坑⑪），
+   dev 模式首访要下几 MB 的 chunk；第二次访问走 304/浏览器缓存就快。
+5. **上游 dev server 归另一个会话所有**：FastGPT 代码在
+   `sessions\mvs_e8ff63f0...\workspace\FastGPT-fork`，那个会话在跑 vitest、改定时任务；
+   **它一停 dev server，本机 3000 就空 ⇒ 公网立刻 502**（隧道还在，不会自愈）。
+   自查：`Get-NetTCPConnection -State Listen -LocalPort 3000`；
+   拉起：`cd ...\FastGPT-fork\projects\app` 然后 `pnpm dev`（= `build:workers && next dev`，
+   首启约 10s 就绪，但页面首访仍要现编译）。
+
+**🔴 本轮踩的坑（每条都是实测）**
+
+① **`ssh -R` 只写主机名会用本机用户名登录**：`.cmd` 里写 `101.43.25.101` ⇒ ssh 拿 `strong@` 去登录
+   ⇒ `Permission denied (publickey,password)`。必须写 `root@101.43.25.101`。
+② **隐藏窗口 + 没有 `BatchMode=yes`** ⇒ 公钥被拒后退化成密码交互，进程静默卡死（TCP Established，
+   但 sshd 日志里根本没有那条会话）。`BatchMode=yes` 让它当场失败而不是干等。
+③ **`.bat` 里不能有中文**：cmd.exe 按 OEM 代码页（936）读 .bat，UTF-8 中文注释会把整段解析带跑
+   ⇒ 症状是"脚本一行都没执行"（日志连第一行都没写）。脚本保持纯 ASCII。
+④ **cmd.exe 按文件偏移增量读 `.bat`**：运行中改脚本 ⇒ 实例从中间继续、**跳过 `set` 行** ⇒ 变量还是旧值
+   （改完 `HOST=root@` 仍报 `strong@` 就是这个）。**改脚本前先杀掉实例**。
+⑤ **nginx 备份不能放 `sites-enabled/` / `conf.d/`**：nginx 会把 `default.bak.*` 当第二个站点加载
+   ⇒ `duplicate default server for 0.0.0.0:80` ⇒ **整个 nginx 起不来**。备份放 `/etc/nginx/backups/`。
+⑥ **Ubuntu 24.04 的 OpenSSL 3 没有 `openssl pass`**：apt 的 openssl 3 删了这个子命令 ⇒
+   htpasswd 写成空哈希（谁都登不进去）。用 `htpasswd -bc` 或
+   `python3 -c "import crypt; crypt.crypt(pw, crypt.mksalt(crypt.METHOD_SHA1))"`（SHA1-crypt = apr1）。
+⑦ **别在 FastGPT 前面加 Basic Auth**（本轮加过又撤掉）：浏览器不一定给 HMR WebSocket /
+   `session/refresh` POST 带 Basic ⇒ `/_next/hmr` 401、`session/refresh` 401 ⇒ 会话续不上、
+   前端一直“连不上”；而且嵌入式浏览器/Electron 根本不弹 Basic 框（仓库 `memory/README.md`
+   已记过这个坑）⇒ 干脆不加，靠 FastGPT 自己的登录兜底。
+   （若真要加，必须 `proxy_set_header Authorization "";` 清掉 Basic 头 —— 该 fork 明确
+   「Cookie 优先于 Header 且禁止跨通道混用」。）
+⑧ **Next dev 有来源白名单**：HMR WebSocket 与 `next/font` 路由会校验 Origin，
+   非 localhost 的 Host 一律被拒（WS 被直接断连 ⇒ nginx 记 `009 upstream sent no valid
+   HTTP/1.0 header`；字体 403）。解法：`projects/app/next.config.ts` 加
+   `allowedDevOrigins: ['101.43.25.101']`，**改完必须重启 dev server 才生效**。
+⑨ **上游 dev server 是别的会话的**：它一停 ⇒ 本机 3000 空 ⇒ 公网 502（隧道不会自愈），
+   见上面「代价」第 4 条。
+⑩ **`sshd_config` 的 `GatewayPorts` 保持默认（no）**：所以 `-R 127.0.0.1:13000:...` 只绑 101 回环，
+   公网进不来 —— 正好，**对外只由 nginx 80 暴露**，隧道端口本身不暴露。
+⑪ **公网首访慢 ≠ 反代配错，要分三段测**：同一个 886KB 的 dev chunk ——
+   101→SSH 隧道 **0.14s**、101→nginx→隧道 **0.25s**，但 101→**公网**→本机只有
+   **0.1~0.5MB/s 且抖动剧烈**（旁证：另一服务 344KB 静态文件实测 33s、4.7MB 15s）。
+   ⇒ 慢的是**家宽↔腾讯云这段公网链路**，dev 模式几百 KB~几 MB 的 chunk 首访要 **10~40s**。
+   诊断顺序固定：① 隧道内 ② 经 nginx（101 本机 curl 127.0.0.1:80）③ 公网；只有第 ③ 段慢就是链路问题。
+⑫ **`proxy_buffering` 保持默认(on)，别全局关**：全局 `off` 时 nginx 逐块转发，
+   886KB 实测 **19.4s**。而该 fork 的每个 SSE 端点都自己下发 `X-Accel-Buffering: no`
+   （invoke/llm/chat/completions、core/workflow/optimizeCode、core/ai/optimizePrompt、
+   core/chat/resume、core/dataset/collection/batchDownload，service 层 createSseStreamContext
+   还覆盖了 /api/v1|v2/chat/completions）⇒ nginx 会按响应单独关缓冲，流式接口不受影响。
+---
+
+### 📱 换模型：微信里发一句话就能改（2026-12-28，用户「能不能改成可以通过微信机器人发信息配置模型」）
+
+**触发**：2026-12-28 先把 101 从 Step 官方 coding plan 切回 **MiniMax Code Plan**
+（`sk-cp-` 密钥 + `https://api.minimax.cn/anthropic` + `MiniMax-M3.1-Flash`，
+**已实测**：Anthropic 协议 `/anthropic/v1/messages` 与 OpenAI 兼容 `/v1/chat/completions`
+都 200，`/v1/models` 列出 11 个模型含 `MiniMax-M3.1-Flash`）。
+用户接着要求：以后别再 SSH，**微信里发信息就能配置模型**。
+
+#### 🔴 为什么换模型这件事**不能**交给 agent 做
+
+换模型的场景，往往正是**模型已经坏了**的时候（额度用尽 / 端点挂了 / 模型名写错）。
+让一个坏掉的模型去修自己 = 死锁 ⇒ 本功能全部是**确定性逻辑 + 直接改配置**，
+**一次 LLM 都不调**。
+
+#### ⚠️ 两层生效时机不同（这是设计里最关键的一条）
+
+| 目标 | 改哪 | 生效 |
+|---|---|---|
+| 主模型（应用自己的 LLM：日报/建议/选股/风控仲裁/情绪/摘要…） | `config.yaml` 的 `llm.model` + `llm.tiers.*` | **即时**（app 每轮现读 config.yaml） |
+| 端点档案（base_url + protocol + api_key + 模型，一起换） | `config.yaml` 的 `llm` 段 | **即时** |
+| agent 模型（微信里回答你的那个 = nanobot） | `nanobot-config.json` 的 `modelPresets` | **要重启容器** |
+
+🔴 **agent 那侧为什么必须重启**：nanobot 的 HTTP 接口**只认它自己配置里的那一个模型名**，
+传别的直接 400（`nanobot/nanobot/api/server.py`：`Only configured model ... is available`）。
+而容器里**没有 docker socket** ⇒ 应用进程**没法自己重启容器** ⇒ 只能写好配置 + 排队，
+由**宿主侧**的 applier 去改 nanobot 配置并重启。
+
+#### 指令表面（微信直接发）
+
+```
+模型                      → 当前模型/端点/agent 模型/待应用队列
+模型 列表                 → 上游 /v1/models 可用清单（标出当前）
+模型 档案                 → 端点档案清单（**不显示密钥**）
+模型 主 <模型名>          → 切主模型（三档一起切）—— 即时生效
+模型 档位 fast <模型名>   → 只切一档 —— 即时生效（**不动主模型**）
+模型 端点 <档案名>        → 切端点档案（即时）+ agent 侧排队
+模型 agent                → 当前 agent 模型 + 有没有排队中
+模型 agent <模型名>       → 要重启容器 ⇒ **先发一次性确认码**，确认后才排队
+```
+
+#### 📁 本轮新增/改动的文件
+
+- `model_switch.py`（新）—— 换模型的底层逻辑：读状态、写 config.yaml（走 `conf_util.write_many`）、
+  端点档案、pending 队列、审计流水。**不 import app** ⇒ 可离线单测
+- `wx_model_cmd.py`（新）—— 微信文案与动作分发（从 `wx_commands.py` 拆出来，别把指令层变垃圾桶）
+- `wx_commands.py` —— 加「模型」指令的归一化 + 分发 + 帮助文案（3 处小改）
+- `wx_chat.py` —— agent 提示词里加一行「模型 主 <模型名>」的指路（SYSTEM + AGENT_STYLE 两处）
+- `scripts/apply_pending_agent_model.sh`（新）—— **宿主侧**应用器：改 nanobot 配置 + 重启容器 + 验证
+- `model_switch_test.py` / `wx_model_cmd_test.py`（新）—— 离线测试 **44/44 + 13/13**
+
+#### 🔐 安全边界（每条都有理由）
+
+1. **密钥只在服务器端**：端点档案存 `data/model_profiles.json`（数据卷，不进 git），
+   聊天里**只能选档案名** —— 不能贴 URL、不能贴 key。否则「换模型」= 「把 key 发到任意地址」的提款机。
+2. **换之前先问上游 `/v1/models`**：模型名不存在必然 404，当场拒绝并列出可用名字；
+   但**上游拉不到时放行** —— 否则「端点已经坏了、正想换走」这条路会被自己堵死。
+3. **改之前备份 + 落审计流水**：`config.yaml.bak.modelswitch-*`（保留 12 份）+
+   `data/model_switch_log.jsonl`。
+4. **要重启容器的操作走一次性确认码**（跟「复盘/简报」同一套机制）：重启会断微信通道、
+   启动 3~5 分钟，不是能顺手做的事。
+5. **密钥一个字都不回显**：`current_state()` 里 pending 用 `_public_pending()` 脱敏，
+   档案清单不带 `api_key` 字段，密钥最多报尾 4 位。
+
+#### ✅ 101 部署（已上线）
+
+- 镜像：`stock-advisor:1.0.83-modelcmd`（薄层 = 现网镜像 + 本次改动，已推国产源）
+- 端点档案：`/opt/stock-advisor-data/model_profiles.json`（3 个档案：`minimax_codeplan` /
+  `step_plan` / `local_gateway`；密钥分别取自 hk-supply 的 `.env`、Step 时代备份、当前兜底端点，**不手抄**）
+- 宿主应用器：`/opt/stock-advisor-data/scripts/apply_pending_agent_model.sh`
+- cron：`/etc/cron.d/sa-model-switch`（**每 2 分钟**扫一次 pending）
+- 数据卷映射：宿主 `data/` ↔ 容器 `/opt/stock-advisor/data/`（pending 文件两边同一份）
+
+#### 🕳 本轮踩的坑（都是实测）
+
+① **确认码必须绑定发起人**：`_new_confirm(user_id, ...)` 生成时传了空 user、
+   `_take_confirm(user_id, ...)` 确认时用真实 user ⇒ **永远「确认码无效」**。
+   已修 + 写了回归测试（`wx_model_cmd_test.py` 的「别人的确认码用不了 / 本人能确认」）。
+② **pending 文件里带 api_key**（宿主 applier 要用）⇒ `current_state()` 原样回显 = 把密钥发进微信。
+   已加 `_public_pending()` 脱敏。
+③ **单档切换不该动主模型**：原实现无条件写 `llm.model` ⇒ 「模型 档位 fast X」把主模型也改了。已修。
+④ 🔴 **本地工作树是 CRLF、现网镜像是 LF**：git 的 `core.autocrlf=true` 把工作树转成 CRLF，
+   直接打包会把 CRLF 部署进去（而且我的补丁是 LF 插进 CRLF 文件 ⇒ **混排换行**）。
+   部署前把 `wx_chat.py` 归一化成 LF（与现网字节一致）。
+⑤ **别用现网不存在的镜像当基础**：薄层构建必须 FROM **现网正在跑的那个镜像**
+   （`build_101_local.sh` 已做），否则会把别的会话已上线的改动覆盖掉。
+⑥ 🔴 **每次重启都会撞上 init_db 的 DDL 锁**：公众号抓取线程的 `INSERT INTO sa_mp_articles`
+   是**长事务**（idle in transaction）⇒ 挡住 `ALTER TABLE sa_mp_articles ...` ⇒ 端口起不来。
+   实测 2026-12-28 连续两次重启都复现（`pg_stat_activity` 看得一清二楚：
+   一个 `idle in transaction` 的 INSERT + 一个 `wait_event_type=Lock` 的 ALTER）。
+   **解法**（已内置进应用器）：`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+   WHERE datname='dify' AND state='idle in transaction'` —— 启动 30 秒后每 15 秒试一次
+   （太频繁会把应用自己的正常事务也卷进去）。
+⑦ **shell 里 `python3 -c "..."` 套双引号会被 shell 剥掉**：`time.strftime("%Y-%m-%d %H:%M:%S")`
+   里的引号没了 ⇒ Python 报 SyntaxError（结果文件写不出来，切换其实已经成功）。
+   正确写法：**heredoc**（`python3 - "$A" "$B" <<'PY' ... PY`）—— 引号原样进去。
+
+---
 ### ⏰ 估值数据刷新：写路径必须有定时任务（2026-12-28）
 （用户 2026-12-28 拍板「加，每天收盘后自动跑」）
 
@@ -822,6 +1022,13 @@ Basic 凭据 ⇒ nginx 解析不出 Basic ⇒ **401**。
 🔴 **内置浏览器（Electron）不弹 Basic Auth 框**，只显示 Chrome 的「401 Authorization Required」错误页
 （实测 01:03 连打 4 次 `/memory/ui` 全 401，UA 是 `MiniMax/3.1.27 Chrome/148 ... Electron/42`）
 ⇒ **内置浏览器一律用「无弹框入口」**（路径即口令）；真实 Chrome 里 `/memory/ui` 的认证框是正常的。
+
+🔴 **本机 8788 端口被自己的 jq-memory 开发服务器占着**（`node.exe D:\jq-memory\packages\server\dist\bin.js --port 8788`，
+12-26 起常驻）⇒ 隧道**不能**用 `-L 8788:...`，会静默绑不上（或绑上了也读的是本地开发实例）。
+🔴 更阴的是**本地开发实例和生产实例长得几乎一样**（同一个 UI、同一个标题「jq-memory 管理台」）⇒
+「打开 127.0.0.1:8788/ui 能用」**不能证明隧道通了**：本地实例页面 59153 字符、生产实例 15994 字符，
+且**生产令牌在本地实例上返回 401**（auth.yaml 各自独立）。
+⇒ **隧道一律用 `-L 8789:172.17.0.1:8787`**，并用 `whoami` 认身份：生产实例返回 `agent:wxbot / t_correct_your_life`。
 
 🔴 **UI 的接口是绝对路径**（`/v1/whoami`、`/v1/memories`、`/v1/recall`、`/v1/audit`…），
 子路径反代必须**改写**：`sub_filter '/v1' '/jqapi-<前缀>/v1'` +
@@ -12281,3 +12488,159 @@ build_result 缺板块不给买），**179/179 通过**；`picker_advice_test.py
 
 🔴 **已留痕的 as_of=2026-12-25 那 121 行不重刷** —— 那是当时系统真实给出的建议，
 留着才能在分项有效性报告里看到「假买入」的后果；今晚 23:45 的 cron 会用新闸门留 12-28 的痕。
+
+---
+
+### 🔁 下行接回的止跌判据改版：≥30 分钟窗口 + 站上当日均价 + 深跌保护（2026-12-30）
+
+**起因（用户当面质疑）**：「为什么会出现下行，还让我接回的？下行不是还没站稳，接回不会继续亏损吗？」
+2026-12-30 微信补发了两条「实盘做T建议 → 接回 02513 智谱 404.0 买 300 股（下行）」。
+
+**实测根因（生产库 sa_t_advisory_log 当日 115 行）**：系统方向判对了（02513 日线空头排列 ⇒
+bias=bear），但「接回」的两个前提在实现上都不成立：
+
+| 前提 | 设计意图 | 实测 |
+|---|---|---|
+| 跌透（价格 ≤ 接回位） | 锚价 473.6 × (1−3.28%) = 458.06 | 现价 404 已低于接回位 **11.8%** ⇒ 门槛形同虚设，越跌越容易接回 |
+| 止跌确认 | 最近 n+1 根不再创新低 + 重心上移 | 只要 **7 根 1 分钟 bar ≈ 开盘 6 分钟**：09:31:45 只有 3 根→hold，09:35:08 攒够 7 根→放行 |
+
+⇒ 开盘头 6 分钟的一次小反弹（401.53→404.93）被当成「止跌确认」。当天 02513 从 404 杀到 378（−6%），
+若真接回 300 股当天即浮亏约 **7,800 元**；而系统自己在 10:44 又判「趋势仍在走坏」给出提前抛
+（卖 300 @380.2、接回位 367.72）—— **两条方向相反的建议同时存在**。
+
+**用户拍板口径（2026-12-30）**：保留接回，**重写止跌判据**（不是一刀切禁掉下行接回）；
+改完直接部署 101 并重启。
+
+**新口径（t_trading.stabilizing）**：
+1. **窗口 ≥ stab_min_span_minutes 分钟（默认 30）** —— 按**交易分钟**算，午休不算
+   （_tail_by_span 跳过 >5 分钟的间隔，否则「午盘后 2 根 bar」能冒充「覆盖一个半小时」）；
+2. **整段窗口内不创新低**；
+3. **重心上移**（近 3 根均价 > 前 3 根均价）；
+4. **站上当日均价 VWAP** —— 拿不到 VWAP 一律判不了（宁可不做）；
+5. **深跌保护**（相对锚价跌幅 > bear_deep_edge_pct 默认 8% 时追加）：近 15 根不创新低
+   **且**现价相对窗口最低收盘反弹 ≥ bear_deep_rebound_pct（默认 1%，贴地反弹不算企稳）。
+
+legacy=True 保留旧口径，仅供历史回放对照。
+
+**同时修的三件事**：
+- **接回位口径统一**：旧代码只在 t_buy 分支把门槛抬到「往返成本 × 安全倍数」，hold 分支拿未抬的
+  门槛报接回位 ⇒ 同一只票两个接回位（实测 hold 说 465.08/1.80%，t_buy 说 458.06/3.28%），
+  用户以为「价还没到」，其实早跌穿 11.8%。现在两边同一个 thr（现网 safety_mult=4.0 ⇒ 门槛 3.28%）。
+- **文案补全**：接回行现在带**锚价 / 接回位 / 止跌依据**（原来只有一个「（下行）」标签，
+  用户看到「下行还让接回」只会以为系统自相矛盾）。
+- **跨轮次矛盾识别**：今天已给过「接回」建议的票若再出卖出建议，行尾加
+  「⚠ 今天已经给过「接回」建议，这条与它方向相反（先接回又让你卖 = 高买低卖）」。
+
+**落地范围**：做T接回腿（decide）+ 清仓接回监控（app._reentry_stabilizing，带清仓价判深跌）
++ 提前抛接回腿（t_early）—— 三条接回路径统一口径，不再各判各的。
+
+**上线记录（2026-12-30）**：薄层部署 ⇒ 镜像 stock-advisor:1.0.84-reentry-stab（base=现网
+ci-wxflush-20261228），容器 healthy；国产源已推 1.0.84-reentry-stab。
+生产 config.yaml 新增 paper.t_trading.stab_min_span_minutes / bear_deep_edge_pct /
+bear_deep_rebound_pct（30 / 8.0 / 1.0）。
+线上验证（今天真实分时回放）：**09:32→11:49 新口径一次都没放行**（旧口径 09:36 就放行）；
+/api/t/advisory 全量 30 只持仓 **0 条 t_buy**（今天旧口径下的 t_buy 只有 02513 一只、37 次）；
+部署后日志持续落库（stabilizing=f）。回滚备份容器 stock-advisor-bak-1230-1146。
+
+**测试**：t_trading_test.py 新增 6b 段（新口径 11 项 + 下行接回 2 项）⇒ **235/235 通过**；
+t_early_test.py 56 项、reentry_watch_test.py 121 项全过；run_tests.py 全量 **PASS 71 / FAIL 0**。
+
+🔴 **本轮踩的坑**：写生产 config.yaml 时把新键插成了 **2 空格缩进**（t_trading: 是 2 空格，
+子键必须 4 空格）⇒ YAML 解析直接失败（app 每轮现读 config.yaml ⇒ 随时可能把服务带崩）。
+**纪律：改生产 yaml 一律用「文本行插入 + yaml.safe_load 校验」，不要用 yaml.safe_dump 重写**
+（safe_dump 会把用户的注释全丢掉）。
+
+
+---
+
+### 📡 微信通道断连：iLink 出站必须有「用户最近入站」+ 队列优先级（2026-12-30）
+
+**现象**：用户当天收不到任何微信（连板块异动都没有），情绪激烈。
+**根因**：iLink 出站会话要求「用户最近与 bot 有过交互」⇒ `sa_wx_ilink.get_updates_buf.updated_at`
+停在最后一次入站时间，之后所有出站都 `IlinkError: sendmessage ret=-2 errmsg=prepare failed`。
+`notifystart`（服务端「会话自愈」接口）**救不回来**（2026-10-22 已实测四种变体全无效；
+2026-12-30 再次实测：notifystart ret=0 ok=True，下一条照样 prepare failed）。
+⇒ **唯一解：用户自己在微信里给 bot 发一条任意消息**（如「1」），入站轮询拿到新
+context_token 后自动 flush。
+
+**第二个坑（比断连更隐蔽）：队列按入队时间排序，止损建议被压在第 20 位之后。**
+微信每条用户消息只放行约 10 条 ⇒ 通道恢复后用户**仍然收不到止损**。
+已改 `wx_outbox.py`：`EVENT_PRIORITY`（P0 交易动作：t_advisory/take_profit/price_watch/
+position_strategy/alerts_event/trade_reason/withdrawal/ipo_quota；P1 市场信息；P2 资讯），
+ORDER BY 优先级 CASE + created_at；`MAX_PENDING` 50 → 200，挤出规则改为「挤优先级最低的」。
+线上验证：#328/#329（00136 止损）排第 1、2 位。
+
+**第三件事：每次部署/重启容器都会再次断开会话** ⇒ **部署前先确认通道状态，
+部署后立刻提示用户发一条消息**（2026-12-30 就是部署完直接断的）。
+补发上限（notifier.FLUSH_MAX_PER_ROUND、/api/wx-outbox/flush、入站触发的补发）全部
+放大到 **10000**（用户原话「轰炸就轰炸」），但**「失败即停」保护保留** —— 第一条失败
+即整轮收手，避免重演 12-28 的 1726 次失败调用把通道锁进惩罚期。
+
+### 🐛 本轮新查出的两个真 bug（未修，已记录）
+
+**① 硬止损会在收盘回抽后「自动消失」**：`trend_reduce_state` 的 `hs_fresh` 要求
+`closes[-1] < hs_price` ⇒ 盘中破线触发的止损，只要收盘拉回线上，**这条建议就撤销了**。
+实测 00136：14:47–15:21 连续 37 次推「卖 100000 股」（止损线 1.0936，当时价 1.09），
+收盘定稿 1.10 之后 API 立刻变成 `hard_stop_fresh=false` / action=hold —— 用户会以为
+系统改主意了。正确行为应是「当日已触发」就锁定并留痕，不随收盘价回撤。
+
+**② 港股日K 写库时刻过早 ⇒ 收盘价/成交量是「未定稿」值**：`sa_hk_kline` 的写库时间是
+**23:32 北京**（cron 23:40 / factor_zoo._sync_hk），那时腾讯的港股日K **还没定稿**（收盘
+竞价 + 盘后修正还没落完），之后腾讯补正但库里**从不回补** ⇒ 系统性偏低：
+
+| 票 | 库里 12-30 | 腾讯现在（准） |
+|---|---|---|
+| 00136 | C 1.08 / L 1.08 / vol 91,286,260 | **C 1.10 / L 1.07 / vol 136,690,260** |
+| 02513 | C 347.80 / vol 12,004,608 | **C 349.00 / vol 12,792,338** |
+
+（12-28、12-29 同样偏低 ⇒ 不是单日问题；东财 em 当天全程 502/RemoteDisconnected。）
+⇒ **止损/接回判断不受影响**（走实时源 tx_trend，分时带 16:08 收盘竞价 bar）；
+但**超跌判定 D1/D2（读 sa_hk_kline 算窗口回撤/高点）会偏低 ⇒ 可能误判「超跌」**。
+建议：港股日K 同步推到**次日 08:00 之后**，或同步后加一次「盘后补正」。
+
+### 📉 微信延迟队列：历史积压**直接丢弃**，不再补发（2026-12-31）
+
+**起因（用户原话）**：「改成历史积压消息丢弃发送吧，不然一直新消息发不出来。」
+现象：10:29 收到的全是【补发 · 原定 09:48 / 09:58 / 09:59】的历史消息。
+
+**根因**：微信 iLink 的出站额度只在「用户刚发来消息」后存在，约 10 条/次。
+通道一断 ⇒ 消息全堆在 `sa_wx_outbox`（原 TTL 12 小时）；通道一恢复 ⇒
+flush 一次把它们**全部**补发出去 ⇒ 额度被历史噪音吃光 ⇒
+**当下最该知道的新消息反而发不出去**。实测队列里 20 条待发：11 条
+「⚡ 板块盘中异动」噪音 + 5 条做T建议 + 2 条公众号文章，最老的堆了 67 分钟。
+
+**新口径**：
+- 入队超过 **15 分钟**（`notify.wx.outbox_max_age_min`，默认 15；0 = 不丢弃）
+  的待发消息 ⇒ **直接丢弃**（`status='dropped'`，`last_error` 记原因），
+  **不再补发、不占出站额度**。
+- 阈值优先级：环境变量 `WX_OUTBOX_MAX_AGE_MIN` > config.yaml > 默认 15。
+  环境变量是应急闸门（不用改 yaml、不用重启）。
+- 保留：补发「失败即停」保护、优先级排序（P0 交易动作先发）、补发带「原定时间」前缀。
+
+**落地的代码**：
+
+| 文件 | 改动 |
+|---|---|
+| `wx_outbox.py` | `STALE_MAX_AGE_MIN` / `stale_max_age_min()` / `age_seconds()` / `is_stale()` / `mark_dropped()` / `drop_stale()`；SQL 新增 `OB:drop_stale`、`OB:mark_dropped` |
+| `notifier.py` | `flush_wx_outbox(..., max_age_min=None)`：**先丢积压再补发**，返回值加 `dropped`；`_outbox_max_age_min()` 读配置 |
+| `app.py` | `/api/wx-outbox` 返回 `stale` / `stale_count` / `stale_after_min`；`/api/wx-outbox/flush` 加 `max_age_min`（0 = 临时关掉丢弃） |
+| `config_schema.py` | 通知段新增 `wx.outbox_max_age_min`（页面可改） |
+
+**测试**：`wx_outbox_test.py` 与 `wx_flush_test.py` 各加一段（陈旧判定 / 边界 /
+时区混用 / 阈值 0 回退 / 接线断言）；run_tests.py 全量 **PASS 71 / FAIL 0**。
+
+**上线记录（2026-12-31）**：先手动把队列里 15 条历史积压置为 `dropped`（内容留痕），
+再薄层部署 ⇒ 镜像 `stock-advisor:1.0.87-wxdrop`（base = 现网 `1.0.86-wxprio`）。
+
+🔴 **本轮踩的坑**：
+
+① **手打 sha256 截断了 2 位** ⇒ `sha256sum -c` 报「no properly formatted checksum
+lines found」。好在脚本在动现网**之前**就中止（现网未动）。
+⇒ 部署命令里的哈希**必须远端现算**（`sha256sum /tmp/delta.tar.gz | cut -d' ' -f1`），
+不要手打。
+② **PowerShell 会展开双引号里的 `$var`** ⇒ 远程命令里的 `$f`、`$(...)` 会被本地
+吃掉（第一次 `docker cp` 循环里 `$f` 变空、参数只剩一个）。
+⇒ 整条远程命令用**单引号**包住，变量在远端展开。
+③ **现网 ≠ git HEAD**：现网镜像比 HEAD 多出别的会话「已部署但未提交」的改动
+（app.py +193 行、config_schema.py +576 行）。直接推工作区会把未验证代码带上线
+⇒ 本轮先把**现网容器里的 4 个文件**导出，在其上叠加本次改动，**只带差异上线**。

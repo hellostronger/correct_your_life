@@ -1190,6 +1190,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 
             {"key": "enabled", "t": "bool", "d": True, "label": "启用"},
 
+            {"key": "data_service_url", "t": "url", "d": "", "adv": True,
+
+             "label": "板块数据服务地址",
+
+             "help": "板块/异动数据走 101 的 data_service（不是东财直连）。"
+                     "留空 = 回落宿主页 8080（**容器内根本不通**）—— "
+                     "2026-12-28 实测：回落会让板块页全挂，所以生产必须填对"},
+
             {"key": "interval_minutes", "t": "int", "d": 5, "lo": 0, "hi": 1440,
 
              "label": "盘中采样周期(分钟)", "help": "0 = 关闭盘中监控"},
@@ -2150,6 +2158,147 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 
                      "止损卖出走独立流程，同样不受影响。确需反向请关掉本项。"},
 
+            {"key": "decision_concurrency", "t": "int", "d": 12, "lo": 1, "hi": 64,
+
+             "label": "逐股决策并发度",
+
+             "help": "模拟盘「逐股决策」这一步的并发数（只影响决策，不影响成交）。"
+                     "本机到云库 RTT 中位 1.9 秒，并发只解决 LLM 那一段"},
+
+            {"key": "factor_inject", "t": "bool", "d": False, "adv": True,
+
+             "label": "因子暴露注入",
+
+             "help": "每条决策上下文里带「因子在横截面上的风格位置 + 样本内 IC 方向」。"
+                     "只是第二意见：同向佐证、相悖必须说明理由。失败静默跳过"},
+
+            {"key": "paper_debate.enabled", "t": "bool", "d": False, "adv": True,
+
+             "label": "多空辩论",
+
+             "help": "决策链：分析师 → 交易员① → [触发] → Bull→Bear→Judge → 交易员②。"
+                     "**每轮辩论 +3 次 LLM 调用**，关闭时成本与原来完全一样"},
+
+            {"key": "paper_debate.max_rounds", "t": "int", "d": 1, "lo": 1, "hi": 3,
+
+             "adv": True, "label": "辩论轮次",
+
+             "help": "1 = Bull→Bear→Judge 一轮；调大 = 再辩一轮，费用线性涨"},
+
+            {"key": "paper_debate.trigger_codes", "t": "str", "d": "", "adv": True,
+
+             "label": "辩论触发代码白名单",
+
+             "help": "逗号分隔的代码；留空 = 对所有票触发"},
+
+            {"key": "paper_debate.trigger_on_buy", "t": "bool", "d": True, "adv": True,
+
+             "label": "buy 决策触发辩论"},
+
+            {"key": "paper_debate.trigger_on_sell", "t": "bool", "d": True, "adv": True,
+
+             "label": "sell 决策触发辩论"},
+
+            {"key": "paper_debate.min_confidence", "t": "int", "d": 5, "lo": 0, "hi": 10,
+
+             "adv": True, "label": "辩论触发·信心下限",
+
+             "help": "交易员 confidence >= 此值才触发辩论（0 = 不限）。hold 不辩"},
+
+            {"key": "paper_debate.risk_critic", "t": "bool", "d": True, "adv": True,
+
+             "label": "风险辩手",
+
+             "help": "只对 ST/*退市/质押等结构性风险票插入风险辩手（+1 次 LLM）"},
+
+            {"key": "paper_debate.risk_critic_always", "t": "bool", "d": False, "adv": True,
+
+             "label": "每只票都跑风险辩手",
+
+             "help": "true = 每只票都跑（每轮辩论 +1 次 LLM 调用），成本明显上升"},
+
+            {"key": "paper_debate.enforce_rating", "t": "bool", "d": False, "adv": True,
+
+             "label": "评级否决",
+
+             "help": "Judge 强看空(Sell/Underweight)时否决 buy→hold，只拦反向新增风险"},
+
+            {"key": "self_evolution.enabled", "t": "bool", "d": False, "adv": True,
+
+             "label": "自进化总闸",
+
+             "help": "三段式 Actor→Verifier→Curriculum。**会改注入 prompt 的内容**，"
+                     "属决策口径变更，所以默认关。关掉时决策路径与本模块零交互"},
+
+            {"key": "self_evolution.backfill", "t": "bool", "d": True, "adv": True,
+
+             "label": "结算时回填历史经验",
+
+             "help": "已平仓但从未产生经验的决策，结算时补抽（补齐后学习回路才闭合）"},
+
+            {"key": "self_evolution.curriculum", "t": "bool", "d": False, "adv": True,
+
+             "label": "Curriculum 自动选重点",
+
+             "help": "每次结算后自动决定「下一轮练什么」（要烧 LLM，默认关）"},
+
+            {"key": "self_evolution.max_backfill", "t": "int", "d": 20, "lo": 1, "hi": 200,
+
+             "adv": True, "label": "单次回填条数",
+
+             "help": "单次补多少条，别一次烧爆"},
+
+            {"key": "self_evolution.min_samples_focus", "t": "int", "d": 3, "lo": 1, "hi": 50,
+
+             "adv": True, "label": "选重点·最少样本",
+
+             "help": "样本不足时宁可不调（宁缺毋滥）"},
+
+            {"key": "self_evolution.inject_limit", "t": "int", "d": 6, "lo": 1, "hi": 50,
+
+             "adv": True, "label": "最多注入几条规则"},
+
+            {"key": "self_evolution.rule_supports_to_keep", "t": "int", "d": 2, "lo": 1, "hi": 20,
+
+             "adv": True, "label": "规则留存所需支持数"},
+
+            {"key": "self_evolution.rule_refutes_to_drop", "t": "int", "d": 2, "lo": 1, "hi": 20,
+
+             "adv": True, "label": "规则退役所需反驳数"},
+
+            {"key": "inst_signals.enabled", "t": "bool", "d": False, "adv": True,
+
+             "label": "机构信号采集",
+
+             "help": "研报评级每天一轮；持仓只在披露季窗口；指数成分收盘后 diff。**默认关**（关着时线程只空转不干活）"},
+
+            {"key": "inst_signals.interval_minutes", "t": "int", "d": 0, "lo": 0, "hi": 1440,
+
+             "adv": True, "label": "机构信号采集间隔(分钟)",
+
+             "help": "0 = 不自动采集（仍可手动查）"},
+
+            {"key": "inst_signals.rating_days", "t": "int", "d": 90, "lo": 7, "hi": 365,
+
+             "adv": True, "label": "研报评级回看天数"},
+
+            {"key": "inst_signals.rating_top", "t": "int", "d": 3, "lo": 1, "hi": 20,
+
+             "adv": True, "label": "取前 N 家评级机构"},
+
+            {"key": "inst_signals.holder_top", "t": "int", "d": 3, "lo": 1, "hi": 20,
+
+             "adv": True, "label": "取前 N 大股东"},
+
+            {"key": "inst_signals.hold_season", "t": "bool", "d": True, "adv": True,
+
+             "label": "只在披露季取持仓"},
+
+            {"key": "inst_signals.indices", "t": "list", "d": [], "adv": True,
+
+             "label": "跟踪指数代码"},
+
+
             {"key": "paper_debate.stabilize_rating", "t": "bool", "d": True,
 
              "adv": True, "label": "裁决稳定性约束",
@@ -2262,6 +2411,28 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 
                      "要求跌得更深才接"},
 
+            {"key": "t_trading.stab_min_span_minutes", "t": "int", "d": 30, "lo": 5, "hi": 240,
+
+             "label": "止跌确认窗口(分钟)", "adv": True,
+
+             "help": "下行方向接回前，止跌确认至少要覆盖多少**交易分钟**（午休不算）。"
+                     "旧口径只要 7 根 1 分钟 bar（≈开盘 6 分钟），2026-12-30 09:35 "
+                     "就放行了 02513 的接回，当天它一路杀到 378"},
+
+            {"key": "t_trading.bear_deep_edge_pct", "t": "float", "d": 8, "lo": 0, "hi": 50,
+
+             "step": 0.5, "label": "深跌保护阈值(%)", "adv": True,
+
+             "help": "相对锚价（你上次高抛价）跌幅超过这个百分比就算深跌 —— 接回要"
+                     "额外满足：近 15 根分时不创新低 + 自低点反弹 ≥1%"},
+
+            {"key": "t_trading.bear_deep_rebound_pct", "t": "float", "d": 1, "lo": 0, "hi": 10,
+
+             "step": 0.1, "label": "深跌时最低反弹幅度(%)", "adv": True,
+
+             "help": "深跌状态下接回，现价相对窗口最低收盘至少要反弹这么多 —— "
+                     "贴地反弹不算企稳"},
+
             {"key": "holding_days", "t": "int", "d": 5, "lo": 1, "hi": 60,
 
              "label": "默认持有交易日", "adv": True,
@@ -2295,6 +2466,22 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                      "（实测 00136 港股：门槛 0.848% 时走一遍净收益 +0.00 元）。"
 
                      "2 是最低可接受值：次数少一点，但每笔真有利润"},
+
+            {"key": "t_trading.min_net_profit", "t": "int", "d": 200, "lo": 0,
+
+             "hi": 100000, "label": "做T最低净收益(元)", "adv": True,
+
+             "help": "**净赚低于这个金额就不提醒做T**（动作降级为「不做」，"
+
+                     "why 里写清差多少，绝不静默拦）。百分比门槛只保证「不亏」、"
+
+                     "不保证「值得做」：小额仓位门槛过了也可能只赚几十块"
+
+                     "（实测 2026-12-28：002009 15.8 卖 200 股，净赚仅 44.41 元）。"
+
+                     "0 = 不设下限（保持旧口径）。"
+
+                     "⚠️ 只拦做T类动作 —— 止损/趋势减仓/异常拉升/卖飞提醒不受影响"},
 
             {"key": "t_trading.max_codes", "t": "int", "d": 0, "lo": 0, "hi": 200,
 
@@ -2858,6 +3045,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 
             {"key": "enabled", "t": "bool", "d": True, "label": "启用"},
 
+            {"key": "protocol", "t": "str", "d": "anthropic", "adv": True,
+
+             "label": "接口协议",
+
+             "help": "anthropic = 官方 Anthropic 协议；openai = OpenAI 兼容"
+                     "（/v1/chat/completions）。换协议要连 base_url 一起换，"
+                     "否则调用直接 404"},
+
             {"key": "api_key", "t": "password", "d": "", "secret": True,
 
              "label": "API key", "help": "sk-ant-… 存本机 config.yaml，注意保管"},
@@ -2961,6 +3156,18 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "fields": [
 
             {"key": "wx.enabled", "t": "bool", "d": True, "label": "微信 启用"},
+
+            {"key": "wx.outbox_max_age_min", "t": "int", "d": 15, "lo": 0, "hi": 1440,
+
+             "label": "历史积压丢弃(分)",
+
+             "help": "延迟队列里超过这么分钟的历史消息**直接丢弃、不再补发**。"
+
+                     "微信出站额度约 10 条/次用户消息：通道一断积压几十条，"
+
+                     "恢复后一次性补发会把额度吃光 ⇒ 当下最该收的新消息反而发不出去。"
+
+                     "0 = 不丢弃（保持旧行为）。"},
 
             {"key": "email.enabled", "t": "bool", "d": False, "label": "邮件 启用"},
 
@@ -3495,6 +3702,387 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     # 选股建议留痕与事后评估（2026-12-28）
 
     # ===================================================================
+
+    # ===================================================================
+
+    # 实盘做T建议调度（2026-12-28 补：这段之前在 schema 之外 ⇒ 微信改不了）
+
+    # ===================================================================
+
+    "t_adv": {
+
+        "label": "🔁 实盘做T建议",
+
+        "help": "实盘做T**建议线程**的调度（只给建议、绝不下单）。与 paper.t_trading.enabled 无关：那个管的是**模拟盘**做T成交。默认开（2026-10-27 用户要求：只读建议不花钱不成交）。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": True,
+
+             "label": "启用实盘做T建议",
+
+             "help": "关掉后盘中不再产出做T建议（页面「⚙ 调度」是同一个复选框）"},
+
+            {"key": "interval_minutes", "t": "int", "d": 15, "lo": 1, "hi": 240,
+
+             "label": "做T建议间隔(分钟)",
+
+             "help": "每轮间隔。非交易时段退避固定 5 分钟"},
+
+        ],
+
+    },
+
+    # ===================================================================
+
+    # 实例角色 / 微信通用参数 / 公众号语义检索（2026-12-28 补）
+
+    # ===================================================================
+
+    "instance": {
+
+        "label": "🧭 实例角色",
+
+        "help": "primary = 完整实例（推送/模拟盘/落库都跑）；replica = 只读调试实例（不发通知、不跑模拟盘、不失效落库）。用于「101 常驻主力 + 本机调试」双跑，避免重复推送与落库互踩。",
+
+        "fields": [
+
+            {"key": "role", "t": "str", "d": "primary",
+
+             "label": "角色(primary/replica)",
+
+             "help": "改成 replica 前先确认本机不会顶替 101 的推送职责"},
+
+        ],
+
+    },
+
+    "wx": {
+
+        "label": "💬 微信（通用参数）",
+
+        "help": "微信通道的通用参数。对话行为的细项在「微信对话」段（wx_chat）。",
+
+        "fields": [
+
+            {"key": "agent_timeout", "t": "int", "d": 420, "lo": 30, "hi": 1800,
+
+             "label": "微信 agent 超时(秒)",
+
+             "help": "等 nanobot agent 回话的上限。调大 = 慢问题能等久一点，但微信侧本身也有 5 分钟超时"},
+
+        ],
+
+    },
+
+    "mp_retrieval": {
+
+        "label": "🔎 公众号语义检索",
+
+        "help": "Milvus 稠密(bge-m3) + 服务端 BM25 混合检索，块级召回原文段落。**顶层段**（不是 paper.mp_retrieval）—— mp_retrieval.load_conf 读的就是顶层。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": False,
+
+             "label": "启用语义检索",
+
+             "help": "注入决策 = 改决策口径，默认关"},
+
+            {"key": "milvus_uri", "t": "url", "d": "", "adv": True,
+
+             "label": "Milvus 地址"},
+
+            {"key": "collection", "t": "str", "d": "sa_mp_chunks", "adv": True,
+
+             "label": "集合名"},
+
+            {"key": "embed_model", "t": "str", "d": "bge-m3", "adv": True,
+
+             "label": "向量模型",
+
+             "help": "101 网关 /v1/embeddings 实测只有 bge-m3(1024 维)可用。"
+                     "换成 1536 维 = 重建集合 + 重算全部向量"},
+
+            {"key": "embed_base_url", "t": "url", "d": "", "adv": True,
+
+             "label": "向量服务地址",
+
+             "help": "101 网关（new-api）。留空 = 沿用 llm.base_url"},
+
+            {"key": "embed_api_key", "t": "password", "d": "", "secret": True, "adv": True,
+
+             "label": "向量服务 API key",
+
+             "help": "网关 token（sk-…）。留空 = 沿用 llm.api_key"},
+
+            {"key": "topk", "t": "int", "d": 6, "lo": 1, "hi": 30, "adv": True,
+
+             "label": "召回条数"},
+
+            {"key": "days", "t": "int", "d": 14, "lo": 1, "hi": 365, "adv": True,
+
+             "label": "检索时间窗(天)"},
+
+            {"key": "embed_batch", "t": "int", "d": 16, "lo": 1, "hi": 64, "adv": True,
+
+             "label": "embedding 批大小",
+
+             "help": "别调大：32 条 x 6 并发实测打出 519 次 WinError10065"},
+
+            {"key": "embed_workers", "t": "int", "d": 3, "lo": 1, "hi": 16, "adv": True,
+
+             "label": "embedding 并发",
+
+             "help": "别再加，10065 就是加出来的"},
+
+        ],
+
+    },
+
+    # ===================================================================
+
+    # 港股供给冲击 / PC 微信渠道 / 技法学习 / 因子库（2026-12-28 补）
+
+    # 这四段代码都在读，但之前**不在 schema 清单里** ⇒ 微信/页面都改不了。
+
+    # ===================================================================
+
+    "hk_supply": {
+
+        "label": "🇭🇰 港股供给冲击",
+
+        "help": "港股禁售/锁定条款扫描（HKEXnews + MinerU 解析 + LLM 抽取）。**只读、只提醒，绝不下单**。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": True, "label": "启用"},
+
+            {"key": "max_docs", "t": "int", "d": 0, "lo": 0, "hi": 50,
+
+             "label": "每只票最多解析公告数",
+
+             "help": "0 = 每只票全部候选都解析（不截到 3 份）"},
+
+            {"key": "mineru_token", "t": "password", "d": "", "secret": True,
+
+             "label": "MinerU token", "help": "解析 PDF 用；留空 = 不解析正文"},
+
+        ],
+
+    },
+
+    "channels": {
+
+        "label": "📺 PC 微信渠道采集",
+
+        "help": "依赖本机装 PC 微信并已登录（还要注入 WeChatAppEx.exe）。**默认关** —— 没装 PC 微信就别开。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": False, "label": "启用"},
+
+            {"key": "api_base", "t": "url", "d": "http://127.0.0.1:2026",
+
+             "label": "采集服务地址"},
+
+            {"key": "api_token", "t": "password", "d": "", "secret": True,
+
+             "label": "采集服务 token"},
+
+            {"key": "interval_minutes", "t": "int", "d": 30, "lo": 1, "hi": 1440,
+
+             "label": "采集周期(分钟)"},
+
+            {"key": "comments", "t": "bool", "d": True, "label": "抓评论"},
+
+            {"key": "comment_pages", "t": "int", "d": 1, "lo": 1, "hi": 20,
+
+             "label": "评论页数"},
+
+            {"key": "max_new_per_sub", "t": "int", "d": 5, "lo": 1, "hi": 100,
+
+             "label": "每个订阅最多取几条"},
+
+            {"key": "subscriptions", "t": "list", "d": [], "label": "订阅列表"},
+
+            {"key": "asr.enabled", "t": "bool", "d": False, "label": "语音转写"},
+
+            {"key": "asr.provider", "t": "str", "d": "auto", "label": "ASR 服务商"},
+
+            {"key": "asr.app_id", "t": "str", "d": "", "label": "ASR app_id"},
+
+            {"key": "asr.api_secret", "t": "password", "d": "", "secret": True,
+
+             "label": "ASR api_secret"},
+
+            {"key": "asr.xfyun_base_url", "t": "url", "d": "", "label": "讯飞 base_url"},
+
+            {"key": "asr.pd", "t": "str", "d": "finance", "label": "ASR 领域(热词)"},
+
+            {"key": "asr.hot_words", "t": "list", "d": [], "label": "ASR 热词"},
+
+            {"key": "asr.poll_seconds", "t": "int", "d": 15, "lo": 1, "hi": 300,
+
+             "label": "ASR 轮询间隔(秒)"},
+
+            {"key": "asr.max_wait", "t": "int", "d": 900, "lo": 60, "hi": 7200,
+
+             "label": "ASR 最长等待(秒)"},
+
+            {"key": "asr.target_rate", "t": "int", "d": 16000, "lo": 4000, "hi": 64000,
+
+             "label": "ASR 采样率"},
+
+            {"key": "asr.model", "t": "model", "d": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+
+             "label": "ASR 模型"},
+
+            {"key": "asr.api_key", "t": "password", "d": "", "secret": True,
+
+             "label": "ASR api_key"},
+
+            {"key": "asr.base_url", "t": "url", "d": "https://api.siliconflow.cn/v1",
+
+             "label": "ASR base_url"},
+
+            {"key": "asr.timeout", "t": "int", "d": 300, "lo": 30, "hi": 1800,
+
+             "label": "ASR 超时(秒)"},
+
+        ],
+
+    },
+
+    "analysis_learn": {
+
+        "label": "🧠 分析技法学习",
+
+        "help": "从公众号文章里 LLM 萃取「分析技法」，攒够样本后注入决策上下文。**会改 prompt 内容**（属决策口径），每轮要烧 LLM。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": True, "label": "启用"},
+
+            {"key": "mode", "t": "str", "d": "ai", "label": "模式(ai/manual)",
+
+             "help": "ai = 抽取后够分直接生效；manual = 只入库待人工审核"},
+
+            {"key": "activate_score", "t": "float", "d": 7.0, "lo": 1, "hi": 10,
+
+             "label": "生效分数线"},
+
+            {"key": "limit", "t": "int", "d": 12, "lo": 1, "hi": 100, "label": "单轮篇数"},
+
+            {"key": "max_chars", "t": "int", "d": 2600, "lo": 200, "hi": 20000,
+
+             "label": "注入块字数上限"},
+
+            {"key": "min_chars", "t": "int", "d": 1500, "lo": 200, "hi": 20000,
+
+             "label": "文章最短字数", "help": "太短的���章抽不出技法"},
+
+            {"key": "auto_loop", "t": "bool", "d": True, "label": "自动循环抽取"},
+
+            {"key": "loop_interval_minutes", "t": "int", "d": 720, "lo": 30, "hi": 10080,
+
+             "label": "自动循环间隔(分钟)"},
+
+        ],
+
+    },
+
+    "factor": {
+
+        "label": "🧮 因子库",
+
+        "help": "横截面因子暴露（因子在同一天各票上的风格位置 + 样本内 IC 方向）。注入决策只是**第二意见**，不直接触发买卖。",
+
+        "fields": [
+
+            {"key": "enabled", "t": "bool", "d": True, "label": "启用因子注入"},
+
+            {"key": "universe", "t": "str", "d": "equity_cn", "label": "股票池"},
+
+            {"key": "pool_size", "t": "int", "d": 600, "lo": 50, "hi": 3000,
+
+             "label": "股票池大小"},
+
+            {"key": "lookback_days", "t": "int", "d": 460, "lo": 120, "hi": 1200,
+
+             "label": "回看窗口(交易日)"},
+
+            {"key": "min_bars", "t": "int", "d": 200, "lo": 60, "hi": 1000,
+
+             "label": "最少K线根数"},
+
+            {"key": "ic_horizon", "t": "int", "d": 1, "lo": 1, "hi": 20,
+
+             "label": "IC 前瞻天数"},
+
+            {"key": "ic_min_days", "t": "int", "d": 120, "lo": 30, "hi": 600,
+
+             "label": "IC 最少样本天数"},
+
+            {"key": "ic_min_abs", "t": "float", "d": 0.015, "lo": 0.0, "hi": 0.5,
+
+             "label": "IC 绝对值下限"},
+
+            {"key": "ic_min_ir", "t": "float", "d": 0.15, "lo": 0.0, "hi": 3.0,
+
+             "label": "IC 信息比下限"},
+
+            {"key": "z_clip", "t": "float", "d": 3.0, "lo": 1.0, "hi": 10.0,
+
+             "label": "暴露 Z 截断"},
+
+            {"key": "align_threshold", "t": "float", "d": 0.25, "lo": 0.0, "hi": 1.0,
+
+             "label": "同向判定阈值"},
+
+            {"key": "timeout", "t": "int", "d": 900, "lo": 60, "hi": 7200,
+
+             "label": "计算超时(秒)"},
+
+            {"key": "cache_minutes", "t": "int", "d": 30, "lo": 1, "hi": 1440,
+
+             "label": "快照缓存(分钟)"},
+
+            {"key": "keep_days", "t": "int", "d": 90, "lo": 7, "hi": 3650,
+
+             "label": "快照保留天数"},
+
+            {"key": "worker_python", "t": "str", "d": "", "label": "worker 解释器路径"},
+
+            {"key": "hk_enabled", "t": "bool", "d": True, "label": "港股因子"},
+
+            {"key": "hk_pool_size", "t": "int", "d": 100, "lo": 20, "hi": 1000,
+
+             "label": "港股股票池大小"},
+
+            {"key": "hk_lookback_days", "t": "int", "d": 365, "lo": 120, "hi": 1200,
+
+             "label": "港股回看窗口(交易日)"},
+
+            {"key": "hk_min_bars", "t": "int", "d": 120, "lo": 60, "hi": 1000,
+
+             "label": "港股最少K线根数"},
+
+            {"key": "hk_sync_minutes", "t": "int", "d": 30, "lo": 1, "hi": 1440,
+
+             "label": "港股同步周期(分钟)"},
+
+            {"key": "hk_strong_ratio", "t": "float", "d": 0.2, "lo": 0.0, "hi": 1.0,
+
+             "label": "港股强信号占比"},
+
+            {"key": "hk_medium_ratio", "t": "float", "d": 0.1, "lo": 0.0, "hi": 1.0,
+
+             "label": "港股中信号占比"},
+
+        ],
+
+    },
 
     "picker_advice": {
 

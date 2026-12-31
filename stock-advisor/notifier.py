@@ -92,6 +92,10 @@ SMTP_PRESETS = {
 DEFAULT_NOTIFY_CONF = {
     "wx": {
         "enabled": False,
+        # 历史积压超过多少分钟直接丢弃、不再补发（0 = 不丢弃，保持旧行为）。
+        # 微信出站额度约 10 条/次用户消息：通道一断积压几十条，恢复后一次性
+        # 补发会把额度吃光 ⇒ 当下最该收的新消息反而发不出去（2026-12-31 用户拍板）。
+        "outbox_max_age_min": 15,
     },
     "email": {
         "smtp_host": "",       # 留空则按 from_addr 后缀推断
@@ -707,7 +711,47 @@ def _outbox_enqueue(uid: str, title: str, content: str, event: str = "") -> dict
         return {"ok": False, "error": str(exc)}
 
 
-def flush_wx_outbox(limit: int = 20, exec_sql=None) -> dict:
+# ---------------- 延迟队列补发（2026-12-28 生产实测后改口径） ----------------
+# 实测：iLink 的出站额度只在「用户刚发来消息」之后存在，约 10 条 / 几十秒。
+# 旧实现的两个坏习惯：
+#   1. 入站一收到消息就先把队列里 10 条补发出去 ⇒ 额度被吃光
+#      ⇒ 机器人对那条消息的回复反而发不出去（当天 10 次回复失败）；
+#   2. 通道断开时，5 分钟巡检每轮把 20 条全试一遍 ⇒ 当天 1726 次失败调用，
+#      把通道长期锁在惩罚期里（用户再发消息也救不回来）。
+# 现在：补发排在回复之后（见 wx_inbound.poll_once），**每轮最多 2 条**
+# （把额度大头留给回复和真正紧急的推送，积压慢慢走），且**失败即停** ——
+# 第一条发不出去就整轮收手，不再把剩下的全试一遍。
+# 🔴 2026-12-30 用户拍板：「limit 改成 10000，轰炸就轰炸，必须发出来消息呀」。
+# 背景：12-30 09:49（最后一次入站）之后 iLink 出站会话失效，45 条消息全卡在
+# 延迟队列里 —— **其中包含 14:47 / 14:51 两条「🛑 止损 00136 中国儒意 卖 10 万股」**
+# ⇒ 用户整天没收到任何建议、没执行止损。
+# ⚠️ 「失败即停」的保护**保留**：第一条发不出去就整轮收手，绝不重演 12-28 的
+# 「1726 次失败调用把通道锁进惩罚期」。
+FLUSH_MAX_PER_ROUND = 10000
+# 🔴 2026-12-31：积压洪水改由「历史积压直接丢弃」兜底（见 flush_wx_outbox 的
+# max_age_min，默认 15 分钟）—— 出站额度稀缺，历史噪音不再补发；
+# 这个上限只用来防「一次把额度灌爆」，不再承担「慢慢磨积压」的职责。
+
+
+def _outbox_max_age_min() -> int:
+    """历史积压丢弃阈值（分钟）：环境变量 > config.yaml > 默认。
+
+    优先级：环境变量 WX_OUTBOX_MAX_AGE_MIN（应急闸门，改环境变量即可止血）
+    > config.yaml 的 notify.wx.outbox_max_age_min（页面可改）> 默认 15 分钟。
+    不 import app —— 闸门纪律：单测不许 import app。
+    """
+    import wx_outbox
+    cfg_val = None
+    try:
+        cfg_val = (load_notify_conf().get("wx") or {}).get("outbox_max_age_min")
+    except Exception:
+        cfg_val = None
+    return wx_outbox.stale_max_age_min(config_value=cfg_val)
+
+
+def flush_wx_outbox(limit: int = 20, exec_sql=None,
+                    max_send: int | None = None,
+                    max_age_min: int | None = None) -> dict:
     """补发延迟队列里的消息。
 
     官方是在「收到用户入站消息」时补发（那时的 context_token 刚刷新，最容易成功）；
@@ -715,6 +759,15 @@ def flush_wx_outbox(limit: int = 20, exec_sql=None) -> dict:
 
     `exec_sql` 默认走 notifier._db_exec（形如 (sql, params, fetch)），
     **不直接拿 conn** —— 这样单测可以打桩，不必 import app（闸门纪律）。
+
+    `max_send` 默认 FLUSH_MAX_PER_ROUND（每轮 2 条）—— 留额度给回复。
+
+    🔴 2026-12-31 用户拍板：**历史积压消息直接丢弃，不再补发。**
+    微信出站额度约 10 条/次用户消息；通道一断就积压几十条，通道一恢复
+    一次性全补发 ⇒ 额度被历史噪音吃光 ⇒ 当下最该收的新消息反而发不出去
+    （12-31 实测：10:29 收到的全是 09:48 / 09:58 / 09:59 的三条历史补发）。
+    口径：入队超过 `max_age_min` 分钟（默认 15，来自 notify.wx.outbox_max_age_min，
+    0 = 不丢弃）的待发消息直接置为 dropped，不再占用出站额度。
     """
     try:
         import wx_outbox
@@ -724,12 +777,31 @@ def flush_wx_outbox(limit: int = 20, exec_sql=None) -> dict:
     creds, _cerr = ilink_creds_ex()
     if not creds.get("bot_token"):
         return {"ok": False, "error": "尚未登录微信"}
-    sent = failed = expired = 0
+    cap = FLUSH_MAX_PER_ROUND if max_send is None else max(1, int(max_send))
+    # 历史积压阈值（分钟）。0 = 不丢弃（回到旧行为）。
+    age_limit = (_outbox_max_age_min() if max_age_min is None
+                 else max(0, int(max_age_min or 0)))
+    sent = failed = expired = skipped = dropped = 0
     try:
         expired = wx_outbox.expire_due(db)
+        # 🔴 2026-12-31 用户拍板：**先丢历史积压，再谈补发**。
+        # 微信出站额度约 10 条/次用户消息；历史噪音补发出去就把额度吃光 ⇒
+        # 当下最该收的新消息反而发不出去（12-31 实测：10:29 收到的全是
+        # 09:48 / 09:58 / 09:59 的三条历史补发）。
+        dropped = wx_outbox.drop_stale(db, max_age_min=age_limit)
         rows = wx_outbox.pending(db, limit=limit)
-        for row in rows:
+        for idx, row in enumerate(rows):
             if wx_outbox.is_expired(row):
+                continue
+            if wx_outbox.is_stale(row, max_age_min=age_limit):
+                # 双保险：drop_stale 没捞到的陈旧消息，这里也不发
+                if wx_outbox.mark_dropped(
+                        db, row.get("id"),
+                        "历史积压（超过 %d 分钟）丢弃" % age_limit):
+                    dropped += 1
+                continue
+            if sent + failed >= cap:
+                skipped += 1
                 continue
             uid = row.get("uid") or ""
             text = str(row.get("title") or "")
@@ -752,12 +824,18 @@ def flush_wx_outbox(limit: int = 20, exec_sql=None) -> dict:
                 sent += 1
             else:
                 failed += 1
+                # 失败即停：第一条发不出去 = 通道还没恢复，这轮剩下的别再试了
+                # （继续试只会把失败调用刷上去，把通道锁得更久）
+                skipped += sum(1 for r in rows[idx + 1:]
+                               if not wx_outbox.is_expired(r))
+                break
     except Exception as exc:                      # noqa: BLE001
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-    if sent or failed or expired:
-        print("[wx] 延迟队列补发: 成功 %d / 仍失败 %d / 过期 %d" % (sent, failed, expired),
-              flush=True)
-    return {"ok": True, "sent": sent, "failed": failed, "expired": expired}
+    if sent or failed or expired or skipped or dropped:
+        print("[wx] 延迟队列补发: 成功 %d / 仍失败 %d / 过期 %d / 丢弃积压 %d / 本轮未试 %d"
+              % (sent, failed, expired, dropped, skipped), flush=True)
+    return {"ok": True, "sent": sent, "failed": failed, "expired": expired,
+            "dropped": dropped, "skipped": skipped}
 
 
 def _send_wx_impl(title: str, content: str, conf: dict | None = None,

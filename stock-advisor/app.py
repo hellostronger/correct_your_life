@@ -55,6 +55,7 @@ import requests
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, Response
+from typing import Any
 from pydantic import BaseModel, Field
 from urllib.parse import quote
 
@@ -4820,6 +4821,11 @@ def list_wx_outbox(limit: int = 50):
     # ⚠️ 必须用**带时区**的时刻比较：库里的 created_at 是 aware（TIMESTAMPTZ），
     # 直接减 naive 的 datetime.now() 会 TypeError → age 永远是 null（2026-12-26 实测）。
     now = datetime.now(wx_outbox._local_tz())
+    # 🔴 2026-12-31：超过这个分钟数就算「历史积压」，补发时会被**直接丢弃**
+    # （notify.wx.outbox_max_age_min，默认 15；环境变量 WX_OUTBOX_MAX_AGE_MIN 可覆盖）。
+    import notifier as _nt
+    stale_min = _nt._outbox_max_age_min()
+    stale_count = 0
     out = []
     for r in rows:
         created = wx_outbox._aware(r.get("created_at"))
@@ -4840,15 +4846,33 @@ def list_wx_outbox(limit: int = 50):
             "expires_at": r.get("expires_at").isoformat()
             if hasattr(r.get("expires_at"), "isoformat") else r.get("expires_at"),
             "delivery_prefix": wx_outbox.delivery_prefix(r, now=now),
+            "stale": wx_outbox.is_stale(r, now=now, max_age_min=stale_min),
         })
-    return {"ok": True, "count": len(out), "items": out}
+        if wx_outbox.is_stale(r, now=now, max_age_min=stale_min):
+            stale_count += 1
+    return {"ok": True, "count": len(out), "stale_count": stale_count,
+            "stale_after_min": stale_min, "items": out}
 
 
 @app.post("/api/wx-outbox/flush")
-def flush_wx_outbox_now(limit: int = 20):
-    """立刻补发一轮（不等守护线程；也供排查用）。"""
+def flush_wx_outbox_now(limit: int = 10000, max_send: int = 10000,
+                        max_age_min: int | None = None):
+    """立刻补发一轮（不等守护线程；也供排查用）。
+
+    🔴 2026-12-30 用户拍板：limit / max_send 放大到 10000 —— 通道断过之后
+    积压的消息必须一次全发出去，不能再「每轮 2 条」慢慢磨（12-30 积压 45 条，
+    其中 2 条是止损建议，用户整天没收到）。
+
+    🔴 2026-12-31 用户拍板（覆盖上一条）：**历史积压直接丢弃，不再补发** ——
+    微信出站额度约 10 条/次用户消息，历史噪音补发会把额度吃光，
+    当下最该收的新消息反而发不出去（12-31 实测：10:29 收到的全是
+    09:48 / 09:58 / 09:59 的三条历史补发）。
+    口径：入队超过 max_age_min 分钟的待发消息直接丢弃（默认 15，
+    notify.wx.outbox_max_age_min）；max_age_min=0 可临时关掉丢弃。
+    """
     import notifier
-    return notifier.flush_wx_outbox(limit=limit)
+    return notifier.flush_wx_outbox(limit=limit, max_send=max_send,
+                                     max_age_min=max_age_min)
 
 
 def _price_watch_round(conf: dict | None = None) -> dict:
@@ -5442,16 +5466,34 @@ def _reentry_policy_env(conf: dict | None = None, now=None) -> dict:
                    % (days, n, need, "已到线" if ok else "没到线")}
 
 
-def _reentry_stabilizing(code: str) -> tuple[bool, str]:
+def _reentry_stabilizing(code: str, ref_price: float | None = None) -> tuple[bool, str]:
     """分时止跌确认（复用做T引擎口径，不发明第二套）。
 
     下行方向必须先确认止跌才接回 —— 否则会在下跌途中一路接回、越接越低。
+
+    🔴 2026-12-30：与做T接回腿统一到**严格口径**（≥30 分钟交易窗口 +
+    站上当日均价 + 深跌保护）。旧口径只要 7 根 1 分钟 bar（≈开盘 6 分钟），
+    清仓接回监控同样会被开盘那几分钟的小反弹骗过去。
+    ref_price = 清仓价 ⇒ 用来判「深跌」。
     """
     try:
         import t_trading as TT
         intraday = market_data.fetch_intraday(code, "m5", 320)
         bars = (intraday or {}).get("bars") or []
-        return TT.stabilizing(bars, n=6)
+        _price = None
+        if bars:
+            try:
+                _price = float(bars[-1].get("close") or 0) or None
+            except (TypeError, ValueError):
+                _price = None
+        _deep = False
+        if ref_price and _price:
+            try:
+                _deep = (_price / float(ref_price) - 1) * 100.0 <= -8.0
+            except (TypeError, ValueError, ZeroDivisionError):
+                _deep = False
+        return TT.stabilizing(bars, n=6, vwap=(intraday or {}).get("vwap"),
+                               price=_price, min_span_minutes=30, deep=_deep)
     except Exception as exc:  # noqa: BLE001
         return False, "止跌判定失败：%s" % exc
 
@@ -5573,7 +5615,7 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
         # ── 第四步：主档（系统判可买）/ 弱提醒档（系统不看好但跌到位） ──
         weak = False
         if action == reentry_watch.ACTION_BUY:
-            stab_ok, stab_why = _reentry_stabilizing(code)
+            stab_ok, stab_why = _reentry_stabilizing(code, row.get("clear_price"))
             hit, detail = reentry_watch.eval_opportunity(row, action, stab_ok, stab_why)
         else:
             not_buy += 1
@@ -5587,7 +5629,7 @@ def _reentry_watch_round(conf: dict | None = None) -> dict:
                 continue
             # 只有「超跌 + 政策环境」都成立才去拉分时（省网络调用）
             weak_try += 1
-            stab_ok, stab_why = _reentry_stabilizing(code)
+            stab_ok, stab_why = _reentry_stabilizing(code, row.get("clear_price"))
             hit, detail = reentry_watch.eval_weak_opportunity(
                 row, action, bool(ov.get("ok")), ov_why,
                 stab_ok, stab_why, bool(pol.get("ok")), pol.get("why"))
@@ -9914,6 +9956,8 @@ _T_ADV_STATE: dict = {
     "alerted_at": 0.0,     # 上次告警时间（去重）
     "alert_sig": "",
     "watch_alerted_at": 0.0,
+    # 本次交易时段的起点（看门狗计时基准，见 _t_adv_watchdog 的注释）
+    "session_at": 0.0,
 }
 
 
@@ -9944,9 +9988,23 @@ def _t_adv_watchdog() -> None:
                 except Exception:
                     in_session = False
             last_ok = float(_T_ADV_STATE.get("last_ok") or 0)
-            started = float(_T_ADV_STATE.get("started_at") or 0)
             stale = bool(last_ok) and (time.time() - last_ok) > 20 * 60
-            never = (not last_ok) and (time.time() - started) > 10 * 60
+            # ⚠️ 「从未跑过一轮」必须**从本交易时段开始算**，不能从进程启动算。
+            # 2026-12-28 实测踩坑：容器 05:19（盘前）重启，进程启动时间比
+            # 开盘早 4 小时 ⇒ 09:30 开盘瞬间 `now - started` 已远超 10 分钟，
+            # 而开盘前本来就不该有成功轮次（last_ok 必然是 0）⇒ **必报假警**：
+            # 「做T引擎未运行 —— 进程启动后从未成功跑过一轮」。
+            # 引擎其实好好的，09:35 起每轮都出 32 条判定 —— 这是**假警报**，
+            # 而假警报的真正代价是让人习惯性忽略它，真停摆时反而没人看。
+            # 口径：**进入交易时段**才起表；出时段清零（下次开盘重新计时）。
+            _sess = float(_T_ADV_STATE.get("session_at") or 0)
+            if in_session:
+                if not _sess:
+                    _T_ADV_STATE["session_at"] = time.time()
+            elif _sess:
+                _T_ADV_STATE["session_at"] = 0.0
+            _sess = float(_T_ADV_STATE.get("session_at") or 0)
+            never = bool(not last_ok and _sess and (time.time() - _sess) > 10 * 60)
             if in_session and (stale or never):
                 _t_adv_alarm(
                     "做T引擎未运行",
@@ -10276,11 +10334,32 @@ def _t_advisory_loop():
             # 一次 —— 两者操作完全不同（一个要接回，一个不接回），只看代码
             # 会把它当成「没变化」静默掉。
             sig = {(i["code"], i.get("action")) for i in acts}
+            # 🔴 2026-12-30：查今天是否已经给过「接回」建议 —— 用来识别
+            # **跨轮次的方向矛盾**（早上让接回、上午又让卖 = 高买低卖）。
+            # 实测 02513：09:35 接回 @404、10:44 提前抛卖 @380.2，两条方向
+            # 相反的建议同时存在，用户照做就是亏钱。
+            _buy_today = set()
+            if sig:
+                try:
+                    with get_conn() as conn, conn.cursor() as cur:
+                        cur.execute("""SELECT DISTINCT code FROM sa_t_advisory_log
+                                       WHERE trade_date = current_date
+                                         AND action = 't_buy'""")
+                        _buy_today = {r[0] for r in (cur.fetchall() or [])}
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[t-adv] 查当日接回记录失败（忽略矛盾提示）: {exc}",
+                          flush=True)
             if sig and sig != last_sig:
                 lines = []
                 for i in acts[:8]:
                     tk = i.get("ticket") or {}
                     act = i.get("action")
+                    _contra = ""
+                    if (act in ("t_early_sell", "t_sell", "trend_reduce",
+                                "spike_reduce")
+                            and i["code"] in _buy_today):
+                        _contra = ("｜⚠ 今天已经给过「接回」建议，这条与它方向相反"
+                                   "（先接回又让你卖 = 高买低卖）")
                     if act in t_trading.EARLY_ACTIONS:
                         # 提前抛/反T（2026-12-17）：卖出腿 + 接回腿 + 到期，
                         # 一次说全 —— 只给建议，下单由本人手动做。
@@ -10295,7 +10374,7 @@ def _t_advisory_loop():
                                    (tk.get("sell") or {}).get("price"),
                                    (tk.get("sell") or {}).get("shares"),
                                    _bb.get("price"), tk.get("net"),
-                                   _e.get("deadline")))
+                                   _e.get("deadline")) + _contra)
                         elif act == "t_early_buy":
                             lines.append(
                                 "🧲 接回 %s %s %s 买 %s 股"
@@ -10325,7 +10404,7 @@ def _t_advisory_loop():
                         lines.append(
                             f"{mark} {i['code']} {i.get('name','')} "
                             f"{sl.get('price')} 卖 {sl.get('shares')} 股"
-                            f"{pnl_txt}｜只卖不买回，仓位永久降低")
+                            f"{pnl_txt}｜只卖不买回，仓位永久降低" + _contra)
                         continue
                     b = tk.get("buy_back") or {}
                     if act == "t_fly":
@@ -10344,12 +10423,21 @@ def _t_advisory_loop():
                             f"{tk.get('sell',{}).get('price')} 卖 "
                             f"{tk.get('sell',{}).get('shares')} 股"
                             f"｜跌到 {b.get('price')} 买回"
-                            f"｜净赚约 {tk.get('net')} 元（{i.get('bias_label')}）")
+                            f"｜净赚约 {tk.get('net')} 元（{i.get('bias_label')}）"
+                            + _contra)
                     else:
+                        # 🔴 2026-12-30：补全「凭什么接回」的三要素 ——
+                        # 锚价（你上次高抛价）、接回位（门槛算出来的位置）、
+                        # 止跌依据。原来只有一个「（下行）」标签，用户看到
+                        # 「下行还让接回」只会以为系统自相矛盾。
+                        _sw = (i.get("stabilize_why") or "").strip()
                         lines.append(
                             f"⬇ 接回 {i['code']} {i.get('name','')} "
                             f"{b.get('price')} 买 {tk.get('shares')} 股"
-                            f"（{i.get('bias_label')}）")
+                            f"（{i.get('bias_label')}）"
+                            f"｜锚价 {i.get('anchor_price')} "
+                            f"接回位 {i.get('trigger_price')}"
+                            f"｜{_sw or '止跌已确认'}")
                 _trend = [i for i in acts
                           if i.get("action") in t_trading.TREND_ACTIONS]
                 _fly = [i for i in acts if i.get("action") == "t_fly"]
@@ -14793,7 +14881,11 @@ def _unknown_keys(conf: dict) -> list[str]:
 
     for sec, val in conf.items():
         if sec not in config_schema.SCHEMAS:
-            continue                       # 完全未知的段：不逐键报，只报段名
+            # 整段不在清单里：**段名本身**要报出来（2026-12-28 修）。
+            # 原来这里直接 continue ⇒ 微信/页面都以为「没有未覆盖的键」，
+            # 而实际这一整段谁都改不了 —— 诚实报告比假装干净重要。
+            out.append(sec)
+            continue
         if isinstance(val, dict):
             walk(val, sec, "")
         elif (sec, "") not in known:
@@ -14875,6 +14967,111 @@ def config_all_put(body: ConfigAllIn):
           + ", ".join(f"{s}.{k}" for s, k, _ in ops[:12])
           + ("…" if len(ops) > 12 else ""), flush=True)
     return {"ok": True, "written": [f"{s}.{k}" for s, k, _ in ops], "skipped": skipped}
+
+
+# ---------------- 配置兜底通道：任意**已存在**的键都能改（2026-12-28） ----------------
+# 为什么要有：config_schema.SCHEMAS 是**手写清单**，新增配置项忘了补进去，
+# 就会出现「页面/微信都改不了」的死角（实测线上 15 个键、示例 44 个键在清单外）。
+# 与其维护一份永远不会完整的清单，不如给一条兜底通道：
+#   * 键**必须已经存在于 config.yaml** ⇒ 拼错路径、造垃圾键都不可能；
+#   * 类型按**现值**推断（int/float/bool/str/list），字符串键写进去仍是字符串；
+#   * 敏感键（名字含 api_key/token/secret/auth/password）**拒绝**走这条通道
+#     （明文会进聊天记录）；这类项请走 schema 通道（config_set）。
+_RAW_SECRET_HINTS = ("api_key", "token", "secret", "password", "auth",
+                     "auth_code", "mineru_token")
+
+_RAW_MISSING = object()
+
+
+class ConfigRawIn(BaseModel):
+    section: str = ""
+    key: str = ""
+    value: Any = None
+
+
+@app.get("/api/config/raw")
+def config_raw_get(section: str, key: str = ""):
+    """读 config.yaml 里**任意已存在**的键（含 schema 清单外的）。
+
+    清单外的键没有中文名/取值范围，只有**现值** —— 够机器人复述「旧值 → 新值」。
+    敏感键只回「已配置/未配置」，不回真值。
+    """
+    sec = (section or "").strip()
+    k = (key or "").strip()
+    if not sec or not k:
+        raise HTTPException(400, "section 和 key 都要给")
+    conf = _load_config_yaml()
+    if sec not in conf:
+        raise HTTPException(400, "config.yaml 里没有这一段：%s" % sec)
+    cur = conf_util.get_nested(conf.get(sec) or {}, k, _RAW_MISSING)
+    if cur is _RAW_MISSING:
+        raise HTTPException(400, "config.yaml 里没有这个键：%s.%s" % (sec, k))
+    if isinstance(cur, dict):
+        return {"ok": True, "section": sec, "key": k, "is_section": True,
+                "value": "", "note": "这是个段，不能整体改；改它下面的叶子键"}
+    low = k.lower()
+    secret = any(h in low for h in _RAW_SECRET_HINTS)
+    if secret:
+        return {"ok": True, "section": sec, "key": k, "secret": True,
+                "value": "", "has_value": bool(cur),
+                "note": "敏感项：只报有没有配，不回真值"}
+    return {"ok": True, "section": sec, "key": k, "value": cur,
+            "in_schema": (sec in config_schema.SCHEMAS
+                          and k in {f.get("key") for f in
+                                    (config_schema.SCHEMAS[sec].get("fields") or [])}),
+            "type": type(cur).__name__}
+
+
+@app.put("/api/config/raw")
+def config_raw_put(body: ConfigRawIn):
+    """改**任何已经存在于 config.yaml 的配置项**（schema 没声明的也能改）。
+
+    写的是**行级手术**（conf_util.write_many）：只动那一行，注释与兄弟键原样保留。
+    类型按现值推断；**不造新键、不造新段** —— 拼错了直接 400，不会把垃圾写进配置。
+    """
+    sec = (body.section or "").strip()
+    k = (body.key or "").strip()
+    if not sec or not k:
+        raise HTTPException(400, "section 和 key 都要给")
+    conf = _load_config_yaml()
+    if sec not in conf:
+        raise HTTPException(400, "config.yaml 里没有这一段：%s（只能改**已存在**的项）" % sec)
+    cur = conf_util.get_nested(conf.get(sec) or {}, k, _RAW_MISSING)
+    if cur is _RAW_MISSING:
+        raise HTTPException(400,
+                            "config.yaml 里没有这个键：%s.%s（只能改**已存在**的项）" % (sec, k))
+    if isinstance(cur, dict):
+        raise HTTPException(400, "%s.%s 是个段，改它下面的叶子键" % (sec, k))
+    low = k.lower()
+    if any(h in low for h in _RAW_SECRET_HINTS):
+        raise HTTPException(400,
+                            "%s.%s 看着像敏感项，不走兜底通道（明文会进聊天记录）；"
+                            "请用 config_set 的 schema 通道" % (sec, k))
+    val = body.value
+    if isinstance(cur, bool):
+        if isinstance(val, str):
+            val = val.strip().lower() in ("1", "true", "on", "yes")
+        else:
+            val = bool(val)
+    elif isinstance(cur, int):
+        try:
+            val = int(str(val).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "%s.%s 现在是整数，新值也必须是整数" % (sec, k))
+    elif isinstance(cur, float):
+        try:
+            val = float(str(val).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "%s.%s 现在是数字，新值也必须是数字" % (sec, k))
+    elif isinstance(cur, list):
+        if not isinstance(val, list):
+            val = [x.strip() for x in str(val).split(",") if x.strip()]
+    else:
+        val = "" if val is None else str(val)
+    conf_util.write_many(CONFIG_FILE, key_ops=[(sec, k, val)])
+    print(f"[config] 兜底通道改了 {sec}.{k}", flush=True)
+    return {"ok": True, "written": ["%s.%s" % (sec, k)],
+            "old_value": cur, "new_value": val}
 
 
 # ---------------- 通知（微信走腾讯官方 iLink Bot / 邮件 SMTP，见 notifier.py） ----------------

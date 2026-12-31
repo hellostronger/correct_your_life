@@ -25,6 +25,7 @@ iLink 的出站资格是「**用户先说过话**」才有的：服务端给 bot
 **不 import app**：DB 访问走传入的 conn，纯逻辑可离线测（wx_outbox_test.py）。
 """
 
+import os
 from datetime import datetime, timedelta, timezone
 
 DDL = """
@@ -35,7 +36,7 @@ CREATE TABLE IF NOT EXISTS sa_wx_outbox (
     title       TEXT        NOT NULL DEFAULT '',
     content     TEXT        NOT NULL DEFAULT '',
     event       VARCHAR(32) NOT NULL DEFAULT '',
-    status      VARCHAR(16) NOT NULL DEFAULT 'pending',  -- pending | sent | expired
+    status      VARCHAR(16) NOT NULL DEFAULT 'pending',  -- pending | sent | expired | dropped
     attempts    INT         NOT NULL DEFAULT 0,
     last_error  TEXT        NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -45,10 +46,52 @@ CREATE TABLE IF NOT EXISTS sa_wx_outbox (
 CREATE INDEX IF NOT EXISTS idx_wx_outbox_pending ON sa_wx_outbox (status, created_at);
 """
 
-MAX_PENDING = 50          # 队列上限：超了就把最老的过期掉（迟到的消息没有意义）
+MAX_PENDING = 200         # 队列上限：超出时挤掉**优先级最低**的最老几条。
+                              # 2026-12-30 原为 50 —— 通道断 9 小时就撞顶，
+                              # 靠后的消息（包括止损建议）被直接挤掉。
 TTL_HOURS = 12            # 超过 12 小时还没发出去就作废
 MAX_TITLE = 200
 MAX_CONTENT = 4000
+
+# ---------------- 补发优先级（2026-12-30 生产事故后加）----------------
+# 微信 iLink **每条用户消息只放行约 10 条出站** ⇒ 队列顺序 = 用户先看到什么。
+#
+# 🔴 事故实况（2026-12-30）：通道断了 9 小时，积压 40 条。补发按入队时间排，
+# 于是 20+ 条「⚡ 板块盘中异动」噪音排在前面，把 **2 条「🛑 止损 00136 中国儒意
+# 卖 10 万股」**压在第 20 位之后 —— 用户收到一堆板块提醒，**没收到止损**。
+# ⇒ 交易动作类消息必须排前面，资讯噪音排后面。
+#
+# P0 交易动作（迟到一分钟就多亏钱）→ P1 市场信息 → P2 资讯公告。
+EVENT_PRIORITY = {
+    "t_advisory": 0, "take_profit": 0, "price_watch": 0,
+    "position_strategy": 0, "alerts_event": 0, "trade_reason": 0,
+    "withdrawal": 0, "ipo_quota": 0,
+    "market_volume": 1, "sector_intraday": 1, "global_markets": 1,
+    "macro_rate": 1, "premarket_report": 1, "postmarket_report": 1,
+    "calendar": 1, "strategy_daily": 1, "crypto_move": 1,
+    "crypto_link": 1, "market_holiday": 1,
+    "mp_article": 2, "ipo_listing": 2, "discover": 2,
+    "wx_channels": 2, "paper_strategy": 2, "supply_calendar": 2,
+}
+DEFAULT_PRIORITY = 1       # 没登记的事件按 P1 算（市场信息级）
+
+
+def _priority_case() -> str:
+    """把 EVENT_PRIORITY 翻成 SQL 的 ORDER BY CASE 表达式（优先级小 = 先发）。"""
+    tiers: dict = {}
+    for ev, pr in EVENT_PRIORITY.items():
+        tiers.setdefault(pr, []).append(ev)
+    parts = []
+    for pr in sorted(tiers):
+        evs = ", ".join("'%s'" % str(e).replace("'", "") for e in sorted(tiers[pr]))
+        parts.append("WHEN event IN (%s) THEN %d" % (evs, pr))
+    return "CASE " + " ".join(parts) + " ELSE %d END" % DEFAULT_PRIORITY
+
+
+def priority_of(row: dict) -> int:
+    """一条待发消息的优先级（0 最高）。未知事件按 DEFAULT_PRIORITY。"""
+    return int(EVENT_PRIORITY.get(str((row or {}).get("event") or ""),
+                                 DEFAULT_PRIORITY))
 
 _SQL_INSERT = """
 -- OB:insert
@@ -57,14 +100,14 @@ VALUES (%s, %s, %s, %s, 'pending', %s, %s)
 RETURNING id
 """
 
-_SQL_SELECT_PENDING = """
--- OB:pending
-SELECT id, uid, title, content, event, attempts, created_at, expires_at
-FROM sa_wx_outbox
-WHERE status = 'pending'
-ORDER BY created_at
-LIMIT %s
-"""
+_SQL_SELECT_PENDING = (
+    "-- OB:pending\n"
+    "SELECT id, uid, title, content, event, attempts, created_at, expires_at\n"
+    "FROM sa_wx_outbox\n"
+    "WHERE status = 'pending'\n"
+    "ORDER BY " + _priority_case() + ", created_at\n"
+    "LIMIT %s\n"
+)
 
 _SQL_SELECT_SAME = """
 -- OB:same
@@ -97,17 +140,34 @@ WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= %s
 RETURNING id
 """
 
-_SQL_TRIM = """
--- OB:trim
--- 只保留**最新**的 MAX_PENDING 条：超出上限时把最老的挤掉（迟到的消息没有意义）
-DELETE FROM sa_wx_outbox
-WHERE id IN (
-    SELECT id FROM sa_wx_outbox
-    WHERE status = 'pending'
-    ORDER BY created_at DESC
-    OFFSET %s
-)
+_SQL_DROP_STALE = """
+-- OB:drop_stale
+UPDATE sa_wx_outbox
+SET status = 'dropped', last_error = %s
+WHERE status = 'pending' AND created_at <= %s
+RETURNING id
 """
+
+_SQL_MARK_DROPPED = """
+-- OB:mark_dropped
+UPDATE sa_wx_outbox
+SET status = 'dropped', last_error = %s
+WHERE id = %s AND status = 'pending'
+RETURNING id
+"""
+
+_SQL_TRIM = (
+    "-- OB:trim\n"
+    "-- 只保留**优先级最高 + 最新**的 MAX_PENDING 条：超出上限时挤掉最不重要的\n"
+    "-- （2026-12-30：不能按时间挤，否则一条 P0 止损会被 P2 资讯挤掉）\n"
+    "DELETE FROM sa_wx_outbox\n"
+    "WHERE id IN (\n"
+    "    SELECT id FROM sa_wx_outbox\n"
+    "    WHERE status = 'pending'\n"
+    "    ORDER BY " + _priority_case() + ", created_at DESC\n"
+    "    OFFSET %s\n"
+    ")\n"
+)
 
 
 def normalize_uid(raw) -> str:
@@ -127,6 +187,43 @@ def dedupe_key(uid: str, title: str, content: str) -> str:
 
 
 LATE_THRESHOLD_S = 120        # 超过 2 分钟才算「补发」
+
+
+# ---------------- 历史积压丢弃（2026-12-31 用户拍板）----------------
+# 用户原话：「改成历史积压消息丢弃发送吧，不然一直新消息发不出来」。
+#
+# 为什么必须丢：微信 iLink 的出站额度只在「用户刚发来消息」之后存在，约 10 条/次。
+# 通道一断，几十条消息全堆在延迟队列里（原来 TTL 12 小时）；通道一恢复，
+# flush 一次把它们**全部**补发出去 ⇒ 额度被历史噪音吃光 ⇒
+# 当下最该知道的新消息反而发不出去（2026-12-31 实测：10:29 收到的全是
+# 09:48 / 09:58 / 09:59 的三条历史补发）。
+#
+# 口径：**积压超过 N 分钟 = 历史消息，直接丢弃，不再补发。**
+# N 默认 15 分钟（盘中建议的有效期以分钟计，晚 15 分钟的价格已经没意义）；
+# 0 = 关闭丢弃（回到旧行为）。优先级：环境变量 > config.yaml > 默认值。
+STALE_MAX_AGE_MIN = 15
+ENV_MAX_AGE_KEY = "WX_OUTBOX_MAX_AGE_MIN"
+
+
+def stale_max_age_min(default: int = STALE_MAX_AGE_MIN,
+                       config_value=None) -> int:
+    """积压多久算「历史」并丢弃（分钟）。0 = 不丢弃（保持旧行为）。
+
+    优先级：环境变量 WX_OUTBOX_MAX_AGE_MIN > config_value（notify.wx.outbox_max_age_min）
+    > default。环境变量是应急闸门 —— 线上要立刻止血时不用改 yaml、不用重启。
+    """
+    raw = os.environ.get(ENV_MAX_AGE_KEY)
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0, int(str(raw).strip()))
+        except (TypeError, ValueError):
+            pass
+    if config_value is not None:
+        try:
+            return max(0, int(config_value))
+        except (TypeError, ValueError):
+            pass
+    return max(0, int(default))
 
 
 def _local_tz():
@@ -187,6 +284,69 @@ def is_expired(row: dict, now=None) -> bool:
         return False
 
 
+def age_seconds(row: dict, now=None) -> float | None:
+    """这条消息在队列里躺了多久（秒）。算不出来返回 None（宁可当新的，别误杀）。
+
+    时区：库里的 created_at 是 aware（TIMESTAMPTZ），调用方传的 now 常是 naive
+    的本地墙钟 —— 直接相减会 TypeError，被 except 吞掉后**年龄永远算不出来**
+    ⇒ 丢弃逻辑形同虚设（和 2026-12-26 那个「前缀静默消失」是同一类坑）。
+    """
+    created = (row or {}).get("created_at")
+    if not created:
+        return None
+    try:
+        created = _aware(created)
+        base = _aware(now) if now is not None else datetime.now(_local_tz())
+        return (base - created).total_seconds()
+    except Exception:
+        return None
+
+
+def is_stale(row: dict, now=None, max_age_min=None) -> bool:
+    """历史积压（超过阈值）→ 该丢弃，不再补发。
+
+    max_age_min=None 时按 stale_max_age_min() 取阈值（环境变量 > 配置 > 默认 15）；
+    0 = 不丢弃（回到旧行为）。
+    """
+    limit = stale_max_age_min() if max_age_min is None else int(max_age_min or 0)
+    if limit <= 0:
+        return False
+    age = age_seconds(row, now)
+    if age is None:
+        return False
+    return age > limit * 60
+
+
+def mark_dropped(exec_sql, outbox_id: int, reason: str = "历史积压丢弃") -> bool:
+    """把一条待发消息标记为已丢弃（不再补发）。返回是否真的改动了那一行。"""
+    try:
+        rows = exec_sql(_SQL_MARK_DROPPED,
+                        (str(reason or "")[:200], int(outbox_id)), "all") or []
+        return len(rows) > 0
+    except Exception:
+        return False
+
+
+def drop_stale(exec_sql, now=None, max_age_min=None) -> int:
+    """把历史积压（超过阈值）的待发消息**直接丢弃**，返回条数。
+
+    为什么丢弃而不是照发：微信出站额度约 10 条/次用户消息。历史噪音补发出去
+    就把额度吃光 ⇒ 当下最该收的新消息反而发不出去（2026-12-31 用户原话：
+    「改成历史积压消息丢弃发送吧，不然一直新消息发不出来」）。
+    """
+    limit = stale_max_age_min() if max_age_min is None else int(max_age_min or 0)
+    if limit <= 0:
+        return 0
+    now = _aware(now) if now is not None else datetime.now(_local_tz())
+    cutoff = now - timedelta(minutes=limit)
+    try:
+        rows = exec_sql(_SQL_DROP_STALE,
+                        ("历史积压（超过 %d 分钟）丢弃" % limit, cutoff), "all") or []
+        return len(rows)
+    except Exception:
+        return 0
+
+
 def default_expires_at(now=None, hours: int = TTL_HOURS):
     now = now or datetime.now()
     return now + timedelta(hours=max(1, int(hours or TTL_HOURS)))
@@ -229,7 +389,13 @@ def enqueue(exec_sql, uid: str, title: str = "", content: str = "", event: str =
 
 
 def pending(exec_sql, limit: int = 20) -> list[dict]:
-    """待补发的消息（按入队时间先后）。"""
+    """待补发的消息。
+
+    🔴 排序 = **优先级**，不再按入队时间（2026-12-30 事故）：
+    微信每条用户消息只放行约 10 条 ⇒ 谁排在前面决定用户先看到谁。
+    旧口径按时间排，20+ 条「板块异动」把 2 条「🛑 止损」压在后面 ⇒ 用户没收到止损。
+    这里在 SQL 之外**再排一次**（防御性：老的执行器/测试桩可能忽略 SQL 的 ORDER BY）。
+    """
     try:
         rows = exec_sql(_SQL_SELECT_PENDING, (int(limit or 20),), "all") or []
     except Exception:
@@ -240,6 +406,7 @@ def pending(exec_sql, limit: int = 20) -> list[dict]:
             "id": r[0], "uid": r[1], "title": r[2], "content": r[3],
             "event": r[4], "attempts": r[5], "created_at": r[6],
             "expires_at": r[7]})
+    out.sort(key=lambda r: (priority_of(r), str((r or {}).get("created_at") or "")))
     return out
 
 
